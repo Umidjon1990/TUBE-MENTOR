@@ -215,7 +215,7 @@ const proctorSchema = z.object({
   awaySeconds: z.number().min(0).max(600).default(0),
   noFaceSeconds: z.number().min(0).max(600).default(0),
   multiSeconds: z.number().min(0).max(600).default(0),
-  events: z.array(z.object({ t: z.number().min(0).max(600), kind: z.enum(["noface", "multi", "down", "side", "eyes"]), seconds: z.number().min(0).max(600) })).max(60).default([]),
+  events: z.array(z.object({ t: z.number().min(0).max(600), kind: z.enum(["noface", "multi", "down", "side", "eyes", "closed"]), seconds: z.number().min(0).max(600) })).max(60).default([]),
 });
 export type ProctorReport = z.infer<typeof proctorSchema>;
 /** Sayt bilan bir xil qoida: 3+ marta ko'z olib qochish, vaqtning 25%+ i chetga qarash yoki kadrda boshqa odam — qayta yozish. */

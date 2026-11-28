@@ -104,8 +104,8 @@ export function vocabQuestions(words: z.infer<typeof wordSchema>[], only?: "def"
 }
 
 /** So'z imtihoni: tayyor test bo'lsa — uning savollari va 8 ta tasodifiy ta'rif savoli; bo'lmasa har so'zga bittadan. */
-/** So'z testi vaqti: har savolga 10 soniya (moslashtirish — har juftga 8, gap tuzish — 20). So'zlarni ko'rib olishning oldini oladi. */
-export const VOCAB_SECONDS = 10;
+/** So'z testi vaqti: har savolga 20 soniya (moslashtirish — har juftga 8, gap tuzish — 20). So'zlarni ko'rib olishning oldini oladi. */
+export const VOCAB_SECONDS = 20;
 export function questionSeconds(q: any, base = VOCAB_SECONDS) {
   return q?.type === "match" ? Math.max(20, 8 * (q.pairs?.length || 4)) : q?.type === "order" ? Math.max(20, 2 * base) : base;
 }
@@ -168,7 +168,12 @@ async function ttsUrl(text: string, lang: "ar" | "uz" = "ar") {
     headers: { "xi-api-key": key!, "content-type": "application/json", accept: "audio/mpeg" },
     // Barqaror, toza ovoz va klonga yuqori o'xshashlik (v4'da faqat shu ikki sozlama bor).
     body: JSON.stringify({ text, model_id: model, language_code: lang, voice_settings: { stability: 0.7, similarity_boost: 0.9 } }),
-  }).catch(() => null);
+  }).catch((e) => (console.warn("[tts] ElevenLabs ulanmadi:", String(e?.message || e).slice(0, 200)), null));
+  if (r && !r.ok) {
+    // Sabab loglarda: holat kodi va xato matni (kalit yozilmaydi) — masalan quota_exceeded, voice_not_found.
+    const why = await r.text().catch(() => "");
+    console.warn("[tts] ElevenLabs", r.status, model, lang, why.replace(/\s+/g, " ").slice(0, 300));
+  }
   if (!r?.ok) fail(502, "Ovoz tayyorlanmadi, birozdan keyin urinib ko‘ring");
   const data = Buffer.from(await r!.arrayBuffer());
   const storageKey = `class/tts/${hash}.mp3`;
@@ -305,13 +310,12 @@ async function importLesson(c: Db, courseId: string, b: ImportLesson) {
 /** Kontentdagi barcha ovozlarni (so'zlar, namunaviy gaplar, og'zaki gaplar) oldindan tayyorlaydi; tayyorlari keshdan olinadi. */
 export async function warmLessonVoices(lessonId: string) {
   const texts: string[] = [], uzTexts: string[] = [];
-  for (const p of (await pool.query("SELECT data FROM cls_parts WHERE lesson_id=$1 AND kind='vocab'", [lessonId])).rows)
+  // B1 bo'limli qismlar (matn so'zlari, iboralar) ovozlanmaydi — faqat og'zaki vazifalar.
+  for (const p of (await pool.query("SELECT data FROM cls_parts WHERE lesson_id=$1 AND kind='vocab' AND NOT (data ? 'section')", [lessonId])).rows)
     for (const w of p.data.words || []) {
       texts.push(w.ar, ...[w.plural, w.def, w.exAr].filter(Boolean));
       uzTexts.push(...[w.uz, w.defUz, w.exUz].filter(Boolean));
     }
-  for (const p of (await pool.query("SELECT data->>'text' AS text FROM cls_parts WHERE lesson_id=$1 AND kind='quiz' AND data ? 'text'", [lessonId])).rows)
-    texts.push(...splitSentences(p.text || ""));
   for (const t of (await pool.query("SELECT text_ar,prompt_ar FROM cls_tasks WHERE lesson_id=$1 AND shadow", [lessonId])).rows)
     texts.push(...(t.prompt_ar ? [t.prompt_ar] : []), ...splitSentences(t.text_ar));
   let ok = 0, failed = 0;
@@ -400,8 +404,8 @@ export function registerClassroomA1(app: Express) {
       text = (b.source === "prompt" ? t.prompt_ar : splitSentences(t.text_ar)[b.index]) || fail(404, "Gap topilmadi");
     } else {
       const { part } = await partContext(groupId, b.id, uid);
-      // O'qish matni: gaplar bo'yicha (B1 matn bo'limi).
-      if (b.source === "text") return { url: await ttsUrl(splitSentences(String(part.data.text || ""))[b.index] || fail(404, "Gap topilmadi"), "ar") };
+      // B1 (bo'limli qismlar): matn, matn so'zlari va iboralar ovozlanmaydi — faqat og'zaki matnlar (vazifalar).
+      if (b.source === "text" || part.data.section) fail(404, "Bu qism ovozlanmaydi");
       const w = part.kind === "vocab" ? part.data.words[b.index] : null;
       const field = { word: "ar", plural: "plural", def: "def", example: "exAr", uz: "uz", defUz: "defUz", exUz: "exUz" }[b.source as string]!;
       if (["uz", "defUz", "exUz"].includes(b.source)) lang = "uz";

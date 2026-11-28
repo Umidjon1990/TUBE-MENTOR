@@ -2345,10 +2345,10 @@ test("A1 lesson import: parts, match questions, vocab learn+exam, oral judge, te
   });
   assert.equal(vAns.includes(-1), false);
   assert.equal((await (await call(`/part-attempts/${va.attemptId}/submit`, { answers: vAns }, X.h)).json()).percent, 100);
-  // So'z testi vaqtli: har savolga 10 soniya; umumiy vaqt (+30 s) o'tgach javoblar hisoblanmaydi.
-  assert.deepEqual(va.perQuestion, [10, 10, 10, 10, 10]);
+  // So'z testi vaqtli: har savolga 20 soniya; umumiy vaqt (+30 s) o'tgach javoblar hisoblanmaydi.
+  assert.deepEqual(va.perQuestion, [20, 20, 20, 20, 20]);
   const vb = await (await call(`/groups/${group.id}/parts/${vocab.id}/attempts`, {}, X.h)).json();
-  await pool.query("UPDATE cls_part_attempts SET started_at=now()-interval '81 seconds' WHERE id=$1", [vb.attemptId]);
+  await pool.query("UPDATE cls_part_attempts SET started_at=now()-interval '131 seconds' WHERE id=$1", [vb.attemptId]);
   const late = await (await call(`/part-attempts/${vb.attemptId}/submit`, { answers: vAns }, X.h)).json();
   assert.deepEqual([late.percent, late.overtime], [0, true]);
   // Og'zaki: ChatGPT hakami foizni beradi, yuz suratlari saqlanmaydi.
@@ -2785,7 +2785,9 @@ test("B1: matnli qism, bo'limlar, iboralar vaqti, erkin gapirish videosi va B1 s
   const ta = await (await call(`/groups/${group.id}/parts/${l.parts[0].id}/attempts`, {}, S.h)).json();
   assert.deepEqual([ta.text, ta.textTitle, ta.intro], [text, "خَمْسُ نَصَائِحَ", "Matnni o‘qing"]);
   const tts = await call(`/groups/${group.id}/tts`, { source: "text", id: l.parts[0].id, index: 1 }, S.h);
-  assert.ok([200, 503].includes(tts.status), "matn gaplari ovozi (kalit bo'lmasa 503)");
+  assert.equal(tts.status, 404, "B1 matni ovozlanmaydi — faqat og'zaki matnlar");
+  const itts = await call(`/groups/${group.id}/tts`, { source: "word", id: l.parts[1].id, index: 0 }, S.h);
+  assert.equal(itts.status, 404, "B1 iboralari ovozlanmaydi");
   await call(`/groups/${group.id}/parts/${l.parts[1].id}/learned`, {}, S.h);
   const ia = await (await call(`/groups/${group.id}/parts/${l.parts[1].id}/attempts`, {}, S.h)).json();
   assert.deepEqual([...ia.perQuestion].sort(), [20, 40], "iboralar: har savolga 20 soniya, gap tuzish — 40");

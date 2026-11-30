@@ -602,7 +602,7 @@ export function registerClassroom(app: Express) {
 
   /* ---------- Taklif havolasi ---------- */
   app.get(P + "/invite/:code", route(async (req) => {
-    const code = z.string().min(6).max(40).parse(req.params.code);
+    const code = z.string().min(4).max(40).parse(req.params.code);
     const g = (await pool.query(
       "SELECT g.id,g.name,g.invite_active,g.archived,g.offer_required,g.audience,c.title AS course_title,c.description FROM cls_groups g JOIN cls_courses c ON c.id=g.course_id WHERE g.invite_code=$1",
       [code],
@@ -619,7 +619,7 @@ export function registerClassroom(app: Express) {
     };
   }));
   app.post(P + "/invite/:code/join", requireAuth, route(async (req) => {
-    const code = z.string().min(6).max(40).parse(req.params.code);
+    const code = z.string().min(4).max(40).parse(req.params.code);
     const b = z.object({
       phone: z.string().trim().transform((v) => v.replace(/[\s()-]/g, "")).pipe(z.string().regex(/^\+?\d{9,15}$/, "Telefon raqami noto‘g‘ri")),
       name: z.string().trim().min(2).max(80),

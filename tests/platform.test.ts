@@ -2774,6 +2774,26 @@ test("B1: matnli qism, bo'limlar, iboralar vaqti, erkin gapirish videosi va B1 s
   const c = (await pool.query("SELECT c.title, c.level, g.name FROM cls_courses c JOIN cls_groups g ON g.course_id=c.id WHERE g.id=$1", [seed.groupId])).rows[0];
   assert.deepEqual([c.title, c.level, c.name], ["B1 kursi (sinov)", "B1", "B1 sinov guruhi"]);
   assert.equal((await pool.query("SELECT task_hours FROM cls_groups WHERE id=$1", [seed.groupId])).rows[0].task_hours, 48, "vazifalar muddati — 48 soat");
+  // Haqiqiy kurs guruhi: bir marta yaratiladi, jadval hafta kunlari bo'yicha, yagona sinov sanasi bilan.
+  const spec = { key: "b1b2-2026", name: "B1/B2", course: "b1", courseTitle: "Arab tili B1/B2", inviteCode: "b1-b2-test", startDate: "2026-12-02", weekdays: [1, 3, 5], time: "20:00", trialUntil: "2026-12-07" };
+  const cg = await (await fetch(base + "/api/platform/class/service/course-groups", { method: "POST", headers, body: JSON.stringify({ groups: [spec] }) })).json();
+  assert.equal(cg.groups[0].created, true);
+  assert.equal(cg.groups[0].inviteCode, "b1-b2-test");
+  const again = await (await fetch(base + "/api/platform/class/service/course-groups", { method: "POST", headers, body: JSON.stringify({ groups: [spec] }) })).json();
+  assert.deepEqual([again.groups[0].created, again.groups[0].groupId], [false, cg.groups[0].groupId], "qayta chaqirilsa yangi guruh yaratilmaydi");
+  const rg = (await pool.query("SELECT g.billing_enabled,g.auto_approve,g.offer_required,g.grace_days,g.trial_until,c.title FROM cls_groups g JOIN cls_courses c ON c.id=g.course_id WHERE g.id=$1", [cg.groups[0].groupId])).rows[0];
+  assert.deepEqual([rg.billing_enabled, rg.auto_approve, rg.offer_required, rg.grace_days, rg.title], [true, true, true, 0, "Arab tili B1/B2"]);
+  assert.equal(new Date(rg.trial_until).toISOString(), "2026-12-07T18:59:59.000Z");
+  const op = (await pool.query("SELECT opens_at FROM cls_group_lessons WHERE group_id=$1 ORDER BY opens_at", [cg.groups[0].groupId])).rows;
+  assert.equal(new Date(op[0].opens_at).toISOString(), "2026-12-02T15:00:00.000Z", "birinchi dars — 2-dekabr chorshanba 20:00");
+  await fetch(base + "/api/platform/class/service/course-groups", { method: "POST", headers: { ...headers, "x-platform-key": "wrong" }, body: "{}" }).then((r) => assert.equal(r.status, 403));
+  await pool.query("UPDATE cls_courses SET title='B1 kursi (sinov)' WHERE id=$1", [seed.courseId]);
+  // Yagona sinov sanasi: qachon qo'shilsa ham sinov shu kuni tugaydi.
+  const S2 = await mk("b1_student2");
+  const j2 = await (await call(`/invite/b1-b2-test/join`, { phone: "+99891" + String(Math.random()).slice(2, 9), name: "Kech qo‘shilgan", agreement: await agreement() }, S2.h)).json();
+  assert.equal(j2.status, "active", "avtomatik qabul");
+  const bi = await (await get(`/groups/${cg.groups[0].groupId}/billing`, S2.h)).json();
+  assert.equal(new Date(bi.info.trialUntil).toISOString(), "2026-12-07T18:59:59.000Z", "sinov hammaga bitta kunda tugaydi");
   // Oddiy guruh orqali o'quvchi sifatida tekshiramiz.
   const group = (await (await call("/admin/groups", { courseId: seed.courseId, name: "B1 guruh" }, T.h)).json()).group;
   await call(`/admin/groups/${group.id}`, { autoApprove: true, offerRequired: false }, T.h, "PATCH");

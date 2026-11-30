@@ -514,6 +514,73 @@ export function registerClassroomA1(app: Express) {
       next(e);
     }
   });
+  // Haqiqiy kurs guruhlari (sayt serveri yuboradi, faqat xizmat kaliti bilan): sinov kursining darslari ulanadi,
+  // jadval hafta kunlari bo'yicha qo'yiladi, to'lov va yagona sinov sanasi yoqiladi. Guruh BOR bo'lsa — hech narsa
+  // qayta yozilmaydi (o'qituvchi keyin o'zgartirganlari saqlanadi).
+  app.post(P + "/service/course-groups", async (req, res, next) => {
+    try {
+      if (!platformKeyMatches(req.get("x-platform-key"))) return res.status(403).json({ message: "Xizmat ruxsati yo‘q" });
+      const groups = z.array(z.object({
+        key: z.string().regex(/^[a-z0-9-]{3,40}$/),
+        name: z.string().trim().min(2).max(80),
+        course: z.enum(["a1", "b1"]),
+        courseTitle: z.string().trim().min(2).max(120),
+        inviteCode: z.string().regex(/^[a-z0-9-]{4,40}$/),
+        startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+        weekdays: z.array(z.number().int().min(1).max(7)).min(1).max(7),
+        time: z.string().regex(/^\d{2}:\d{2}$/),
+        trialUntil: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+      })).min(1).max(10).parse(req.body?.groups);
+      const owner = (await pool.query("SELECT id FROM users WHERE role='admin' AND NOT is_test ORDER BY created_at LIMIT 1")).rows[0];
+      if (!owner) return res.status(409).json({ message: "Admin topilmadi" });
+      const out: any[] = [];
+      for (const g of groups) {
+        const c = await pool.connect();
+        try {
+          await c.query("BEGIN");
+          await c.query("SELECT pg_advisory_xact_lock(7711002)");
+          const course = (await c.query("SELECT id,title FROM cls_courses WHERE source_key=$1", [`${g.course}-pilot`])).rows[0];
+          if (!course) { await c.query("ROLLBACK"); out.push({ key: g.key, error: "kurs hali yo‘q" }); continue; }
+          // Kurs nomi o'quvchiga ko'rinadi: «(sinov)» yorlig'i bo'lsa, haqiqiy nom qo'yiladi.
+          if (/\(sinov\)/.test(course.title)) await c.query("UPDATE cls_courses SET title=$2 WHERE id=$1", [course.id, g.courseTitle]);
+          let group = (await c.query("SELECT id,invite_code FROM cls_groups WHERE source_key=$1", [g.key])).rows[0];
+          let created = false;
+          if (!group) {
+            group = (await c.query(
+              `INSERT INTO cls_groups(course_id,name,invite_code,teacher_id,auto_approve,offer_required,discipline,source_key,
+                                      billing_enabled,trial_days,grace_days,trial_until)
+               VALUES($1,$2,$3,$4,true,true,true,$5,true,7,0,$6) RETURNING id,invite_code`,
+              [course.id, g.name, g.inviteCode, owner.id, g.key, new Date(Date.parse(g.trialUntil + "T23:59:59+05:00"))],
+            )).rows[0];
+            await c.query("INSERT INTO cls_group_staff(group_id,user_id,role) VALUES($1,$2,'teacher') ON CONFLICT DO NOTHING", [group.id, owner.id]);
+            // Jadval: darslar (nazoratlar ham) tartib bo'yicha tanlangan hafta kunlariga, Toshkent vaqti bilan.
+            const lessons = (await c.query("SELECT id FROM cls_lessons WHERE course_id=$1 ORDER BY position", [course.id])).rows;
+            const d = new Date(g.startDate + "T" + g.time + ":00+05:00");
+            const weekday = () => ((new Date(d.getTime() + 5 * 3600e3).getUTCDay() + 6) % 7) + 1;
+            for (const l of lessons) {
+              while (!g.weekdays.includes(weekday())) d.setTime(d.getTime() + 86400e3);
+              await c.query(
+                "INSERT INTO cls_group_lessons(group_id,lesson_id,opens_at,due_at) VALUES($1,$2,$3,$4) ON CONFLICT(group_id,lesson_id) DO NOTHING",
+                [group.id, l.id, d.toISOString(), new Date(d.getTime() + 48 * 3600e3).toISOString()],
+              );
+              d.setTime(d.getTime() + 86400e3);
+            }
+            created = true;
+          }
+          await c.query("COMMIT");
+          out.push({ key: g.key, groupId: group.id, inviteCode: group.invite_code, created });
+        } catch (e) {
+          await c.query("ROLLBACK").catch(() => undefined);
+          throw e;
+        } finally {
+          c.release();
+        }
+      }
+      res.json({ groups: out });
+    } catch (e) {
+      next(e);
+    }
+  });
   app.get(P + "/service/a1-pilot", async (req, res, next) => {
     try {
       if (!platformKeyMatches(req.get("x-platform-key"))) return res.status(403).json({ message: "Xizmat ruxsati yo‘q" });

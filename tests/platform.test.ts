@@ -1774,6 +1774,27 @@ test("classroom live: chat permissions, Zoom join and recording import, recitati
   assert.equal((await (await get(`/groups/${group.id}/chat/unread`, P.h)).json()).unread, 0);
   assert.equal((await (await get(`/groups/${group.id}/chat?after=${tmsg.id}`, P.h)).json()).messages.length, 0);
 
+  /* reaksiya, tahrirlash va o'zgarishlarni boshqalarga yetkazish */
+  const t0 = feed.serverTime;
+  assert.ok(t0, "serverTime qaytadi");
+  assert.equal((await call(`/messages/${tmsg.id}/react`, { emoji: "🙈" }, S.h)).status, 400, "ro'yxatda yo'q emoji");
+  let rx = (await (await call(`/messages/${tmsg.id}/react`, { emoji: "👍" }, S.h)).json()).message;
+  assert.deepEqual(rx.reactions.map((r: any) => [r.emoji, r.count, r.mine]), [["👍", 1, true]]);
+  await call(`/messages/${tmsg.id}/react`, { emoji: "👍" }, P.h);
+  rx = (await (await call(`/messages/${tmsg.id}/react`, { emoji: "❤️" }, S.h)).json()).message;
+  assert.deepEqual(rx.reactions.map((r: any) => [r.emoji, r.count, r.mine]), [["👍", 1, false], ["❤️", 1, true]], "bitta kishi — bitta reaksiya");
+  const smsg = feed.messages[0];
+  assert.equal((await call(`/messages/${smsg.id}`, { body: "O'zgartirdim" }, P.h, "PATCH")).status, 403, "boshqaning xabarini tahrirlab bo'lmaydi");
+  const edited = (await (await call(`/messages/${smsg.id}`, { body: "Assalomu alaykum, ustoz!" }, S.h, "PATCH")).json()).message;
+  assert.equal(edited.edited, true);
+  const upd = await (await get(`/groups/${group.id}/chat?after=${tmsg.id}&since=${encodeURIComponent(t0)}`, P.h)).json();
+  assert.equal(upd.messages.length, 0);
+  assert.deepEqual(upd.updates.map((m: any) => m.id).sort(), [smsg.id, tmsg.id].sort(), "o'zgargan eski xabarlar keladi");
+  assert.equal(upd.updates.find((m: any) => m.id === smsg.id).body, "Assalomu alaykum, ustoz!");
+  assert.equal((await call(`/messages/${tmsg.id}/react`, { emoji: null }, P.h)).status, 200);
+  await pool.query("UPDATE cls_messages SET created_at=now()-interval '3 days' WHERE id=$1", [smsg.id]);
+  assert.equal((await call(`/messages/${smsg.id}`, { body: "Kech" }, S.h, "PATCH")).status, 400, "48 soatdan keyin tahrirlab bo'lmaydi");
+
   assert.equal((await call(`/groups/${group.id}/chat`, { body: "Salom", to: P.id }, S.h)).status, 403, "guruhdoshga yozish yopiq");
   assert.equal((await call(`/groups/${group.id}/chat`, { body: "Ustoz, savol bor", to: T.id }, S.h)).status, 200);
   const threads = await (await get(`/groups/${group.id}/chat/threads`, S.h)).json();

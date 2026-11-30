@@ -40,6 +40,8 @@ function shape(r: any, me: string) {
     mine: r.sender_id === me,
     body: r.deleted_at ? "" : r.body,
     deleted: !!r.deleted_at,
+    edited: !!r.edited_at && !r.deleted_at,
+    reactions: r.deleted_at ? [] : r.reactions || [],
     replyTo: r.reply_to ? { id: Number(r.reply_to), body: r.reply_deleted ? "" : String(r.reply_body || "").slice(0, 140), name: r.reply_name } : null,
     createdAt: r.created_at,
   };
@@ -53,6 +55,45 @@ const SELECT = `SELECT m.*, COALESCE(NULLIF(cm.display_name,''), u.full_name) AS
                   LEFT JOIN cls_messages r ON r.id=m.reply_to
                   LEFT JOIN users ru ON ru.id=r.sender_id
                   LEFT JOIN cls_members rcm ON rcm.group_id=r.group_id AND rcm.user_id=r.sender_id`;
+
+/** Telegramdagidek tezkor reaksiyalar (har kishidan bittadan). */
+export const REACTIONS = ["👍", "❤️", "😂", "😮", "😢", "🙏", "🔥", "👏", "✅", "🤲"];
+
+/** Xabarlarga reaksiyalarni biriktiradi: [{emoji, count, mine, names}] — birinchi qo'yilgan tartibida. */
+async function withReactions(rows: any[], me: string) {
+  const ids = rows.filter((r) => !r.deleted_at).map((r) => Number(r.id));
+  if (!ids.length) return rows;
+  const rs = (
+    await pool.query(
+      `SELECT x.message_id, x.emoji, x.user_id, COALESCE(NULLIF(cm.display_name,''), u.full_name) AS name
+         FROM cls_message_reactions x JOIN cls_messages m ON m.id=x.message_id JOIN users u ON u.id=x.user_id
+         LEFT JOIN cls_members cm ON cm.group_id=m.group_id AND cm.user_id=x.user_id
+        WHERE x.message_id = ANY($1::bigint[]) ORDER BY x.created_at`,
+      [ids],
+    )
+  ).rows;
+  const by = new Map<number, Map<string, { emoji: string; count: number; mine: boolean; names: string[] }>>();
+  for (const r of rs) {
+    const mid = Number(r.message_id);
+    if (!by.has(mid)) by.set(mid, new Map());
+    const g = by.get(mid)!;
+    const e = g.get(r.emoji) || { emoji: r.emoji, count: 0, mine: false, names: [] as string[] };
+    e.count++;
+    if (r.user_id === me) e.mine = true;
+    if (e.names.length < 5) e.names.push(r.name);
+    g.set(r.emoji, e);
+  }
+  for (const r of rows) r.reactions = [...(by.get(Number(r.id))?.values() || [])];
+  return rows;
+}
+
+/** Xabarni ko'rish huquqi: guruh a'zosi; shaxsiy xabar — faqat ikki tomon. */
+async function visibleMessage(id: number, me: string) {
+  const m: any = (await pool.query("SELECT * FROM cls_messages WHERE id=$1", [id])).rows[0] || fail(404, "Xabar topilmadi");
+  const { teacher } = await membership(m.group_id, me);
+  if (m.recipient_id && ![m.recipient_id, m.sender_id].includes(me)) fail(404, "Xabar topilmadi");
+  return { m, teacher };
+}
 
 export function registerClassChat(app: Express) {
   const P = "/api/platform/class";
@@ -144,7 +185,9 @@ export function registerClassChat(app: Express) {
   app.get(P + "/groups/:id/chat", requireAuth, route(async (req) => {
     const id = uuid.parse(req.params.id), me = userOf(req);
     const { group, teacher } = await membership(id, me);
-    const q = z.object({ with: peerId.optional(), after: z.coerce.number().int().min(0).optional(), before: z.coerce.number().int().min(1).optional() }).parse(req.query);
+    const q = z
+      .object({ with: peerId.optional(), after: z.coerce.number().int().min(0).optional(), before: z.coerce.number().int().min(1).optional(), since: z.string().datetime({ offset: true }).optional() })
+      .parse(req.query);
     let where: string, params: unknown[];
     if (q.with) {
       if (!(await canDm(id, me, q.with, teacher, group))) {
@@ -165,6 +208,12 @@ export function registerClassChat(app: Express) {
       rows = (
         await pool.query(`${SELECT} WHERE ${where} ${q.before ? `AND m.id<$${params.length + 1}` : ""} ORDER BY m.id DESC LIMIT 50`, q.before ? [...params, q.before] : params)
       ).rows.reverse();
+    await withReactions(rows, me);
+    // O'zgargan (tahrirlangan, o'chirilgan, reaksiya qo'yilgan) eski xabarlar — ?since=<serverTime> bo'yicha.
+    const updates = q.since
+      ? await withReactions((await pool.query(`${SELECT} WHERE ${where} AND m.changed_at > $${params.length + 1} ORDER BY m.id LIMIT 300`, [...params, q.since])).rows, me)
+      : [];
+    const serverTime = (await pool.query("SELECT now() AS t")).rows[0].t;
     const thread = q.with || "group";
     const lastId = rows.length ? Number(rows[rows.length - 1].id) : 0;
     if (lastId)
@@ -178,7 +227,23 @@ export function registerClassChat(app: Express) {
     const blocked = q.with ? !!(await pool.query("SELECT 1 FROM cls_blocks WHERE user_id=$1 AND blocked_id=$2", [me, q.with])).rowCount : false;
     const canSend = !mutedUntil && (!q.with || (await canDm(id, me, q.with, teacher, group)));
     const pinnedRow = !q.with && group.pinned_message_id ? (await pool.query(`${SELECT} WHERE m.id=$1 AND m.deleted_at IS NULL`, [group.pinned_message_id])).rows[0] : null;
-    return { messages: rows.map((r) => shape(r, me)), canSend, mutedUntil, blocked, teacher, pinned: pinnedRow ? shape(pinnedRow, me) : null };
+    // Shaxsiy suhbatda: suhbatdosh qaysi xabargacha o'qigan (✓✓ belgisi uchun).
+    const peerRead = q.with
+      ? Number((await pool.query("SELECT last_id FROM cls_chat_reads WHERE group_id=$1 AND user_id=$2 AND thread=$3", [id, q.with, me])).rows[0]?.last_id || 0)
+      : null;
+    if (pinnedRow) await withReactions([pinnedRow], me);
+    return {
+      messages: rows.map((r) => shape(r, me)),
+      updates: updates.map((r) => shape(r, me)),
+      serverTime,
+      peerRead,
+      reactions: REACTIONS,
+      canSend,
+      mutedUntil,
+      blocked,
+      teacher,
+      pinned: pinnedRow ? shape(pinnedRow, me) : null,
+    };
   }));
 
   app.post(P + "/groups/:id/chat", requireAuth, route(async (req) => {
@@ -237,6 +302,7 @@ export function registerClassChat(app: Express) {
       await notifyUsers(ids, id, { title: `${group.name}: o‘qituvchi yozdi`, body: preview.slice(0, 140), path: "chat", ref: `gc-${id}-${slot}`, tag: `chat-${id}` });
     }
     const full = (await pool.query(`${SELECT} WHERE m.id=$1`, [row.id])).rows[0];
+    full.reactions = [];
     return { message: shape(full, me) };
   }));
 
@@ -245,7 +311,40 @@ export function registerClassChat(app: Express) {
     const m = (await pool.query("SELECT * FROM cls_messages WHERE id=$1", [id])).rows[0] || fail(404, "Xabar topilmadi");
     const { teacher } = await membership(m.group_id, me);
     if (m.sender_id !== me && !teacher) fail(403, "Faqat o‘z xabaringizni o‘chira olasiz");
-    await pool.query("UPDATE cls_messages SET deleted_at=now() WHERE id=$1 AND deleted_at IS NULL", [id]);
+    await pool.query("UPDATE cls_messages SET deleted_at=now(), changed_at=now() WHERE id=$1 AND deleted_at IS NULL", [id]);
+  }));
+
+  /** O'z xabarini tahrirlash (48 soat ichida). */
+  app.patch(P + "/messages/:id", requireAuth, route(async (req) => {
+    const id = z.coerce.number().int().positive().parse(req.params.id), me = userOf(req);
+    const b = z.object({ body: z.string().trim().max(2000) }).parse(req.body);
+    const { m } = await visibleMessage(id, me);
+    if (m.sender_id !== me) fail(403, "Faqat o‘z xabaringizni tahrirlay olasiz");
+    if (m.deleted_at) fail(400, "Xabar o‘chirilgan");
+    if (Date.now() - new Date(m.created_at).getTime() > 48 * 3600e3) fail(400, "Xabarni yuborilganidan keyin 48 soat ichida tahrirlash mumkin");
+    if (!b.body && !m.file_key) fail(400, "Xabar bo‘sh");
+    if (b.body !== m.body) await pool.query("UPDATE cls_messages SET body=$2, edited_at=now(), changed_at=now() WHERE id=$1", [id, b.body]);
+    const full = (await withReactions((await pool.query(`${SELECT} WHERE m.id=$1`, [id])).rows, me))[0];
+    return { message: shape(full, me) };
+  }));
+
+  /** Reaksiya qo'yish / almashtirish / olib tashlash (emoji: null). */
+  app.post(P + "/messages/:id/react", requireAuth, route(async (req) => {
+    const id = z.coerce.number().int().positive().parse(req.params.id), me = userOf(req);
+    const b = z.object({ emoji: z.string().max(16).nullable() }).parse(req.body);
+    const { m } = await visibleMessage(id, me);
+    if (m.deleted_at) fail(400, "Xabar o‘chirilgan");
+    if (b.emoji && !REACTIONS.includes(b.emoji)) fail(400, "Bu reaksiyani qo‘yib bo‘lmaydi");
+    if (b.emoji)
+      await pool.query(
+        `INSERT INTO cls_message_reactions(message_id,user_id,emoji) VALUES($1,$2,$3)
+         ON CONFLICT(message_id,user_id) DO UPDATE SET emoji=EXCLUDED.emoji, created_at=CASE WHEN cls_message_reactions.emoji=EXCLUDED.emoji THEN cls_message_reactions.created_at ELSE now() END`,
+        [id, me, b.emoji],
+      );
+    else await pool.query("DELETE FROM cls_message_reactions WHERE message_id=$1 AND user_id=$2", [id, me]);
+    await pool.query("UPDATE cls_messages SET changed_at=now() WHERE id=$1", [id]);
+    const full = (await withReactions((await pool.query(`${SELECT} WHERE m.id=$1`, [id])).rows, me))[0];
+    return { message: shape(full, me) };
   }));
 
   app.post(P + "/messages/:id/report", requireAuth, route(async (req) => {

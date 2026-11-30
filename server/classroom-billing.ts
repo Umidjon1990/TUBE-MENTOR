@@ -72,7 +72,7 @@ export async function seedBilling(groupId?: string) {
     args,
   );
   await pool.query(
-    `UPDATE cls_members m SET trial_until = now() + make_interval(days => g.trial_days)
+    `UPDATE cls_members m SET trial_until = COALESCE(g.trial_until, now() + make_interval(days => g.trial_days))
        FROM cls_groups g
       WHERE g.id=m.group_id AND g.billing_enabled ${where} AND m.status='active' AND m.paid_until IS NULL AND m.trial_until IS NULL`,
     args,
@@ -212,11 +212,15 @@ export function registerClassBilling(app: Express) {
       trialDays: z.number().int().min(0).max(30).default(7),
       graceDays: z.number().int().min(0).max(7).default(1),
       monthlyPrice: z.number().int().min(0).max(100_000_000).nullable().default(null),
+      // Hammaga bitta sinov tugash kuni (YYYY-MM-DD, Toshkent kun oxiri); null — qo'shilgan kundan trialDays.
+      trialUntil: ymd.nullable().optional(),
     }).parse(req.body);
     const g = (
       await pool.query(
-        "UPDATE cls_groups SET billing_enabled=$2, trial_days=$3, grace_days=$4, monthly_price=$5 WHERE id=$1 RETURNING id,billing_enabled,trial_days,grace_days,monthly_price",
-        [id, b.enabled, b.trialDays, b.graceDays, b.monthlyPrice || null],
+        `UPDATE cls_groups SET billing_enabled=$2, trial_days=$3, grace_days=$4, monthly_price=$5,
+                trial_until=CASE WHEN $6::boolean THEN $7::timestamptz ELSE trial_until END
+          WHERE id=$1 RETURNING id,billing_enabled,trial_days,grace_days,monthly_price,trial_until`,
+        [id, b.enabled, b.trialDays, b.graceDays, b.monthlyPrice || null, b.trialUntil !== undefined, b.trialUntil ? endOfDay(b.trialUntil) : null],
       )
     ).rows[0];
     if (b.enabled) await seedBilling(id);

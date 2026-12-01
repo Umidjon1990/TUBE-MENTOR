@@ -1865,6 +1865,22 @@ test("classroom live: chat permissions, Zoom join and recording import, recitati
   assert.deepEqual([start.zak, JSON.parse(Buffer.from(start.signature.split(".")[1], "base64url").toString()).role], ["zak-token", 1]);
   const listed = await (await get(`/groups/${group.id}/live`, P.h)).json();
   assert.deepEqual(listed.upcoming.map((s: any) => [s.title, s.canJoin]), [["Hozirgi dars", true], ["Kelasi dars", false]]);
+  /* eslatmalar: 1 soat, 30 va 15 daqiqa oldin — har biri bir marta */
+  {
+    const { remindLiveSessions } = await import("../server/classroom-notify");
+    const titles = async (id: string) =>
+      (await pool.query("SELECT DISTINCT ON (payload->>'title') payload->>'title' AS t, id FROM notification_outbox WHERE kind='class_notice' AND reference_id LIKE $1 ORDER BY payload->>'title', id", [`remind-%-${id}:%`])).rows.map((r: any) => r.t);
+    await remindLiveSessions();
+    assert.deepEqual(await titles(now.id), ["Jonli darsga 15 daqiqa qoldi"]);
+    await pool.query("UPDATE cls_live_sessions SET starts_at=now()+interval '45 minutes' WHERE id=$1", [later.id]);
+    await remindLiveSessions();
+    await pool.query("UPDATE cls_live_sessions SET starts_at=now()+interval '25 minutes' WHERE id=$1", [later.id]);
+    await remindLiveSessions();
+    await remindLiveSessions();
+    assert.deepEqual((await titles(later.id)).filter((t: string) => !t.startsWith("Bugun")), ["Jonli darsga 1 soat qoldi", "Jonli darsga 30 daqiqa qoldi"], "har bosqich bir marta");
+    assert.deepEqual(await titles(now.id), ["Jonli darsga 15 daqiqa qoldi"], "qayta yuborilmaydi");
+    await pool.query("UPDATE cls_live_sessions SET starts_at=now()+interval '2 hours' WHERE id=$1", [later.id]);
+  }
   const att = await (await get(`/admin/live/${now.id}/attendance`, T.h)).json();
   assert.deepEqual(att.people.filter((p: any) => p.joined_at).map((p: any) => p.name), ["Ali"]);
 

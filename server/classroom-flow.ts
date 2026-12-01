@@ -11,7 +11,7 @@ import type { Express, Request } from "express";
 import { z } from "zod";
 import { pool } from "./db";
 import { requireAuth } from "./auth";
-import { ClassError, answersSchema, grade, groupStaff, isTestUser, leaderboard, lessonStates, makeLayout, membership, needGroup, notifyUsers, present, questionSchema, requireStaff, route, uuid } from "./classroom";
+import { ClassError, PREVIEW_OK, answersSchema, grade, groupStaff, isTestUser, leaderboard, lessonStates, makeLayout, membership, needGroup, notifyUsers, present, questionSchema, requireStaff, route, uuid } from "./classroom";
 
 const P = "/api/platform/class";
 const userOf = (req: Request) => String(req.session.userId);
@@ -290,7 +290,8 @@ async function partProgress(groupId: string, userId: string) {
   return new Map<string, { total: number; done: number }>((await pool.query(
     `SELECT p.lesson_id, count(*)::int AS total,
             count(*) FILTER (WHERE (SELECT max(a.percent) FROM cls_part_attempts a WHERE a.part_id=p.id AND a.group_id=$1 AND a.user_id=$2 AND a.submitted_at IS NOT NULL) >= p.pass_percent)::int AS done
-       FROM cls_parts p JOIN cls_lessons l ON l.id=p.lesson_id JOIN cls_groups g ON g.course_id=l.course_id WHERE g.id=$1 GROUP BY p.lesson_id`,
+       FROM cls_parts p JOIN cls_lessons l ON l.id=p.lesson_id JOIN cls_groups g ON g.course_id=l.course_id
+      WHERE g.id=$1 AND ${PREVIEW_OK("p", "$1", "$2")} GROUP BY p.lesson_id`,
     [groupId, userId],
   )).rows.map((r: any) => [r.lesson_id, { total: r.total, done: r.done }]));
 }

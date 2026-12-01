@@ -3,6 +3,9 @@
 //   kind "vocab" — so'zlar (data.words). O'quvchi avval so'zlarni yodlaydi, keyin so'z imtihoni ochiladi.
 // • Har urinishda savollar to'liq nusxasi (va tartibi) urinishning o'zida saqlanadi: to'g'ri javob o'quvchiga
 //   yuborilmaydi, tekshiruv faqat serverda.
+// • kind "listening" — tinglash testi: data.sections (dialog, monolog: audio xeshi + savollar soni) va
+//   data.questions (hamma savollar audio tartibida). previewOnly — faqat sinov hisobi (O'quvchi rejimi) va
+//   o'qituvchilarga ko'rinadi; oddiy o'quvchiga ham, dars jarayoniga ham hisoblanmaydi.
 // • Ovoz: so'zlar, namunaviy gaplar va og'zaki matn gaplari ElevenLabs'dagi klon ovozda BIR MARTA yaratiladi va
 //   omborda saqlanadi (cls_tts). Kalit sozlanmagan bo'lsa 503 — sayt brauzer ovoziga o'tadi.
 // • Sinov hisobi (users.is_test) o'z natijalarini tozalab, darsni boshidan sinab ko'ra oladi.
@@ -15,7 +18,7 @@ import { pool } from "./db";
 import { hashPassword, requireAuth } from "./auth";
 import { platformKeyMatches } from "./platform-bridge";
 import { classStore } from "./class-storage";
-import { ClassError, answersSchema, grade, inviteCode, isTestUser, lessonStates, makeLayout, membership, needCourse, present, questionSchema, requireStaff, route, uuid } from "./classroom";
+import { ClassError, PREVIEW_OK, answersSchema, grade, inviteCode, isTestUser, lessonStates, makeLayout, membership, needCourse, present, questionSchema, requireStaff, route, uuid } from "./classroom";
 import { mainGate } from "./classroom-flow";
 
 const P = "/api/platform/class";
@@ -54,6 +57,23 @@ const partSchema = z.discriminatedUnion("kind", [
     /** O'qish matni (arabcha): savollar ustida ko'rsatiladi (matnni tushunish, matn testi). */
     text: z.string().trim().max(8000).optional(),
     textTitle: z.string().trim().max(200).optional(),
+  }),
+  z.object({
+    kind: z.literal("listening"),
+    title: z.string().trim().min(1).max(200),
+    passPercent: z.number().int().min(0).max(100).default(80),
+    maxAttempts: z.number().int().min(1).max(20).default(3),
+    /** Har audio necha marta eshittiriladi (Milliy sertifikatdagidek — 2). */
+    plays: z.number().int().min(1).max(5).default(2),
+    previewOnly: z.boolean().default(false),
+    sections: z.array(z.object({
+      title: z.string().trim().min(1).max(120),
+      /** Import paytida audioData (mp3, base64) omborga yoziladi va audio xeshiga aylanadi. */
+      audio: z.string().regex(/^[a-f0-9]{40}$/).optional(),
+      audioData: z.string().max(6_000_000).optional(),
+      questions: z.array(questionSchema).min(1).max(30),
+    })).min(1).max(4),
+    ...partExtra,
   }),
   z.object({
     kind: z.literal("vocab"),
@@ -121,23 +141,25 @@ export function vocabExam(data: { words: z.infer<typeof wordSchema>[]; exam?: an
 }
 
 /* ---------------- O'quvchi: dars qismlari ---------------- */
+
 export async function partsFor(lessonId: string, groupId: string, userId: string) {
   const rows = (
     await pool.query(
       `SELECT p.id,p.kind,p.title,p.pass_percent,p.max_attempts,
               CASE WHEN p.kind='vocab' THEN jsonb_array_length(p.data->'words') ELSE jsonb_array_length(p.data->'questions') END AS count,
+              COALESCE((p.data->>'previewOnly')::boolean,false) AS preview_only,
               (SELECT max(a.percent) FROM cls_part_attempts a WHERE a.part_id=p.id AND a.group_id=$2 AND a.user_id=$3 AND a.submitted_at IS NOT NULL)::int AS best,
               (SELECT count(*) FROM cls_part_attempts a WHERE a.part_id=p.id AND a.group_id=$2 AND a.user_id=$3 AND a.submitted_at IS NOT NULL)::int AS attempts,
               EXISTS(SELECT 1 FROM cls_vocab_progress v WHERE v.part_id=p.id AND v.group_id=$2 AND v.user_id=$3) AS learned,
               COALESCE(p.data->'videos','[]'::jsonb) AS videos, p.data->>'section' AS section, (p.data ? 'text') AS has_text, p.data->>'seconds' AS seconds
-         FROM cls_parts p WHERE p.lesson_id=$1 ORDER BY p.position, p.created_at`,
+         FROM cls_parts p WHERE p.lesson_id=$1 AND ${PREVIEW_OK("p", "$2", "$3")} ORDER BY p.position, p.created_at`,
       [lessonId, groupId, userId],
     )
   ).rows;
   return rows.map((r: any) => ({
     id: r.id, kind: r.kind, title: r.title, passPercent: r.pass_percent, maxAttempts: r.max_attempts, count: r.count,
     best: r.best, attempts: r.attempts, passed: r.best !== null && r.best >= r.pass_percent, learned: r.learned, videos: r.videos,
-    section: r.section || null, hasText: !!r.has_text, seconds: r.seconds ? Number(r.seconds) : null,
+    section: r.section || null, hasText: !!r.has_text, seconds: r.seconds ? Number(r.seconds) : null, preview: !!r.preview_only,
   }));
 }
 
@@ -147,6 +169,7 @@ async function partContext(groupId: string, partId: string, userId: string) {
   const state = (await lessonStates(groupId, userId, teacher)).find((s) => s.id === part.lesson_id) || fail(404, "Topshiriq bu guruhga tegishli emas");
   if (!state.unlocked) fail(403, "Bu dars hali ochilmagan");
   const test = !teacher && (await isTestUser(userId));
+  if (part.data?.previewOnly && !teacher && !test) fail(404, "Topshiriq topilmadi");
   return { part, teacher, test, state };
 }
 
@@ -239,6 +262,23 @@ async function storeWordImages(b: ImportLesson) {
         w.img = hash;
         delete w.imageData;
       }
+  // Tinglash audiolari (mp3): bir xil audio bir marta saqlanadi.
+  for (const p of b.parts)
+    if (p.kind === "listening")
+      for (const s of p.sections) {
+        if (!s.audioData) continue;
+        const data = Buffer.from(s.audioData, "base64");
+        const mp3 = (data[0] === 0x49 && data[1] === 0x44 && data[2] === 0x33) || (data[0] === 0xff && (data[1] & 0xe0) === 0xe0);
+        if (!mp3 || data.length > 4_000_000) fail(400, "Tinglash audiosi noto‘g‘ri (mp3, 4 MB gacha)");
+        const hash = createHash("sha256").update(data).digest("hex").slice(0, 40);
+        if (!(await pool.query("SELECT 1 FROM cls_media WHERE hash=$1", [hash])).rowCount) {
+          const key = `class/media/${hash}.mp3`;
+          await classStore().put(key, data, "audio/mpeg");
+          await pool.query("INSERT INTO cls_media(hash,storage_key,content_type) VALUES($1,$2,$3) ON CONFLICT DO NOTHING", [hash, key, "audio/mpeg"]);
+        }
+        s.audio = hash;
+        delete s.audioData;
+      }
   // Tayyor testdagi rasm savollari: so'z raqami → shu so'z rasmining xeshi.
   for (const p of b.parts)
     if (p.kind === "vocab")
@@ -282,7 +322,15 @@ async function importLesson(c: Db, courseId: string, b: ImportLesson) {
     const extra = { ...(p.section ? { section: p.section } : {}), ...(p.intro ? { intro: p.intro } : {}) };
     const data = p.kind === "vocab"
       ? { words: p.words.map(({ imageData: _drop, ...w }) => w), videos: p.videos, exam: p.exam, ...extra, ...(p.seconds ? { seconds: p.seconds } : {}) }
-      : { questions: p.questions, ...extra, ...(p.text ? { text: p.text, textTitle: p.textTitle || "" } : {}) };
+      : p.kind === "listening"
+        ? {
+            sections: p.sections.map((s) => ({ title: s.title, audio: s.audio || null, count: s.questions.length })),
+            questions: p.sections.flatMap((s) => s.questions),
+            plays: p.plays,
+            previewOnly: p.previewOnly,
+            ...extra,
+          }
+        : { questions: p.questions, ...extra, ...(p.text ? { text: p.text, textTitle: p.textTitle || "" } : {}) };
     const ex = (await c.query("SELECT id FROM cls_parts WHERE lesson_id=$1 AND title=$2", [lessonId, p.title])).rows[0];
     const id = ex
       ? (await c.query("UPDATE cls_parts SET kind=$2,position=$3,data=$4,pass_percent=$5,max_attempts=$6 WHERE id=$1 RETURNING id", [ex.id, p.kind, i, JSON.stringify(data), p.passPercent, p.maxAttempts])).rows[0].id
@@ -349,7 +397,7 @@ export function registerClassroomA1(app: Express) {
   app.post(P + "/groups/:id/parts/:partId/attempts", requireAuth, route(async (req) => {
     const groupId = uuid.parse(req.params.id), uid = userOf(req);
     const { part, teacher, test } = await partContext(groupId, uuid.parse(req.params.partId), uid);
-    if (part.kind === "quiz" && !teacher && !test) {
+    if ((part.kind === "quiz" || part.kind === "listening") && !teacher && !test) {
       const gate = await mainGate(groupId, part.lesson_id, uid);
       if (!gate.ok) fail(403, "Avval dars yozuvini ko‘ring (yoki tezkor topshiriqdan 85% oling)");
     }
@@ -362,13 +410,18 @@ export function registerClassroomA1(app: Express) {
       ...(part.kind === "vocab" ? { perQuestion: l.map((x: any) => questionSeconds(q[x.q], part.data.seconds || VOCAB_SECONDS)) } : {}),
       ...(part.data.text ? { text: part.data.text, textTitle: part.data.textTitle || "" } : {}),
       ...(part.data.intro && part.kind !== "vocab" ? { intro: part.data.intro } : {}),
+      // Tinglash: savollar audio tartibida, bo'limlar bo'yicha (dialog — 1..5, monolog — 6..10).
+      ...(part.kind === "listening"
+        ? { plays: part.data.plays || 2, sections: part.data.sections.map((s: any) => ({ title: s.title, count: s.count, audio: s.audio ? `${P}/media/${s.audio}` : null })) }
+        : {}),
     });
     if (open) return { attemptId: open.id, title: part.title, kind: part.kind, questions: present(open.layout.q, open.layout.l), startedAt: open.started_at, ...timing(open.layout.q, open.layout.l) };
     const used = (await pool.query("SELECT count(*)::int AS n FROM cls_part_attempts WHERE part_id=$1 AND group_id=$2 AND user_id=$3 AND submitted_at IS NOT NULL", [part.id, groupId, uid])).rows[0].n;
     const passed = (await pool.query("SELECT max(percent) AS p FROM cls_part_attempts WHERE part_id=$1 AND group_id=$2 AND user_id=$3 AND submitted_at IS NOT NULL", [part.id, groupId, uid])).rows[0].p >= part.pass_percent;
     if (!teacher && !test && !passed && used >= part.max_attempts) fail(409, "Urinishlar soni tugadi. O‘qituvchingizga yozing");
     const questions = part.kind === "vocab" ? vocabExam(part.data) : part.data.questions;
-    const layout = makeLayout(questions);
+    // Tinglashda savollar tartibi saqlanadi (audio tartibida), faqat variantlar aralashtiriladi.
+    const layout = part.kind === "listening" ? makeLayout(questions).sort((x, y) => x.q - y.q) : makeLayout(questions);
     const a = (await pool.query(
       "INSERT INTO cls_part_attempts(part_id,group_id,user_id,layout,max_score) VALUES($1,$2,$3,$4,$5) RETURNING id,started_at",
       [part.id, groupId, uid, JSON.stringify({ q: questions, l: layout }), layout.length],

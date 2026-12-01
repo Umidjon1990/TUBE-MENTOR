@@ -2444,6 +2444,53 @@ test("A1 lesson import: parts, match questions, vocab learn+exam, oral judge, te
   assert.equal(JSON.stringify(ex).includes("correct"), false);
 });
 
+test("listening part: audio stored once, questions keep audio order, preview-only for test accounts and teachers", async () => {
+  const { hashPassword } = await import("../server/auth");
+  const { partsFor } = await import("../server/classroom-a1");
+  const mk = async (u: string, role = "student", isTest = false) => {
+    const id = (await pool.query("INSERT INTO users(full_name,username,password_hash,email_verified,role,is_test) VALUES($1,$1,$2,true,$3,$4) RETURNING id", [u, hashPassword("pass-" + u), role, isTest])).rows[0].id;
+    const t = (await (await post("/api/platform/auth/password", { username: u, password: "pass-" + u })).json()).token;
+    return { id, h: { "x-platform-session": t } };
+  };
+  const T = await mk("ls_admin", "admin"), S = await mk("ls_student"), X = await mk("ls_tester", "student", true);
+  const call = (path: string, body: unknown, extra: Record<string, string>, method = "POST") =>
+    fetch(base + "/api/platform/class" + path, { method, headers: { ...headers, ...extra }, body: JSON.stringify(body) });
+  const course = (await (await call("/admin/courses", { title: "Tinglash" }, T.h)).json()).course;
+  const mp3 = Buffer.concat([Buffer.from("ID3"), Buffer.alloc(200, 7)]).toString("base64");
+  const q = (n: number) => ({ q: "Savol " + n, options: ["to‘g‘ri " + n, "xato", "yana xato"], correct: 0, topic: "so‘z" });
+  const content = {
+    key: "ls-01", position: 1, title: "1-dars", passPercent: 80,
+    parts: [{ kind: "listening", title: "Tinglash", previewOnly: true, sections: [
+      { title: "Dialog", audioData: mp3, questions: [1, 2, 3, 4, 5].map(q) },
+      { title: "Monolog", audioData: mp3, questions: [6, 7, 8, 9, 10].map(q) },
+    ] }],
+  };
+  assert.equal((await call(`/admin/courses/${course.id}/import-lesson`, { ...content, parts: [{ ...content.parts[0], sections: [{ title: "x", audioData: Buffer.from("not audio").toString("base64"), questions: [q(1)] }] }] }, T.h)).status, 400, "mp3 bo'lmasa rad etiladi");
+  const imp = await (await call(`/admin/courses/${course.id}/import-lesson`, content, T.h)).json();
+  const stored = (await pool.query("SELECT data FROM cls_parts WHERE lesson_id=$1", [imp.lessonId])).rows[0].data;
+  assert.equal(stored.sections[0].audio, stored.sections[1].audio, "bir xil audio bir marta saqlanadi");
+  assert.equal(JSON.stringify(stored).includes("audioData"), false);
+  assert.deepEqual(stored.sections.map((x: any) => x.count), [5, 5]);
+  const group = (await (await call("/admin/groups", { courseId: course.id, name: "Tinglash guruhi" }, T.h)).json()).group;
+  await call(`/admin/groups/${group.id}`, { autoApprove: true, offerRequired: false }, T.h, "PATCH");
+  for (const u of [S, X]) await call(`/invite/${group.invite_code}/join`, { phone: "+99890" + String(Math.random()).slice(2, 9), name: "O‘quvchi" }, u.h);
+  assert.equal((await partsFor(imp.lessonId, group.id, S.id)).length, 0, "oddiy o'quvchiga ko'rinmaydi");
+  const xp = await partsFor(imp.lessonId, group.id, X.id);
+  assert.deepEqual(xp.map((p: any) => [p.kind, p.count, p.preview]), [["listening", 10, true]]);
+  assert.equal((await partsFor(imp.lessonId, group.id, T.id)).length, 1, "admin ko'radi");
+  const at = await (await call(`/groups/${group.id}/parts/${xp[0].id}/attempts`, {}, X.h)).json();
+  assert.deepEqual(at.questions.map((x: any) => x.q), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) => "Savol " + n), "audio tartibida");
+  assert.deepEqual([at.plays, at.sections.map((x: any) => [x.title, x.count])], [2, [["Dialog", 5], ["Monolog", 5]]]);
+  assert.equal(JSON.stringify(at).includes("correct"), false);
+  const audio = await fetch(base + at.sections[0].audio, { headers: { ...headers, ...X.h } });
+  assert.deepEqual([audio.status, audio.headers.get("content-type")], [200, "audio/mpeg"]);
+  const answers = at.questions.map((x: any) => x.options.findIndex((o: string) => o.startsWith("to‘g‘ri")));
+  const r = await (await call(`/part-attempts/${at.attemptId}/submit`, { answers }, X.h)).json();
+  assert.deepEqual([r.percent, r.passed], [100, true]);
+  await pool.query("UPDATE cls_parts SET data = data || '{\"previewOnly\": false}'::jsonb WHERE lesson_id=$1", [imp.lessonId]);
+  assert.equal((await partsFor(imp.lessonId, group.id, S.id)).length, 1, "hammaga ochilganda ko'rinadi");
+});
+
 test("A1 pilot seed: service key only, creates course, group, lesson and the admin's test student once", async () => {
   const lesson = { key: "a1-01", position: 1, title: "1-dars", quick: { questions: [{ q: "S", options: ["a", "b"], correct: 0 }] }, parts: [{ kind: "vocab", title: "So‘zlar", words: ["قلم:Qalam", "كتاب:Kitob", "باب:Eshik", "بيت:Uy"].map((x) => ({ ar: x.split(":")[0], uz: x.split(":")[1] })) }] };
   const url = base + "/api/platform/class/service/a1-pilot";

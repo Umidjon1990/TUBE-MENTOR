@@ -132,19 +132,39 @@ export async function processClassNotices(limit = 25) {
   }
 }
 
-/** Jonli darsdan 15 daqiqa oldin eslatma. */
+/** Jonli dars eslatmalari: dars kuni ertalab (08:00), 1 soat, 30 daqiqa va 15 daqiqa oldin — har biri bir marta. */
+export const LIVE_REMINDERS: { stage: string; from: string; to: string; title: string; body: (title: string, time: string) => string; urgent?: boolean }[] = [
+  // Ertalabki: dars kuni (Toshkent) soat 08:00 dan, darsga 1 soatdan ko'proq qolgan bo'lsa.
+  { stage: "morning", from: "", to: "", title: "Bugun jonli dars bor", body: (t, h) => `${t} — bugun soat ${h} da. Kechikmang!`, urgent: true },
+  { stage: "60", from: "60 minutes", to: "31 minutes", title: "Jonli darsga 1 soat qoldi", body: (t, h) => `${t} — soat ${h} da boshlanadi`, urgent: true },
+  { stage: "30", from: "30 minutes", to: "16 minutes", title: "Jonli darsga 30 daqiqa qoldi", body: (t, h) => `${t} — soat ${h} da boshlanadi`, urgent: true },
+  { stage: "15", from: "15 minutes", to: "-5 minutes", title: "Jonli darsga 15 daqiqa qoldi", body: (t, h) => `${t} — soat ${h} da. Darsga kirish ochildi`, urgent: true },
+];
 export async function remindLiveSessions() {
-  const due = (
-    await pool.query(
-      `UPDATE cls_live_sessions SET reminded_at=now()
-        WHERE reminded_at IS NULL AND status='scheduled' AND starts_at <= now()+interval '15 minutes' AND starts_at > now()-interval '5 minutes'
-        RETURNING id,group_id,title,starts_at`,
-    )
-  ).rows;
-  for (const s of due) {
-    const ids = (await pool.query("SELECT user_id FROM cls_members WHERE group_id=$1 AND status='active'", [s.group_id])).rows.map((r: any) => r.user_id);
-    const time = new Date(new Date(s.starts_at).getTime() + TASHKENT).toISOString().slice(11, 16);
-    await enqueueClassNotice(ids, s.group_id, { title: "Jonli dars tez orada", body: `${s.title} — soat ${time} da boshlanadi`, path: "jonli", ref: `remind-${s.id}`, urgent: true });
+  for (const r of LIVE_REMINDERS) {
+    const window =
+      r.stage === "morning"
+        ? `now() >= (date_trunc('day', s.starts_at AT TIME ZONE 'Asia/Tashkent') AT TIME ZONE 'Asia/Tashkent') + interval '8 hours'
+           AND s.starts_at > now() + interval '61 minutes'
+           AND (s.starts_at AT TIME ZONE 'Asia/Tashkent')::date = (now() AT TIME ZONE 'Asia/Tashkent')::date`
+        : `s.starts_at <= now() + interval '${r.from}' AND s.starts_at > now() + interval '${r.to}'`;
+    const due = (
+      await pool.query(
+        `INSERT INTO cls_live_reminders(session_id,stage)
+           SELECT s.id, $1 FROM cls_live_sessions s JOIN cls_groups g ON g.id=s.group_id
+            WHERE s.status='scheduled' AND NOT g.archived AND ${window}
+         ON CONFLICT DO NOTHING
+         RETURNING session_id`,
+        [r.stage],
+      )
+    ).rows;
+    for (const { session_id } of due) {
+      const s = (await pool.query("SELECT id,group_id,title,starts_at FROM cls_live_sessions WHERE id=$1", [session_id])).rows[0];
+      if (r.stage === "15") await pool.query("UPDATE cls_live_sessions SET reminded_at=now() WHERE id=$1", [s.id]);
+      const ids = (await pool.query("SELECT user_id FROM cls_members WHERE group_id=$1 AND status='active'", [s.group_id])).rows.map((x: any) => x.user_id);
+      const time = new Date(new Date(s.starts_at).getTime() + TASHKENT).toISOString().slice(11, 16);
+      await enqueueClassNotice(ids, s.group_id, { title: r.title, body: r.body(s.title, time), path: "jonli", ref: `remind-${r.stage}-${s.id}`, urgent: r.urgent });
+    }
   }
 }
 

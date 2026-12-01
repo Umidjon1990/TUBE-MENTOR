@@ -273,6 +273,7 @@ export function registerClassZoom(app: Express) {
         [id, b.title ?? null, b.startsAt ?? null, b.durationMinutes ?? null],
       )
     ).rows[0];
+    if (b.startsAt) await pool.query("DELETE FROM cls_live_reminders WHERE session_id=$1", [id]);
     if (b.startsAt) await notifyGroup(u.group_id, { title: "Jonli dars vaqti o‘zgardi", body: `${u.title} — ${localTime(u.starts_at)}`, path: "jonli", ref: `live-move-${id}-${Date.now()}` });
     return { session: publicSession(u) };
   }));

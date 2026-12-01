@@ -191,6 +191,11 @@ type LessonRow = { id: string; position: number; kind: string; title: string; pa
 export type LessonState = LessonRow & { unlocked: boolean; reason: "open" | "date" | "previous" | "unscheduled" | "live"; best: number | null; attempts: number; passed: boolean };
 
 /** Sinov hisobi (admin "O'quvchi sifatida kirish"): barcha qulflar ochiq, urinishlar cheklanmaydi, jarima yozilmaydi. */
+/** SQL shart: qism hammaga ochiq yoki foydalanuvchi sinov hisobi / admin / guruh o'qituvchisi (previewOnly qismlar uchun). */
+export const PREVIEW_OK = (alias: string, groupParam: string, userParam: string) =>
+  `(NOT COALESCE((${alias}.data->>'previewOnly')::boolean,false)
+     OR EXISTS(SELECT 1 FROM users pu WHERE pu.id=${userParam} AND (pu.is_test OR pu.role='admin'))
+     OR EXISTS(SELECT 1 FROM cls_group_staff ps WHERE ps.group_id=${groupParam} AND ps.user_id=${userParam}))`;
 export async function isTestUser(userId: string) {
   return !!(await pool.query("SELECT is_test FROM users WHERE id=$1", [userId])).rows[0]?.is_test;
 }

@@ -160,8 +160,11 @@ export function registerClassStaff(app: Express) {
     const unread = (
       await pool.query(
         `SELECT count(*)::int AS n FROM cls_messages m
-          WHERE m.group_id = ANY($1::uuid[]) AND m.sender_id<>$2 AND m.deleted_at IS NULL AND (m.recipient_id IS NULL OR m.recipient_id=$2)
-            AND m.id > COALESCE((SELECT last_id FROM cls_chat_reads r WHERE r.group_id=m.group_id AND r.user_id=$2 AND r.thread = CASE WHEN m.recipient_id IS NULL THEN 'group' ELSE m.sender_id END),0)`,
+          WHERE m.group_id = ANY($1::uuid[]) AND m.sender_id<>$2 AND m.deleted_at IS NULL
+            AND (m.recipient_id IS NULL OR m.recipient_id=$2
+                 OR (m.recipient_id IN (SELECT gs.user_id FROM cls_group_staff gs WHERE gs.group_id=m.group_id)
+                     AND NOT EXISTS(SELECT 1 FROM cls_group_staff gs WHERE gs.group_id=m.group_id AND gs.user_id=m.sender_id)))
+            AND m.id > COALESCE((SELECT last_id FROM cls_chat_reads r WHERE r.group_id=m.group_id AND r.user_id=COALESCE(m.recipient_id,$2) AND r.thread = CASE WHEN m.recipient_id IS NULL THEN 'group' ELSE m.sender_id END),0)`,
         [ids, me],
       )
     ).rows[0].n;
@@ -241,15 +244,28 @@ export function registerClassStaff(app: Express) {
       }
     }
     if (q.filter !== "groups") {
+      // O'z yozishmalarim + boshqaruvchi bo'lgan guruhlarda o'quvchilarning boshqa o'qituvchi hisobi bilan yozishmalari (via).
+      const managed = groups.filter((g) => g.my_role !== "assistant").map((g) => g.id);
       const rows = (
         await pool.query(
-          `SELECT x.group_id, x.other, max(x.id) AS last_id,
+          `WITH x AS (
+             SELECT m.id, m.group_id, m.sender_id, m.deleted_at, s.via,
+                    CASE WHEN m.sender_id=s.via THEN m.recipient_id ELSE m.sender_id END AS other
+               FROM cls_messages m
+               CROSS JOIN LATERAL (
+                 SELECT $2::varchar AS via WHERE $2 IN (m.sender_id, m.recipient_id)
+                 UNION
+                 SELECT gs.user_id FROM cls_group_staff gs
+                  WHERE gs.group_id=m.group_id AND m.group_id = ANY($3::uuid[]) AND gs.user_id IN (m.sender_id, m.recipient_id) AND gs.user_id<>$2
+               ) s
+              WHERE m.group_id = ANY($1::uuid[]) AND m.recipient_id IS NOT NULL)
+           SELECT x.group_id, x.other, x.via, max(x.id) AS last_id,
                   count(*) FILTER (WHERE x.sender_id=x.other AND x.deleted_at IS NULL
-                     AND x.id > COALESCE((SELECT last_id FROM cls_chat_reads r WHERE r.group_id=x.group_id AND r.user_id=$2 AND r.thread=x.other),0))::int AS unread
-             FROM (SELECT m.*, CASE WHEN m.sender_id=$2 THEN m.recipient_id ELSE m.sender_id END AS other
-                     FROM cls_messages m WHERE m.group_id = ANY($1::uuid[]) AND m.recipient_id IS NOT NULL AND (m.sender_id=$2 OR m.recipient_id=$2)) x
-            GROUP BY x.group_id, x.other`,
-          [ids, me],
+                     AND x.id > COALESCE((SELECT last_id FROM cls_chat_reads r WHERE r.group_id=x.group_id AND r.user_id=x.via AND r.thread=x.other),0))::int AS unread
+             FROM x
+            WHERE x.other<>$2 AND (x.via=$2 OR NOT EXISTS(SELECT 1 FROM cls_group_staff gs WHERE gs.group_id=x.group_id AND gs.user_id=x.other))
+            GROUP BY x.group_id, x.other, x.via`,
+          [ids, me, managed],
         )
       ).rows;
       for (const r of rows) {
@@ -257,8 +273,10 @@ export function registerClassStaff(app: Express) {
         const person = (
           await pool.query("SELECT COALESCE(NULLIF(m.display_name,''),u.full_name) AS name, m.phone FROM users u LEFT JOIN cls_members m ON m.group_id=$1 AND m.user_id=u.id WHERE u.id=$2", [r.group_id, r.other])
         ).rows[0];
+        const viaName = r.via === me ? null : (await pool.query("SELECT full_name FROM users WHERE id=$1", [r.via])).rows[0]?.full_name || "o‘qituvchi";
         threads.push({
           type: "dm", groupId: r.group_id, groupName: names.get(r.group_id), userId: r.other, title: person?.name || "—", phone: person?.phone || null,
+          via: r.via === me ? null : r.via, viaName,
           staff: !!(await groupRole(r.group_id, r.other)), last: preview(last), unread: r.unread, sortId: Number(r.last_id),
         });
       }

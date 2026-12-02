@@ -874,7 +874,7 @@ export function registerClassroom(app: Express) {
 /* ------------------------------------------------------------------ */
 /* Bildirishnomalar: keyingi bosqichda push qo'shiladi; hozir Telegram  */
 /* ------------------------------------------------------------------ */
-export type ClassNotice = { title: string; body: string; path: string; ref?: string; urgent?: boolean; tag?: string };
+export type ClassNotice = { title: string; body: string; path: string; ref?: string; urgent?: boolean; tag?: string; /** Shaxsiy xabar: Telegram'da «Reply» bilan javob berish uchun. */ dm?: { from: string } };
 let notifier: (userIds: string[], groupId: string, notice: ClassNotice) => Promise<void> = async () => undefined;
 export function setClassNotifier(fn: typeof notifier) {
   notifier = fn;

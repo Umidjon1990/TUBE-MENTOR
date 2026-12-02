@@ -360,6 +360,8 @@ async function processTelegramUpdate(update: TelegramUpdate) {
       const who = (await pool.query("SELECT COALESCE(NULLIF(m.display_name,''),u.full_name) AS n FROM users u LEFT JOIN cls_members m ON m.group_id=$1 AND m.user_id=u.id WHERE u.id=$2", [thread.group_id, thread.peer_id])).rows[0]?.n || "";
       return reply(update.update_id, "class-dm", chatId, sent ? `✅ Javob yuborildi: ${who}` : "Javob yuborilmadi: bu yozishma yopilgan yoki guruh faol emas. Saytdan yozing.");
     }
+    // O'quvchi xabari bo'lmagan xabarga (masalan, «✅ Javob yuborildi» yoki eski bildirishnomaga) Reply qilingan.
+    return reply(update.update_id, "class-dm-miss", chatId, "⚠️ Javob yuborilmadi. «… sizga yozdi» degan bildirishnomaning o‘ziga «Reply» qiling (19:30 dan oldin kelgan eski xabarlarga javob berib bo‘lmaydi — ularga saytdan yozing).");
   }
   const actor = await adminActor(telegramId, chatId);
   if (/^\/support(?:@[A-Za-z0-9_]+)?(?:\s|$)/.test(text)) {
@@ -406,7 +408,7 @@ async function processTelegramUpdate(update: TelegramUpdate) {
     return;
   }
   await reply(update.update_id, "help", chatId, actor
-    ? "To‘lovni bank hisobida tekshiring. Buyruqlar: /approve BUYURTMA_ID BANK_TRANZAKSIYA_ID; /reject BUYURTMA_ID sabab; /info BUYURTMA_ID sabab. To‘liq buyurtmalar saytning admin kabinetida."
+    ? "⚠️ Bu xabar hech kimga yuborilmadi. O‘quvchiga javob berish uchun uning «… sizga yozdi» bildirishnomasini Reply qilib yozing.\n\nTo‘lov buyruqlari: /approve BUYURTMA_ID BANK_TRANZAKSIYA_ID; /reject BUYURTMA_ID sabab; /info BUYURTMA_ID sabab."
     : "Botni ulash uchun TUBE MENTOR profilidagi «Telegram botni ulash» tugmasidan foydalaning. Yordam olish yoki qaytarish bo‘yicha murojaat uchun /support buyrug‘ini yuboring. Darslar va to‘lovlar saytning o‘zida boshqariladi.");
 }
 

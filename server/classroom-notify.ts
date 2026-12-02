@@ -72,10 +72,12 @@ export async function enqueueClassNotice(userIds: string[], groupId: string, not
     if (!ids.length) continue;
     await pool.query(
       `INSERT INTO notification_outbox(kind,reference_id,payload,next_attempt_at)
-       SELECT 'class_notice', $1 || ':' || u, json_build_object('userId',u,'title',$2::text,'body',$3::text,'path',$4::text,'tag',$5::text), now()+($6*interval '1 second')
+       SELECT 'class_notice', $1 || ':' || u,
+              json_build_object('userId',u,'title',$2::text,'body',$3::text,'path',$4::text,'tag',$5::text,'groupId',$8::text,'dmFrom',$9::text,'staff',$10::boolean),
+              now()+($6*interval '1 second')
          FROM unnest($7::text[]) AS u
        ON CONFLICT(kind,reference_id) DO NOTHING`,
-      [ref, notice.title.slice(0, 120), notice.body.slice(0, 300), path, notice.tag || groupId, delay, ids],
+      [ref, notice.title.slice(0, 120), notice.body.slice(0, 1500), path, notice.tag || groupId, delay, ids, groupId, notice.dm?.from || null, path.startsWith("/ustoz")],
     );
   }
 }
@@ -105,7 +107,14 @@ async function deliver(job: any) {
       if (error?.statusCode === 404 || error?.statusCode === 410) await pool.query("DELETE FROM cls_push_subscriptions WHERE endpoint=$1", [s.endpoint]);
     }
   }
-  if (!delivered) await sendBotMessage(userId, `${p.title}\n${p.body}`, { text: "Ochish", url: portal() + p.path }).catch(() => false);
+  // Shaxsiy xabar o'qituvchiga doim Telegram'ga ham boradi: «Reply» bilan javob berish mumkin.
+  const dm = p.dmFrom && p.groupId ? { group: String(p.groupId), from: String(p.dmFrom) } : null;
+  if (!delivered || (dm && p.staff)) {
+    const text = dm ? `${p.title}\n${p.body}\n\n↩️ Javob berish uchun shu xabarga «Reply» qilib yozing.` : `${p.title}\n${p.body}`;
+    const sent = await sendBotMessage(userId, text, { text: "Saytda ochish", url: portal() + p.path }).catch(() => null);
+    if (sent && dm && sent.messageId)
+      await pool.query("INSERT INTO cls_bot_threads(chat_id,message_id,group_id,recipient_id,peer_id) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING", [sent.chatId, sent.messageId, dm.group, userId, dm.from]);
+  }
   return delivered;
 }
 

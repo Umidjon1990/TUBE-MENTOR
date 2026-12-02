@@ -18,7 +18,7 @@ const upload = multer({
 type Row = Record<string, any>;
 type TelegramUpdate = {
   update_id: number;
-  message?: { message_id: number; text?: string; from?: { id: number; is_bot?: boolean }; chat: { id: number; type: string } };
+  message?: { message_id: number; text?: string; from?: { id: number; is_bot?: boolean }; chat: { id: number; type: string }; reply_to_message?: { message_id: number } };
   callback_query?: { id: string; data?: string; from: { id: number; is_bot?: boolean }; message?: { chat: { id: number; type: string } } };
 };
 
@@ -86,6 +86,10 @@ function config() {
 
 let botIdentity: { tokenHash: string; username: string; expires: number } | undefined;
 async function botCall<T = unknown>(method: string, body: Record<string, unknown> | FormData = {}): Promise<T> {
+  if (botCallOverride) return (await botCallOverride(method, body)) as T;
+  return botCallImpl<T>(method, body);
+}
+async function botCallImpl<T = unknown>(method: string, body: Record<string, unknown> | FormData = {}): Promise<T> {
   const current = config();
   if (!current.available) throw new Error("Bot configuration is incomplete");
   let response: Response;
@@ -120,9 +124,14 @@ export async function sendBotMessage(userId: string, text: string, button?: { te
   if (!config().available) return false;
   const target = (await pool.query("SELECT l.chat_id,u.is_active FROM telegram_bot_links l JOIN users u ON u.id=l.user_id WHERE l.user_id=$1", [userId])).rows[0];
   if (!target || target.is_active === false) return false;
-  await botCall("sendMessage", { chat_id: target.chat_id, text: text.slice(0, 4000), ...(button ? { reply_markup: { inline_keyboard: [[button]] } } : {}) });
-  return true;
+  const sent = await botCall<{ message_id?: number }>("sendMessage", { chat_id: target.chat_id, text: text.slice(0, 4000), ...(button ? { reply_markup: { inline_keyboard: [[button]] } } : {}) });
+  return { chatId: String(target.chat_id), messageId: Number(sent?.message_id || 0) };
 }
+/** Testlar uchun: Telegram'ga chiqmasdan bot xabarini «yuborish». */
+export function setBotCallForTests(fn: typeof botCallImpl | undefined) {
+  botCallOverride = fn;
+}
+let botCallOverride: typeof botCallImpl | undefined;
 async function activeAdminLinks() {
   const allowlist = [...config().adminIds];
   if (!allowlist.length) return [];
@@ -335,6 +344,23 @@ async function processTelegramUpdate(update: TelegramUpdate) {
   const text = (update.message?.text || "").trim();
   const start = /^\/start(?:@[A-Za-z0-9_]+)?\s+([A-Za-z0-9_-]{32})$/.exec(text);
   if (start) return linkBot(update, start[1], telegramId, chatId);
+  // Sinfxona: shaxsiy xabar bildirishnomasiga «Reply» — javob saytdagi yozishmaga tushadi.
+  const replyTo = update.message?.reply_to_message?.message_id;
+  if (replyTo && text && !text.startsWith("/")) {
+    const thread = (
+      await pool.query(
+        `SELECT t.* FROM cls_bot_threads t JOIN telegram_bot_links l ON l.user_id=t.recipient_id AND l.chat_id=t.chat_id
+          WHERE t.chat_id=$1 AND t.message_id=$2 AND l.telegram_user_id=$3`,
+        [chatId, replyTo, telegramId],
+      )
+    ).rows[0];
+    if (thread) {
+      const { postDirectFromTelegram } = await import("./classroom-chat");
+      const sent = await postDirectFromTelegram(thread.group_id, thread.recipient_id, thread.peer_id, text).catch(() => null);
+      const who = (await pool.query("SELECT COALESCE(NULLIF(m.display_name,''),u.full_name) AS n FROM users u LEFT JOIN cls_members m ON m.group_id=$1 AND m.user_id=u.id WHERE u.id=$2", [thread.group_id, thread.peer_id])).rows[0]?.n || "";
+      return reply(update.update_id, "class-dm", chatId, sent ? `✅ Javob yuborildi: ${who}` : "Javob yuborilmadi: bu yozishma yopilgan yoki guruh faol emas. Saytdan yozing.");
+    }
+  }
   const actor = await adminActor(telegramId, chatId);
   if (/^\/support(?:@[A-Za-z0-9_]+)?(?:\s|$)/.test(text)) {
     await enqueue("telegram_reply", `${update.update_id}:support`, {

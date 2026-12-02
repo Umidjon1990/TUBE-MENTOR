@@ -28,6 +28,18 @@ async function canDm(groupId: string, me: string, other: string, teacher: boolea
   return !blocked;
 }
 
+/**
+ * Guruhni boshqaruvchi o'qituvchi (yoki sayt admini) guruhdagi boshqa o'qituvchi hisobi nomidan shaxsiy yozishmani
+ * ko'ra va javob bera oladi — bir odamning ikki hisobi (masalan, «Umid Admin» va asosiy hisob) bo'lsa xabarlar yo'qolmaydi.
+ */
+export async function actingAs(groupId: string, me: string, via?: string | null) {
+  if (!via || via === me) return me;
+  const mine = await groupRole(groupId, me);
+  if (!mine || mine === "assistant") fail(403, "Bu yozishmani ko‘rish huquqingiz yo‘q");
+  if (!(await groupRole(groupId, via))) fail(403, "Bu yozishmani ko‘rish huquqingiz yo‘q");
+  return via;
+}
+
 function shape(r: any, me: string) {
   return {
     id: Number(r.id),
@@ -183,11 +195,13 @@ export function registerClassChat(app: Express) {
 
   /** Xabarlar: ?with=<userId> shaxsiy suhbat, bo'lmasa guruh chati. ?after=<id> faqat yangilari. */
   app.get(P + "/groups/:id/chat", requireAuth, route(async (req) => {
-    const id = uuid.parse(req.params.id), me = userOf(req);
+    const id = uuid.parse(req.params.id);
+    let me = userOf(req);
     const { group, teacher } = await membership(id, me);
     const q = z
-      .object({ with: peerId.optional(), after: z.coerce.number().int().min(0).optional(), before: z.coerce.number().int().min(1).optional(), since: z.string().datetime({ offset: true }).optional() })
+      .object({ with: peerId.optional(), via: peerId.optional(), after: z.coerce.number().int().min(0).optional(), before: z.coerce.number().int().min(1).optional(), since: z.string().datetime({ offset: true }).optional() })
       .parse(req.query);
+    if (q.via && q.with) me = await actingAs(id, me, q.via);
     let where: string, params: unknown[];
     if (q.with) {
       if (!(await canDm(id, me, q.with, teacher, group))) {
@@ -247,16 +261,20 @@ export function registerClassChat(app: Express) {
   }));
 
   app.post(P + "/groups/:id/chat", requireAuth, route(async (req) => {
-    const id = uuid.parse(req.params.id), me = userOf(req);
+    const id = uuid.parse(req.params.id);
+    let me = userOf(req);
     const { group, teacher } = await membership(id, me);
     const b = z
       .object({
         body: z.string().trim().max(2000).optional().default(""),
         to: peerId.optional().nullable(),
+        /** O'qituvchi: guruhdagi boshqa o'qituvchi hisobi nomidan javob (shu yozishmada). */
+        as: peerId.optional().nullable(),
         replyTo: z.number().int().positive().optional().nullable(),
         file: z.object({ data: z.string().min(50).max(14_000_000), mime: z.string().max(100), name: z.string().trim().max(200).optional().default(""), seconds: z.number().min(0).max(120).optional() }).optional().nullable(),
       })
       .parse(req.body);
+    if (b.as && b.to) me = await actingAs(id, me, b.as);
     const attachment = b.file ? checkAttachment(Buffer.from(b.file.data, "base64"), b.file.mime, b.file.name, b.file.seconds) : null;
     if (!b.body && !attachment) fail(400, "Xabar bo‘sh");
     if (!teacher) {
@@ -296,7 +314,18 @@ export function registerClassChat(app: Express) {
     if (b.to) {
       const blockedByTarget = (await pool.query("SELECT 1 FROM cls_blocks WHERE user_id=$1 AND blocked_id=$2", [b.to, me])).rowCount;
       if (!blockedByTarget)
-        await notifyUsers([b.to], id, { title: `${name} sizga yozdi`, body: preview.slice(0, 140), path: `chat?with=${encodeURIComponent(me)}`, ref: `dm-${id}-${me}-${slot}`, tag: `dm-${me}` });
+      {
+        // O'qituvchiga har bir xabar alohida keladi (Telegram'da «Reply» bilan javob berish uchun); o'quvchiga — 10 daqiqada bittadan.
+        const toStaff = !!(await groupRole(id, b.to));
+        await notifyUsers([b.to], id, {
+          title: `${name} sizga yozdi`,
+          body: preview.slice(0, toStaff ? 1500 : 140),
+          path: `chat?with=${encodeURIComponent(me)}`,
+          ref: toStaff ? `dm-${id}-${me}-m${row.id}` : `dm-${id}-${me}-${slot}`,
+          tag: `dm-${me}`,
+          dm: { from: me },
+        });
+      }
     } else if (teacher) {
       const ids = (await pool.query("SELECT user_id FROM cls_members WHERE group_id=$1 AND status='active' AND user_id<>$2", [id, me])).rows.map((r: any) => r.user_id);
       await notifyUsers(ids, id, { title: `${group.name}: o‘qituvchi yozdi`, body: preview.slice(0, 140), path: "chat", ref: `gc-${id}-${slot}`, tag: `chat-${id}` });
@@ -454,4 +483,32 @@ export function checkAttachment(data: Buffer, declared: string, name: string, se
   if (data.length > LIMITS[kind]) fail(413, kind === "voice" ? "Ovozli xabar juda uzun (1 daqiqagacha)" : "Fayl juda katta (rasm 6 MB, PDF 10 MB gacha)");
   if (kind === "voice" && (seconds ?? 0) > 125) fail(400, "Ovozli xabar 2 daqiqadan oshmasin");
   return { kind, mime, ext, data, name: (name || (kind === "voice" ? "ovoz" : kind === "image" ? "rasm" : "hujjat") + "." + ext).slice(0, 200), seconds: kind === "voice" ? Math.round(seconds ?? 0) : undefined };
+}
+
+/** Telegram'dan «Reply» bilan kelgan javob: shaxsiy yozishmaga oddiy matnli xabar sifatida qo'shiladi. */
+export async function postDirectFromTelegram(groupId: string, senderId: string, toId: string, text: string) {
+  const body = text.trim().slice(0, 2000);
+  if (!body) return null;
+  const { group, teacher } = await membership(groupId, senderId);
+  if (!(await canDm(groupId, senderId, toId, teacher, group))) return null;
+  const row = (await pool.query("INSERT INTO cls_messages(group_id,sender_id,recipient_id,body,kind) VALUES($1,$2,$3,$4,'text') RETURNING id", [groupId, senderId, toId, body])).rows[0];
+  await pool.query(
+    `INSERT INTO cls_chat_reads(group_id,user_id,thread,last_id) VALUES($1,$2,$3,$4)
+     ON CONFLICT(group_id,user_id,thread) DO UPDATE SET last_id=GREATEST(cls_chat_reads.last_id,EXCLUDED.last_id)`,
+    [groupId, senderId, toId, row.id],
+  );
+  const name = (await pool.query("SELECT COALESCE(NULLIF(m.display_name,''),u.full_name) AS n FROM users u LEFT JOIN cls_members m ON m.group_id=$1 AND m.user_id=u.id WHERE u.id=$2", [groupId, senderId])).rows[0]?.n || "";
+  const blocked = (await pool.query("SELECT 1 FROM cls_blocks WHERE user_id=$1 AND blocked_id=$2", [toId, senderId])).rowCount;
+  if (!blocked) {
+    const toStaff = !!(await groupRole(groupId, toId));
+    await notifyUsers([toId], groupId, {
+      title: `${name} sizga yozdi`,
+      body: body.slice(0, toStaff ? 1500 : 140),
+      path: `chat?with=${encodeURIComponent(senderId)}`,
+      ref: `dm-${groupId}-${senderId}-m${row.id}`,
+      tag: `dm-${senderId}`,
+      dm: { from: senderId },
+    });
+  }
+  return Number(row.id);
 }

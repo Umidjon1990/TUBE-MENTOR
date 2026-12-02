@@ -245,6 +245,19 @@ export const importSchema = z.object({
 
 type ImportLesson = z.infer<typeof importSchema>;
 /** So'z rasmlarini omborga yozadi (bir xil rasm bir marta) va so'zga xeshini qo'yadi. Tranzaksiyadan oldin chaqiriladi. */
+// Tinglash audiosi (mp3) — xesh bo'yicha bir marta saqlanadi; xeshni qaytaradi.
+async function storeAudio(data: Buffer) {
+  const mp3 = (data[0] === 0x49 && data[1] === 0x44 && data[2] === 0x33) || (data[0] === 0xff && (data[1] & 0xe0) === 0xe0);
+  if (!mp3 || data.length > 4_000_000) fail(400, "Tinglash audiosi noto‘g‘ri (mp3, 4 MB gacha)");
+  const hash = createHash("sha256").update(data).digest("hex").slice(0, 40);
+  if (!(await pool.query("SELECT 1 FROM cls_media WHERE hash=$1", [hash])).rowCount) {
+    const key = `class/media/${hash}.mp3`;
+    await classStore().put(key, data, "audio/mpeg");
+    await pool.query("INSERT INTO cls_media(hash,storage_key,content_type) VALUES($1,$2,$3) ON CONFLICT DO NOTHING", [hash, key, "audio/mpeg"]);
+  }
+  return hash;
+}
+
 async function storeWordImages(b: ImportLesson) {
   for (const p of b.parts)
     if (p.kind === "vocab")
@@ -267,15 +280,7 @@ async function storeWordImages(b: ImportLesson) {
     if (p.kind === "listening")
       for (const s of p.sections) {
         if (!s.audioData) continue;
-        const data = Buffer.from(s.audioData, "base64");
-        const mp3 = (data[0] === 0x49 && data[1] === 0x44 && data[2] === 0x33) || (data[0] === 0xff && (data[1] & 0xe0) === 0xe0);
-        if (!mp3 || data.length > 4_000_000) fail(400, "Tinglash audiosi noto‘g‘ri (mp3, 4 MB gacha)");
-        const hash = createHash("sha256").update(data).digest("hex").slice(0, 40);
-        if (!(await pool.query("SELECT 1 FROM cls_media WHERE hash=$1", [hash])).rowCount) {
-          const key = `class/media/${hash}.mp3`;
-          await classStore().put(key, data, "audio/mpeg");
-          await pool.query("INSERT INTO cls_media(hash,storage_key,content_type) VALUES($1,$2,$3) ON CONFLICT DO NOTHING", [hash, key, "audio/mpeg"]);
-        }
+        const hash = await storeAudio(Buffer.from(s.audioData, "base64"));
         s.audio = hash;
         delete s.audioData;
       }
@@ -635,6 +640,16 @@ export function registerClassroomA1(app: Express) {
     }
   });
   // Sayt qaysi media (audio) allaqachon saqlanganini so'raydi: bor bo'lsa faylni qayta yubormaydi, faqat xeshini yuboradi.
+  // Sayt yangi audioni darslardan oldin bittadan yuboradi (bitta import so'rovi katta bo'lib ketmasin).
+  app.post(P + "/service/media-audio", async (req, res, next) => {
+    try {
+      if (!platformKeyMatches(req.get("x-platform-key"))) return res.status(403).json({ message: "Xizmat ruxsati yo‘q" });
+      const b64 = z.string().min(8).max(6_000_000).parse(req.body?.audioData);
+      res.json({ hash: await storeAudio(Buffer.from(b64, "base64")) });
+    } catch (e) {
+      next(e);
+    }
+  });
   app.post(P + "/service/media-known", async (req, res, next) => {
     try {
       if (!platformKeyMatches(req.get("x-platform-key"))) return res.status(403).json({ message: "Xizmat ruxsati yo‘q" });

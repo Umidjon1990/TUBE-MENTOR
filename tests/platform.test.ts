@@ -2473,6 +2473,8 @@ test("listening part: audio stored once, questions keep audio order, preview-onl
   assert.deepEqual(stored.sections.map((x: any) => x.count), [5, 5]);
   const known = await (await fetch(base + "/api/platform/class/service/media-known", { method: "POST", headers, body: JSON.stringify({ hashes: [stored.sections[0].audio, "0".repeat(40)] }) })).json();
   assert.deepEqual(known.known, [stored.sections[0].audio], "sayt faqat yangi audioni yuboradi");
+  const up = await (await fetch(base + "/api/platform/class/service/media-audio", { method: "POST", headers, body: JSON.stringify({ audioData: mp3 }) })).json();
+  assert.equal(up.hash, stored.sections[0].audio, "alohida yuklangan audio xuddi shu xeshni beradi");
   const group = (await (await call("/admin/groups", { courseId: course.id, name: "Tinglash guruhi" }, T.h)).json()).group;
   await call(`/admin/groups/${group.id}`, { autoApprove: true, offerRequired: false }, T.h, "PATCH");
   for (const u of [S, X]) await call(`/invite/${group.invite_code}/join`, { phone: "+99890" + String(Math.random()).slice(2, 9), name: "O‘quvchi" }, u.h);

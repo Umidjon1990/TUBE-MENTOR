@@ -11,7 +11,7 @@ import type { Express, Request } from "express";
 import { z } from "zod";
 import { pool } from "./db";
 import { requireAuth } from "./auth";
-import { ClassError, PREVIEW_OK, answersSchema, grade, groupStaff, isTestUser, leaderboard, lessonStates, makeLayout, membership, needGroup, notifyUsers, present, questionSchema, requireStaff, route, uuid } from "./classroom";
+import { ClassError, PREVIEW_OK, SECTIONS, answersSchema, courseSections, grade, groupStaff, isTestUser, leaderboard, lessonStates, makeLayout, membership, needGroup, notifyUsers, present, questionSchema, requireStaff, route, uuid } from "./classroom";
 
 const P = "/api/platform/class";
 const userOf = (req: Request) => String(req.session.userId);
@@ -610,8 +610,9 @@ export function registerClassroomFlow(app: Express) {
       : [];
     const order = { overdue: 0, todo: 1, locked: 2, done: 3 } as Record<string, number>;
     rows.sort((a, b) => order[a.status] - order[b.status] || a.name.localeCompare(b.name));
-    const ranking = (await leaderboard(id)).map((r: any) => ({ rank: r.rank, userId: r.user_id, name: r.name, points: r.points, done: r.done, penalties: r.penalties }));
-    return { lessons, lesson, rows, ranking };
+    const ranking = (await leaderboard(id)).map((r: any) => ({ rank: r.rank, userId: r.user_id, name: r.name, points: r.points, done: r.done, penalties: r.penalties, sections: r.sections }));
+    const keys = await courseSections(id);
+    return { lessons, lesson, rows, ranking, sections: SECTIONS.filter((x) => keys.includes(x.key)) };
   }));
 
   // Mavzu bo'yicha xatolar: guruhning yarmidan ko'pi xato qilgan mavzular — qayta tushuntirish kerak.

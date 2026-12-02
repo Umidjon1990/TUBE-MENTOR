@@ -89,6 +89,8 @@ const groupSettings = z.object({
   /** Darsdan keyingi vazifalar muddati, soat (tezkor topshiriq doim 1 soat). */
   taskHours: z.number().int().min(2).max(168).optional(),
   freeRecording: z.boolean().optional(),
+  /** Kamera nazorati qat'iy: qoidabuzarlikda yozuv qabul qilinmaydi (false — faqat ogohlantirish). */
+  cameraStrict: z.boolean().optional(),
 });
 export const inviteCode = () => randomBytes(9).toString("base64url");
 
@@ -303,36 +305,83 @@ export function grade(questions: any[], layout: { q: number; o: number[] }[], an
 /* ------------------------------------------------------------------ */
 /* Leaderboard                                                         */
 /* ------------------------------------------------------------------ */
+/** Reyting bo'limlari: har bir topshiriq natijasi qaysi bo'limga qo'shiladi. */
+export const SECTIONS = [
+  { key: "grammar", label: "Nahv va sarf" },
+  { key: "text", label: "Matn va tarjima" },
+  { key: "vocab", label: "So‘z boyligi" },
+  { key: "listening", label: "Tinglash" },
+  { key: "oral", label: "Og‘zaki" },
+] as const;
+export type SectionKey = (typeof SECTIONS)[number]["key"];
+/** Teng ball — bir xil o'rin (1, 2, 2, 4 …). */
+function rankBy<T>(rows: T[], score: (r: T) => number) {
+  const sorted = [...rows].sort((a, b) => score(b) - score(a));
+  const rank = new Map<T, number>();
+  sorted.forEach((r, i) => rank.set(r, i > 0 && score(sorted[i - 1]) === score(r) ? rank.get(sorted[i - 1])! : i + 1));
+  return rank;
+}
 export async function leaderboard(groupId: string) {
-  // Ball: har darsning eng yaxshi natijalari (asosiy test %, tezkor topshiriq %, qo'shimcha qismlar — mustahkamlash, tarjima, so'zlar %)
-  // + baholangan og'zaki vazifalar balli. Jarima ballari alohida ko'rsatiladi.
-  return (
+  // Ball: har topshiriqning eng yaxshi natijasi (%) — asosiy test, tezkor topshiriq, qo'shimcha qismlar — va baholangan og'zaki vazifalar balli.
+  // Bo'limlar: asosiy test, tezkor va mustahkamlash/tahlil → nahv va sarf; tarjima va matn qismlari → matn; so'z kartalari → so'z boyligi;
+  // tinglash testlari → tinglash; video/ovozli vazifalar → og'zaki. Jarima ballari alohida ko'rsatiladi.
+  const rows = (
     await pool.query(
       `WITH best AS (
-         SELECT user_id, lesson_id, max(effective_percent) AS p FROM cls_attempts
+         SELECT user_id, max(effective_percent) AS p FROM cls_attempts
           WHERE group_id=$1 AND submitted_at IS NOT NULL GROUP BY user_id, lesson_id),
        quick AS (
-         SELECT user_id, sum(p)::int AS q, count(*)::int AS n FROM (
-           SELECT user_id, lesson_id, max(percent) AS p FROM cls_quick_attempts WHERE group_id=$1 AND submitted_at IS NOT NULL GROUP BY user_id, lesson_id) x GROUP BY user_id),
+         SELECT user_id, max(percent) AS p FROM cls_quick_attempts WHERE group_id=$1 AND submitted_at IS NOT NULL GROUP BY user_id, lesson_id),
        parts AS (
-         SELECT user_id, sum(p)::int AS q, count(*)::int AS n FROM (
-           SELECT user_id, part_id, max(percent) AS p FROM cls_part_attempts WHERE group_id=$1 AND submitted_at IS NOT NULL GROUP BY user_id, part_id) x GROUP BY user_id),
+         SELECT a.user_id, max(a.percent) AS p,
+                min(CASE WHEN pt.kind='listening' THEN 'listening' WHEN pt.kind='vocab' THEN 'vocab'
+                         WHEN pt.title ~* '^(tarjima|matn)' THEN 'text' ELSE 'grammar' END) AS sec
+           FROM cls_part_attempts a JOIN cls_parts pt ON pt.id=a.part_id
+          WHERE a.group_id=$1 AND a.submitted_at IS NOT NULL GROUP BY a.user_id, a.part_id),
        tasks AS (
-         SELECT user_id, sum(best)::int AS t, count(*)::int AS n FROM (
-           SELECT s.user_id, max(COALESCE(s.score,0)) AS best FROM cls_submissions s
-            WHERE s.group_id=$1 AND s.status='graded' GROUP BY s.user_id, s.task_id) x GROUP BY user_id)
+         SELECT user_id, max(COALESCE(score,0)) AS p FROM cls_submissions
+          WHERE group_id=$1 AND status='graded' GROUP BY user_id, task_id),
+       items AS (
+         SELECT user_id, 'grammar' AS sec, COALESCE(p,0) AS p FROM best
+         UNION ALL SELECT user_id, 'grammar', COALESCE(p,0) FROM quick
+         UNION ALL SELECT user_id, sec, COALESCE(p,0) FROM parts
+         UNION ALL SELECT user_id, 'oral', COALESCE(p,0) FROM tasks)
        SELECT m.user_id, COALESCE(NULLIF(m.display_name,''), u.full_name) AS name,
-              (COALESCE((SELECT sum(p) FROM best b WHERE b.user_id=m.user_id),0) + COALESCE((SELECT q FROM quick WHERE quick.user_id=m.user_id),0)
-               + COALESCE((SELECT q FROM parts WHERE parts.user_id=m.user_id),0) + COALESCE((SELECT t FROM tasks t WHERE t.user_id=m.user_id),0))::int AS points,
-              ((SELECT count(*) FROM best b WHERE b.user_id=m.user_id) + COALESCE((SELECT n FROM quick WHERE quick.user_id=m.user_id),0)
-               + COALESCE((SELECT n FROM parts WHERE parts.user_id=m.user_id),0) + COALESCE((SELECT n FROM tasks t WHERE t.user_id=m.user_id),0))::int AS done,
+              COALESCE(sum(i.p),0)::int AS points, count(i.sec)::int AS done,
+              COALESCE(sum(i.p) FILTER (WHERE i.sec='grammar'),0)::int AS grammar,
+              COALESCE(sum(i.p) FILTER (WHERE i.sec='text'),0)::int AS text,
+              COALESCE(sum(i.p) FILTER (WHERE i.sec='vocab'),0)::int AS vocab,
+              COALESCE(sum(i.p) FILTER (WHERE i.sec='listening'),0)::int AS listening,
+              COALESCE(sum(i.p) FILTER (WHERE i.sec='oral'),0)::int AS oral,
               (SELECT COALESCE(sum(points),0) FROM cls_penalties pe WHERE pe.group_id=$1 AND pe.user_id=m.user_id AND NOT pe.cancelled)::int AS penalties
-         FROM cls_members m JOIN users u ON u.id=m.user_id
+         FROM cls_members m JOIN users u ON u.id=m.user_id LEFT JOIN items i ON i.user_id=m.user_id
         WHERE m.group_id=$1 AND m.status='active'
+        GROUP BY m.user_id, m.display_name, u.full_name
         ORDER BY points DESC, name`,
       [groupId],
     )
-  ).rows.map((r: any, i: number) => ({ ...r, rank: i + 1 }));
+  ).rows;
+  const overall = rankBy(rows, (r: any) => r.points);
+  const per = Object.fromEntries(SECTIONS.map((x) => [x.key, rankBy(rows, (r: any) => r[x.key])])) as Record<SectionKey, Map<any, number>>;
+  return rows.map((r: any) => ({
+    ...r,
+    rank: overall.get(r)!,
+    sections: Object.fromEntries(SECTIONS.map((x) => [x.key, { points: r[x.key] as number, rank: per[x.key].get(r)! }])) as Record<SectionKey, { points: number; rank: number }>,
+  }));
+}
+/** Kursda qaysi bo'limlar bor (yo'g'ini reytingda ko'rsatmaymiz). */
+export async function courseSections(groupId: string): Promise<SectionKey[]> {
+  const r = (
+    await pool.query(
+      `SELECT EXISTS(SELECT 1 FROM cls_parts p JOIN cls_lessons l ON l.id=p.lesson_id WHERE l.course_id=g.course_id AND p.kind<>'vocab' AND p.kind<>'listening' AND p.title ~* '^(tarjima|matn)') AS text,
+              EXISTS(SELECT 1 FROM cls_parts p JOIN cls_lessons l ON l.id=p.lesson_id WHERE l.course_id=g.course_id AND p.kind='vocab') AS vocab,
+              EXISTS(SELECT 1 FROM cls_parts p JOIN cls_lessons l ON l.id=p.lesson_id WHERE l.course_id=g.course_id AND p.kind='listening') AS listening,
+              EXISTS(SELECT 1 FROM cls_tasks t JOIN cls_lessons l ON l.id=t.lesson_id WHERE l.course_id=g.course_id) AS oral
+         FROM cls_groups g WHERE g.id=$1`,
+      [groupId],
+    )
+  ).rows[0] || {};
+  return SECTIONS.map((x) => x.key).filter((k) => k === "grammar" || r[k]);
 }
 
 /** O'qituvchilar guruhlari uchun yagona ichki kurs (darslarsiz, kurslar ro'yxatida ko'rinmaydi). */
@@ -469,9 +518,10 @@ export function registerClassroom(app: Express) {
     const g = (await pool.query(
       `UPDATE cls_groups SET name=COALESCE($2,name),invite_active=COALESCE($3,invite_active),auto_approve=COALESCE($4,auto_approve),
               allow_peer_dm=COALESCE($5,allow_peer_dm),leaderboard_mode=COALESCE($6,leaderboard_mode),late_penalty=COALESCE($7,late_penalty),archived=COALESCE($8,archived),
-              offer_required=COALESCE($9,offer_required), discipline=COALESCE($10,discipline), task_hours=COALESCE($11,task_hours), free_recording=COALESCE($12,free_recording)
+              offer_required=COALESCE($9,offer_required), discipline=COALESCE($10,discipline), task_hours=COALESCE($11,task_hours), free_recording=COALESCE($12,free_recording),
+              camera_strict=COALESCE($13,camera_strict)
         WHERE id=$1 RETURNING *`,
-      [id, b.name ?? null, b.inviteActive ?? null, b.autoApprove ?? null, b.allowPeerDm ?? null, b.leaderboardMode ?? null, b.latePenalty ?? null, b.archived ?? null, b.offerRequired ?? null, b.discipline ?? null, b.taskHours ?? null, b.freeRecording ?? null],
+      [id, b.name ?? null, b.inviteActive ?? null, b.autoApprove ?? null, b.allowPeerDm ?? null, b.leaderboardMode ?? null, b.latePenalty ?? null, b.archived ?? null, b.offerRequired ?? null, b.discipline ?? null, b.taskHours ?? null, b.freeRecording ?? null, b.cameraStrict ?? null],
     )).rows[0];
     return g ? { group: g } : fail(404, "Guruh topilmadi");
   }));
@@ -714,7 +764,7 @@ export function registerClassroom(app: Express) {
   }));
   app.get(P + "/groups/:id/lessons/:lessonId", requireAuth, route(async (req) => {
     const id = uuid.parse(req.params.id), lessonId = uuid.parse(req.params.lessonId), uid = userOf(req);
-    const { teacher } = await membership(id, uid);
+    const { teacher, group } = await membership(id, uid);
     const state = (await lessonStates(id, uid, teacher)).find((s) => s.id === lessonId) || fail(404, "Dars topilmadi");
     if (!state.unlocked) fail(403, state.reason === "previous" ? "Avval oldingi dars testidan o‘ting" : "Bu dars hali ochilmagan");
     const l = (await pool.query("SELECT id,title,kind,body,video_url,pass_percent,source_key FROM cls_lessons WHERE id=$1", [lessonId])).rows[0];
@@ -732,7 +782,8 @@ export function registerClassroom(app: Express) {
       parts: await (await import("./classroom-a1")).partsFor(lessonId, id, uid), // aylanma importdan qochish
       lesson: { ...l, dueAt: state.due_at },
       quiz: q ? { questions: q.n, timeLimitMinutes: q.time_limit_minutes, maxAttempts: q.max_attempts, attempts: state.attempts, best: state.best, passed: state.passed } : null,
-      tasks,
+      // strict=false: kamera faqat ogohlantiradi, yozuv qayta yozdirilmaydi.
+      tasks: tasks.map((t: any) => ({ ...t, strict: !!group.camera_strict })),
     };
   }));
   app.post(P + "/groups/:id/lessons/:lessonId/attempts", requireAuth, route(async (req) => {
@@ -786,8 +837,20 @@ export function registerClassroom(app: Express) {
     const id = uuid.parse(req.params.id), uid = userOf(req);
     const { group, teacher } = await membership(id, uid);
     const board = await leaderboard(id);
-    const me = board.find((r: any) => r.user_id === uid) || null;
-    const visible = teacher || group.leaderboard_mode === "all" ? board : board.slice(0, 10);
+    const keys = await courseSections(id);
+    const mine = board.find((r: any) => r.user_id === uid) || null;
+    const all = teacher || group.leaderboard_mode === "all";
+    const row = (r: any, points: number, rank: number) => ({ rank, name: r.name, points, done: r.done, penalties: r.penalties, me: r.user_id === uid });
+    // Har bo'lim bo'yicha alohida reyting (o'z o'rni doim ko'rinadi, ro'yxat top 10 yoki hammasi — guruh sozlamasiga ko'ra).
+    const sectionBoards = keys.map((k) => {
+      const label = SECTIONS.find((x) => x.key === k)!.label;
+      const list = [...board].sort((a: any, b: any) => a.sections[k].rank - b.sections[k].rank || a.name.localeCompare(b.name));
+      return { key: k, label, leaderboard: (all ? list : list.slice(0, 10)).map((r: any) => row(r, r.sections[k].points, r.sections[k].rank)) };
+    });
+    const me = mine
+      ? { rank: mine.rank, points: mine.points, done: mine.done, penalties: mine.penalties, sections: keys.map((k) => ({ key: k, label: SECTIONS.find((x) => x.key === k)!.label, ...mine.sections[k] })) }
+      : null;
+    const visible = all ? board : board.slice(0, 10);
     const lessons = (await lessonStates(id, uid, teacher)).filter((s) => s.has_quiz).map((s) => ({ id: s.id, title: s.title, kind: s.kind, best: s.best, passed: s.passed, attempts: s.attempts }));
     const tasks = (
       await pool.query(
@@ -800,7 +863,8 @@ export function registerClassroom(app: Express) {
     return {
       me,
       total: board.length,
-      leaderboard: visible.map((r: any) => ({ rank: r.rank, name: r.name, points: r.points, done: r.done, penalties: r.penalties, me: r.user_id === uid })),
+      leaderboard: visible.map((r: any) => row(r, r.points, r.rank)),
+      sections: sectionBoards,
       lessons,
       tasks,
     };

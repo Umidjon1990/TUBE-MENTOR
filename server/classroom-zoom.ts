@@ -292,6 +292,9 @@ export function registerClassZoom(app: Express) {
     const s = (await pool.query("SELECT * FROM cls_live_sessions WHERE id=$1", [id])).rows[0] || fail(404, "Jonli dars topilmadi");
     await needGroup(s.group_id, userOf(req));
     if (s.status === "cancelled") fail(409, "Bu dars bekor qilingan");
+    // Oldin yaratilgan uchrashuvlarda ham: o'quvchi kirganda mikrofoni o'chiq bo'lsin.
+    if (s.zoom_meeting_id && s.status === "scheduled")
+      await api("PATCH", `/meetings/${s.zoom_meeting_id}`, { settings: { mute_upon_entry: true } }).catch(() => undefined);
     const zak = (await api("GET", "/users/me/token?type=zak"))?.token;
     const meeting = await api("GET", `/meetings/${s.zoom_meeting_id}`).catch(() => null);
     const name = (await pool.query("SELECT full_name FROM users WHERE id=$1", [userOf(req)])).rows[0]?.full_name || "O‘qituvchi";
@@ -304,7 +307,21 @@ export function registerClassZoom(app: Express) {
       startUrl: meeting?.start_url || null,
       title: s.title,
       groupId: s.group_id,
+      sessionId: s.id,
+      host: true,
     };
+  }));
+  /** Savol-javob: Zoom bulut yozuvi pauza qilinadi (on) yoki davom ettiriladi (off). Mikrofonlarni sahifadagi Zoom SDK ochadi. */
+  app.post(P + "/admin/live/:id/qa", requireStaff, route(async (req) => {
+    const id = uuid.parse(req.params.id);
+    const b = z.object({ on: z.boolean() }).parse(req.body);
+    const s = (await pool.query("SELECT * FROM cls_live_sessions WHERE id=$1", [id])).rows[0] || fail(404, "Jonli dars topilmadi");
+    await needGroup(s.group_id, userOf(req));
+    if (!s.zoom_meeting_id) fail(404, "Zoom uchrashuvi topilmadi");
+    const ok = await api("PATCH", `/live_meetings/${s.zoom_meeting_id}/events`, { method: b.on ? "recording.pause" : "recording.resume" })
+      .then(() => true)
+      .catch(() => false);
+    return { recording: ok ? (b.on ? "paused" : "recording") : "failed" };
   }));
   app.get(P + "/admin/live/:id/attendance", requireStaff, route(async (req) => {
     const id = uuid.parse(req.params.id);

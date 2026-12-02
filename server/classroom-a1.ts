@@ -634,6 +634,17 @@ export function registerClassroomA1(app: Express) {
       next(e);
     }
   });
+  // Sayt qaysi media (audio) allaqachon saqlanganini so'raydi: bor bo'lsa faylni qayta yubormaydi, faqat xeshini yuboradi.
+  app.post(P + "/service/media-known", async (req, res, next) => {
+    try {
+      if (!platformKeyMatches(req.get("x-platform-key"))) return res.status(403).json({ message: "Xizmat ruxsati yo‘q" });
+      const hashes = z.array(z.string().regex(/^[a-f0-9]{40}$/)).max(2000).parse(req.body?.hashes ?? []);
+      const known = hashes.length ? (await pool.query("SELECT hash FROM cls_media WHERE hash = ANY($1::text[])", [hashes])).rows.map((r: any) => r.hash) : [];
+      res.json({ known });
+    } catch (e) {
+      next(e);
+    }
+  });
   app.get(P + "/service/a1-pilot", async (req, res, next) => {
     try {
       if (!platformKeyMatches(req.get("x-platform-key"))) return res.status(403).json({ message: "Xizmat ruxsati yo‘q" });

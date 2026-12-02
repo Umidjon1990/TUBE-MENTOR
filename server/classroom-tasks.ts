@@ -282,7 +282,10 @@ export async function submitRecitation(input: { groupId: string; taskId: string;
   const passedBefore = (await pool.query("SELECT 1 FROM cls_submissions WHERE task_id=$1 AND group_id=$2 AND user_id=$3 AND status='graded' AND final_percent >= $4 LIMIT 1", [task.id, input.groupId, input.userId, task.pass_percent])).rowCount;
   if (used >= MAX_ATTEMPTS && !test && !passedBefore) fail(409, `Bu vazifa uchun urinishlar tugadi (${MAX_ATTEMPTS} ta)`);
   const proctor = task.proctor === "off" ? null : input.proctor;
-  const verdict = proctorVerdict(proctor);
+  // Yumshoq rejim (guruhda camera_strict o'chiq): hisobot saqlanadi, o'qituvchi ko'radi, lekin yozuv rad etilmaydi va ball kamaymaydi.
+  const strict = !!(await pool.query("SELECT camera_strict FROM cls_groups WHERE id=$1", [input.groupId])).rows[0]?.camera_strict;
+  const judged = proctorVerdict(proctor);
+  const verdict = strict ? judged : { ...judged, retake: false, warnings: 0 };
   if (verdict.retake) {
     // Urinish hisoblanmaydi, lekin o'qituvchi ko'rishi uchun iz qoladi.
     await pool.query("INSERT INTO cls_submissions(task_id,group_id,user_id,status,proctor,audio_seconds) VALUES($1,$2,$3,'rejected',$4,$5)", [
@@ -330,7 +333,7 @@ export async function submitRecitation(input: { groupId: string; taskId: string;
     const final = autoPercent(accuracy, pauses, verdict.warnings);
     const diff = sampled || speak ? null : cmp.diff;
     // O'qituvchi avval ko'rishi kerak bo'lganlar: o'tish chegarasiga yaqin yoki past ball, kamera ogohlantirishi.
-    const flagged = !!video && (final < task.pass_percent + 10 || verdict.warnings > 0);
+    const flagged = !!video && (final < task.pass_percent + 10 || judged.warnings > 0);
     result = { accuracy, diff, pauses, final, score: Math.round((task.max_score * final) / 100), judge: verdictAi };
     await pool.query(
       `UPDATE cls_submissions SET transcript=$2, ai_percent=$3, ai_diff=$4, pauses=$5, final_percent=$6, score=$7, ai_judge=$8, flagged=$9, status='graded', auto=true, graded_at=now() WHERE id=$1`,

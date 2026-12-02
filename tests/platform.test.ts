@@ -1862,7 +1862,13 @@ test("classroom live: chat permissions, Zoom join and recording import, recitati
   assert.equal(join.userName, "Ali");
   assert.equal((await call(`/live/${now.id}/join`, {}, { "x-platform-session": "bad" })).status, 401);
   const start = await (await call(`/admin/live/${now.id}/start`, {}, T.h)).json();
-  assert.deepEqual([start.zak, JSON.parse(Buffer.from(start.signature.split(".")[1], "base64url").toString()).role], ["zak-token", 1]);
+  assert.deepEqual([start.zak, JSON.parse(Buffer.from(start.signature.split(".")[1], "base64url").toString()).role, start.sessionId], ["zak-token", 1, now.id]);
+  assert.ok(zoomCalls.includes(`PATCH /meetings/${start.meetingNumber}`), "kirganda mikrofon o'chiq — eski uchrashuvlarda ham");
+  /* savol-javob: yozuv pauza va davom */
+  assert.deepEqual(await (await call(`/admin/live/${now.id}/qa`, { on: true }, T.h)).json(), { recording: "paused" });
+  assert.deepEqual(await (await call(`/admin/live/${now.id}/qa`, { on: false }, T.h)).json(), { recording: "recording" });
+  assert.ok(zoomCalls.includes(`PATCH /live_meetings/${start.meetingNumber}/events`));
+  assert.equal((await call(`/admin/live/${now.id}/qa`, { on: true }, S.h)).status, 403);
   const listed = await (await get(`/groups/${group.id}/live`, P.h)).json();
   assert.deepEqual(listed.upcoming.map((s: any) => [s.title, s.canJoin]), [["Hozirgi dars", true], ["Kelasi dars", false]]);
   /* eslatmalar: 1 soat, 30 va 15 daqiqa oldin — har biri bir marta */
@@ -1917,6 +1923,7 @@ test("classroom live: chat permissions, Zoom join and recording import, recitati
   assert.deepEqual(compareRecitation(text, "بسم الله الرحمن الرحيم الحمد لله").percent, 100);
   assert.equal(compareRecitation(text, "بسم الله الرحيم الحمد لله").percent, 83);
   const task = (await (await call(`/admin/lessons/${lesson.id}/tasks`, { title: "Basmalani yodlang", textAr: text, maxSeconds: 60, maxScore: 10 }, T.h)).json()).task;
+  assert.equal((await call(`/admin/groups/${group.id}`, { cameraStrict: true }, T.h, "PATCH")).status, 200, "qat'iy kamera rejimi");
   assert.deepEqual([task.proctor, task.pass_percent], ["required", 80]);
   const words = (list: string[], gapAfter = -1) => {
     let t = 0;
@@ -1962,7 +1969,17 @@ test("classroom live: chat permissions, Zoom join and recording import, recitati
   assert.equal((await call(`/submissions/${sub3.id}/grade`, { score: 9, comment: "Barakalla" }, T.h)).status, 200);
   res = await (await get(`/groups/${group.id}/results`, S.h)).json();
   assert.equal(res.me.points, 10);
+  assert.deepEqual(res.me.sections.find((x: any) => x.key === "oral"), { key: "oral", label: "Og‘zaki", points: 10, rank: 1 }, "bo'lim bo'yicha o'rin");
+  assert.ok(res.sections.some((x: any) => x.key === "oral" && x.leaderboard[0].me));
   assert.equal((await call(`/admin/tasks/${task.id}`, {}, T.h, "DELETE")).status, 409);
+  /* yumshoq kamera rejimi: ogohlantirish bor, lekin yozuv qabul qilinadi va ball kamaymaydi */
+  assert.equal((await call(`/admin/groups/${group.id}`, { cameraStrict: false }, T.h, "PATCH")).status, 200);
+  const lessonView = await (await get(`/groups/${group.id}/lessons/${lesson.id}`, S.h)).json();
+  assert.equal(lessonView.tasks.find((t: any) => t.id === task.id).strict, false);
+  setTranscriber(async () => ({ text: "بسم الله الرحمن الرحيم الحمد لله", words: words(["بسم", "الله", "الرحمن", "الرحيم", "الحمد", "لله"]) }));
+  const soft = await submit({ proctor: { ...good, awaySeconds: 6, events: [1, 4, 8].map((t) => ({ t, kind: "down", seconds: 2 })) } });
+  assert.equal(soft.status, 200);
+  assert.deepEqual(((x: any) => [x.finalPercent, x.warnings])(await soft.json()), [100, 0]);
 
   /* ---------- Push bildirishnoma ---------- */
   assert.equal(quietDelaySeconds(new Date("2026-11-17T18:30:00Z")), 7 * 3600 + 30 * 60, "23:30 → 07:00");

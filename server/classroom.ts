@@ -767,7 +767,7 @@ export function registerClassroom(app: Express) {
       pendingReview,
       billing: teacher || demo ? null : await (await import("./classroom-billing")).billingInfo(id, uid),
       // Sinov havolasi orqali kirgan mehmon: qo'shilish ma'lumotlari (narx, qolgan darslar, taklif havolasi).
-      demo: demo ? { ...(await (await import("./classroom-demo")).demoOffer(demo.source)), ...(await (await import("./classroom-join")).myJoinRequest(demo.source, uid)) } : null,
+      demo: demo ? { ...(await (await import("./classroom-demo")).demoOffer(demo.source)), ...(await (await import("./classroom-join")).myJoinRequest(demo.source, uid)), memberOf: await (await import("./classroom-demo")).memberGroups(uid, demo.source) } : null,
     };
   }));
   app.get(P + "/groups/:id/lessons", requireAuth, route(async (req) => {

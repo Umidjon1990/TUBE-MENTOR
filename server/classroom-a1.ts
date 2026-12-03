@@ -176,6 +176,17 @@ async function partContext(groupId: string, partId: string, userId: string) {
 /* ---------------- Ovoz (klon) ---------------- */
 /** O'zbekcha matnni ovozga tayyorlash: "aka / uka" → "aka, uka". */
 const speakUz = (t: string) => t.replace(/\s*\/\s*/g, ", ");
+/** Ombordan o'qish: vaqtinchalik tarmoq xatosida yana ikki marta urinadi (audio o'quvchida «yuklanmadi» bo'lib qolmasin). */
+async function getWithRetry(key: string) {
+  for (let i = 0; ; i++) {
+    try {
+      return await classStore().get(key);
+    } catch (e) {
+      if (i >= 2) throw e;
+      await new Promise((r) => setTimeout(r, 300 * (i + 1)));
+    }
+  }
+}
 async function ttsUrl(text: string, lang: "ar" | "uz" = "ar") {
   const key = process.env.ELEVENLABS_API_KEY, voice = process.env.ELEVENLABS_VOICE_ID;
   // Eng sifatli model — Eleven v4 (arabcha ham, o'zbekcha ham). Til kodi aniq beriladi: o'zbekcha so'z arabcha
@@ -475,7 +486,7 @@ export function registerClassroomA1(app: Express) {
     try {
       const hash = z.string().regex(/^[a-f0-9]{40}$/).parse(req.params.hash);
       const row = (await pool.query("SELECT storage_key,content_type FROM cls_media WHERE hash=$1", [hash])).rows[0];
-      const file = row ? await classStore().get(row.storage_key) : null;
+      const file = row ? await getWithRetry(row.storage_key) : null;
       if (!file) return res.status(404).json({ message: "Topilmadi" });
       res.set({ "Content-Type": row.content_type, "Cache-Control": "private, max-age=2592000, immutable", "Content-Length": String(file.data.length) });
       res.end(file.data);
@@ -487,7 +498,7 @@ export function registerClassroomA1(app: Express) {
     try {
       const hash = z.string().regex(/^[a-f0-9]{40}$/).parse(req.params.hash);
       const row = (await pool.query("SELECT storage_key FROM cls_tts WHERE hash=$1", [hash])).rows[0];
-      const file = row ? await classStore().get(row.storage_key) : null;
+      const file = row ? await getWithRetry(row.storage_key) : null;
       if (!file) return res.status(404).json({ message: "Topilmadi" });
       res.set({ "Content-Type": "audio/mpeg", "Cache-Control": "private, max-age=2592000, immutable", "Content-Length": String(file.data.length) });
       res.end(file.data);

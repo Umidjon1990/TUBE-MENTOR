@@ -316,7 +316,9 @@ async function showOral(st: Staff, chatId: string) {
     ? (
         await pool.query(
           `SELECT s.id FROM cls_submissions s JOIN cls_tasks t ON t.id=s.task_id JOIN cls_lessons l ON l.id=t.lesson_id JOIN cls_groups g ON g.id=s.group_id
-            WHERE s.status='submitted' AND s.group_id = ANY($1::uuid[]) ORDER BY g.name, l.position, s.created_at LIMIT 400`,
+             JOIN users u ON u.id=s.user_id LEFT JOIN cls_members m ON m.group_id=s.group_id AND m.user_id=s.user_id
+            WHERE s.status='submitted' AND s.group_id = ANY($1::uuid[])
+            ORDER BY g.name, COALESCE(NULLIF(m.display_name,''),u.full_name), s.user_id, l.position, s.created_at LIMIT 400`,
           [groups],
         )
       ).rows.map((r: any) => r.id as string)

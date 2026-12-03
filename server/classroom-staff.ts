@@ -5,7 +5,7 @@ import type { Express, Request } from "express";
 import { z } from "zod";
 import { pool } from "./db";
 import { requireAdmin } from "./auth";
-import { ClassError, groupRole, needGroup, notifyGroup, requireStaff, route, staffRole, uuid } from "./classroom";
+import { ClassError, groupRole, needGroup, notifyGroup, notifyUsers, requireStaff, route, staffRole, uuid } from "./classroom";
 
 const fail = (status: number, message: string): never => {
   throw new ClassError(status, message);
@@ -442,6 +442,54 @@ export function registerClassStaff(app: Express) {
         )
       ).rows,
     };
+  }));
+
+  /**
+   * O'quvchini boshqa guruhga o'tkazish. Faqat guruh o'zgaradi: to'lov holati (sinov, «…gacha to'langan», nasiya, imtiyoz),
+   * cheklar va oferta yangi guruhga ko'chadi. Eski guruhdagi natijalar va chat tarixi o'sha guruhda qoladi.
+   */
+  app.post(P + "/staff/students/:userId/move", requireStaff, route(async (req) => {
+    const me = userOf(req), sid = z.string().min(1).max(100).parse(req.params.userId);
+    const b = z.object({ from: uuid, to: uuid }).parse(req.body);
+    if (b.from === b.to) fail(400, "O‘quvchi allaqachon shu guruhda");
+    const { group: from } = await needGroup(b.from, me);
+    const { group: to } = await needGroup(b.to, me);
+    if (to.archived) fail(400, "Bu guruh arxivda");
+    if (await groupRole(b.to, sid)) fail(400, "Bu foydalanuvchi o‘sha guruhda o‘qituvchi");
+    const c = await pool.connect();
+    try {
+      await c.query("BEGIN");
+      const m = (await c.query("SELECT * FROM cls_members WHERE group_id=$1 AND user_id=$2 AND status IN ('active','pending') FOR UPDATE", [b.from, sid])).rows[0];
+      if (!m) fail(404, "O‘quvchi bu guruhda topilmadi");
+      const there = (await c.query("SELECT status FROM cls_members WHERE group_id=$1 AND user_id=$2 FOR UPDATE", [b.to, sid])).rows[0];
+      if (there && there.status !== "removed") fail(409, "O‘quvchi allaqachon o‘sha guruhda");
+      await c.query(
+        `INSERT INTO cls_members(group_id,user_id,status,phone,display_name,muted_until,joined_at,trial_until,paid_until,promise_until,billing_exempt,removal_due_at)
+         SELECT $3,user_id,status,phone,display_name,muted_until,now(),trial_until,paid_until,promise_until,billing_exempt,removal_due_at
+           FROM cls_members WHERE group_id=$1 AND user_id=$2
+         ON CONFLICT(group_id,user_id) DO UPDATE SET status=EXCLUDED.status, phone=EXCLUDED.phone, display_name=EXCLUDED.display_name,
+           muted_until=EXCLUDED.muted_until, joined_at=EXCLUDED.joined_at, trial_until=EXCLUDED.trial_until, paid_until=EXCLUDED.paid_until,
+           promise_until=EXCLUDED.promise_until, billing_exempt=EXCLUDED.billing_exempt, removal_due_at=EXCLUDED.removal_due_at`,
+        [b.from, sid, b.to],
+      );
+      await c.query("UPDATE cls_members SET status='removed', removal_due_at=NULL WHERE group_id=$1 AND user_id=$2", [b.from, sid]);
+      await c.query("UPDATE cls_payments SET group_id=$3 WHERE group_id=$1 AND user_id=$2", [b.from, sid, b.to]);
+      await c.query("UPDATE cls_agreements SET group_id=$3 WHERE group_id=$1 AND user_id=$2", [b.from, sid, b.to]);
+      await c.query(
+        `INSERT INTO cls_billing_notices(group_id,user_id,kind,ref,sent_at) SELECT $3,user_id,kind,ref,sent_at FROM cls_billing_notices WHERE group_id=$1 AND user_id=$2 ON CONFLICT DO NOTHING`,
+        [b.from, sid, b.to],
+      );
+      await c.query("DELETE FROM cls_billing_notices WHERE group_id=$1 AND user_id=$2", [b.from, sid]);
+      await c.query("COMMIT");
+      if (m.status === "active")
+        await notifyUsers([sid], b.to, { title: `Siz «${to.name}» guruhiga o‘tkazildingiz`, body: `Darslar, chat va jonli darslar endi shu guruhda. To‘lovingiz o‘zgarmadi.`, path: "", urgent: true }).catch(() => undefined);
+      return { moved: true, from: { id: from.id, name: from.name }, to: { id: to.id, name: to.name }, status: m.status };
+    } catch (e) {
+      await c.query("ROLLBACK").catch(() => undefined);
+      throw e;
+    } finally {
+      c.release();
+    }
   }));
 
   /* ================= Taqvim va vazifalar ================= */

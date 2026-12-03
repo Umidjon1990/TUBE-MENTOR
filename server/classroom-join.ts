@@ -13,6 +13,7 @@ import { checkAttachment } from "./classroom-chat";
 import { classStore } from "./class-storage";
 import { cyclePricing } from "./classroom-billing";
 import { myGroups } from "./classroom-staff";
+import { memberGroups } from "./classroom-demo";
 
 const P = "/api/platform/class";
 const userOf = (req: Request) => String(req.session.userId);
@@ -121,6 +122,7 @@ export function registerClassJoin(app: Express) {
     if (!demo) return fail(404, "Sinov sinfxonasi topilmadi");
     if (!(await pool.query("SELECT 1 FROM cls_members WHERE group_id=$1 AND user_id=$2 AND status='active'", [id, uid])).rowCount) fail(403, "Avval sinov havolasi orqali kiring");
     if (await isGuest(uid)) fail(409, "Avval telefon raqamingiz va kirish kodingiz bilan ro‘yxatdan o‘ting");
+    if ((await memberGroups(uid, demo.source)).length) fail(409, "Siz allaqachon guruhimiz o‘quvchisisiz — to‘lov qilmasdan «Shu guruhga o‘tish» tugmasi orqali guruhingizni almashtiring");
     const b = z.object({
       fullName: z.string().trim().min(3, "Ism-familiyani to‘liq yozing").max(80),
       phone: z.string().trim().transform((v) => v.replace(/[\s()-]/g, "")).pipe(z.string().regex(/^\+?\d{9,15}$/, "Telefon raqami noto‘g‘ri")),

@@ -13,6 +13,8 @@ import { pool } from "./db";
 import { requireAuth } from "./auth";
 import { ClassError, needGroup, requireStaff, route, uuid } from "./classroom";
 import { cyclePricing } from "./classroom-billing";
+import { moveMember } from "./classroom-staff";
+import { groupStaff, isGuest, notifyUsers } from "./classroom";
 
 const P = "/api/platform/class";
 const userOf = (req: Request) => String(req.session.userId);
@@ -78,13 +80,42 @@ export async function demoOffer(realId: string) {
   };
 }
 
+/** O'quvchi a'zo bo'lgan boshqa (haqiqiy, o'quvchilar) guruhlar — ko'rish rejimida «shu guruhga o'tish» uchun. */
+export async function memberGroups(userId: string, exceptRealId?: string) {
+  return (
+    await pool.query(
+      `SELECT g.id, g.name FROM cls_members m JOIN cls_groups g ON g.id=m.group_id
+        WHERE m.user_id=$1 AND m.status='active' AND g.demo_of IS NULL AND NOT g.archived AND g.audience='students' AND ($2::uuid IS NULL OR g.id<>$2)
+        ORDER BY m.joined_at DESC`,
+      [userId, exceptRealId || null],
+    )
+  ).rows as { id: string; name: string }[];
+}
+
+/** Sinov/ko'rish nusxasining birinchi ochiq darsi bo'lmasa — kursning 1-darsi. */
+async function defaultLessons(group: any) {
+  let lessons: string[] = (group.demo_lessons || []).map(String);
+  if (!lessons.length) {
+    const first = (await pool.query("SELECT id FROM cls_lessons WHERE course_id=$1 ORDER BY position, created_at LIMIT 1", [group.course_id])).rows[0];
+    if (first) lessons = [String(first.id)];
+  }
+  return lessons;
+}
+async function freeCode(_column: "demo_code" | "preview_code") {
+  for (let i = 0; i < 6; i++) {
+    const c = newCode();
+    if (!(await pool.query(`SELECT 1 FROM cls_groups WHERE demo_code=$1 OR preview_code=$1`, [c])).rowCount) return c;
+  }
+  return fail(500, "Havola yaratib bo‘lmadi, qayta urinib ko‘ring");
+}
+
 /** Mehmon haqiqiy guruhning dars yozuvini ko'ra oladimi: sinov nusxasi a'zosi va dars ochiq. */
 export async function demoWatchOk(session: { group_id: string; lesson_id: string | null }, userId: string) {
   if (!session.lesson_id) return false;
   return !!(
     await pool.query(
       `SELECT 1 FROM cls_members m JOIN cls_groups s ON s.id=m.group_id JOIN cls_groups g ON g.id=s.demo_of
-        WHERE m.user_id=$1 AND m.status='active' AND g.id=$2 AND g.demo_code IS NOT NULL AND $3::uuid = ANY(g.demo_lessons)`,
+        WHERE m.user_id=$1 AND m.status='active' AND g.id=$2 AND (g.demo_code IS NOT NULL OR g.preview_code IS NOT NULL) AND $3::uuid = ANY(g.demo_lessons)`,
       [userId, session.group_id, session.lesson_id],
     )
   ).rowCount;
@@ -174,16 +205,89 @@ export function registerClassDemo(app: Express) {
     if (!b.enabled) code = null;
     else if (!code || b.regenerate) {
       await ensureShadow(id);
-      for (let i = 0; i < 5; i++) {
-        const c = newCode();
-        if (!(await pool.query("SELECT 1 FROM cls_groups WHERE demo_code=$1", [c])).rowCount) {
-          code = c;
-          break;
-        }
-      }
+      code = await freeCode("demo_code");
     }
     await pool.query("UPDATE cls_groups SET demo_code=$2, demo_lessons=$3::uuid[] WHERE id=$1", [id, code, lessons]);
     return { enabled: !!code, code, lessons, stats: await demoStats(id) };
+  }));
+
+  /* ---------- A'zolar uchun ko'rish havolasi (o'qituvchi) ---------- */
+  app.get(P + "/admin/groups/:id/preview", requireStaff, route(async (req) => {
+    const id = uuid.parse(req.params.id);
+    const { group } = await needGroup(id, userOf(req), "view");
+    if (group.demo_of) fail(400, "Bu sinov nusxasi");
+    const shadow = (await pool.query("SELECT id FROM cls_groups WHERE demo_of=$1", [id])).rows[0]?.id;
+    const switched = shadow
+      ? Number((await pool.query(
+          "SELECT count(*)::int AS n FROM cls_members s JOIN cls_members r ON r.user_id=s.user_id AND r.group_id=$2 AND r.status='active' WHERE s.group_id=$1 AND EXISTS(SELECT 1 FROM cls_members o WHERE o.user_id=s.user_id AND o.status='removed' AND o.group_id<>$2)",
+          [shadow, id],
+        )).rows[0].n)
+      : 0;
+    return { enabled: !!group.preview_code, code: group.preview_code, lessons: (group.demo_lessons || []).map(String), switched };
+  }));
+  app.put(P + "/admin/groups/:id/preview", requireStaff, route(async (req) => {
+    const id = uuid.parse(req.params.id);
+    const { group } = await needGroup(id, userOf(req));
+    if (group.demo_of) fail(400, "Bu sinov nusxasi");
+    const b = z.object({ enabled: z.boolean(), regenerate: z.boolean().optional() }).parse(req.body);
+    let code: string | null = group.preview_code;
+    if (!b.enabled) code = null;
+    else if (!code || b.regenerate) {
+      await ensureShadow(id);
+      code = await freeCode("preview_code");
+    }
+    const lessons = await defaultLessons(group);
+    await pool.query("UPDATE cls_groups SET preview_code=$2, demo_lessons=$3::uuid[] WHERE id=$1", [id, code, lessons]);
+    return { enabled: !!code, code, lessons };
+  }));
+
+  /* ---------- Ko'rish havolasi (o'quvchi): faqat guruhlarimiz a'zolari ---------- */
+  const previewGroup = async (raw: string) => {
+    const code = codeSchema.safeParse(raw);
+    const g = code.success ? (await pool.query("SELECT id,name FROM cls_groups WHERE preview_code=$1 AND NOT archived", [code.data])).rows[0] : null;
+    if (!g) fail(404, "Bu ko‘rish havolasi eskirgan yoki o‘chirilgan. O‘qituvchidan yangi havola so‘rang.");
+    return g as { id: string; name: string };
+  };
+  app.get(P + "/preview/:code", route(async (req) => {
+    const g = await previewGroup(String(req.params.code));
+    const o = await demoOffer(g.id);
+    return { offer: o && { groupId: o.groupId, groupName: o.groupName, courseTitle: o.courseTitle, openLessons: o.openLessons, lessonsTotal: o.lessonsTotal, nextLive: o.nextLive } };
+  }));
+  app.post(P + "/preview/:code/enter", requireAuth, route(async (req) => {
+    const uid = userOf(req);
+    const g = await previewGroup(String(req.params.code));
+    const real = (await pool.query("SELECT status FROM cls_members WHERE group_id=$1 AND user_id=$2", [g.id, uid])).rows[0];
+    if (real?.status === "active") return { groupId: g.id, real: true };
+    if ((await isGuest(uid)) || !(await memberGroups(uid, g.id)).length)
+      fail(403, "Bu havola faqat guruhlarimizda o‘qiyotgan o‘quvchilar uchun. Akkauntingizga kiring yoki o‘qituvchidan sinov havolasini so‘rang.");
+    const shadow = await ensureShadow(g.id);
+    const u = (await pool.query("SELECT full_name FROM users WHERE id=$1", [uid])).rows[0];
+    await pool.query(
+      `INSERT INTO cls_members(group_id,user_id,status,display_name,billing_exempt) VALUES($1,$2,'active',$3,true)
+       ON CONFLICT(group_id,user_id) DO UPDATE SET status='active'`,
+      [shadow, uid, (u?.full_name || "O‘quvchi").slice(0, 60)],
+    );
+    return { groupId: shadow, real: false };
+  }));
+
+  /** O'quvchi o'zi guruhini almashtiradi (ko'rish/sinov sinfxonasidan): to'lov holati o'zgarmaydi. */
+  app.post(P + "/groups/:id/switch", requireAuth, route(async (req) => {
+    const id = uuid.parse(req.params.id), uid = userOf(req);
+    const b = z.object({ from: uuid, confirm: z.literal(true, { errorMap: () => ({ message: "O‘tishni tasdiqlang" }) }) }).parse(req.body);
+    const shadow = (await pool.query("SELECT demo_of FROM cls_groups WHERE id=$1", [id])).rows[0];
+    if (!shadow?.demo_of) fail(404, "Guruh topilmadi");
+    const target = shadow.demo_of as string;
+    if (!(await pool.query("SELECT 1 FROM cls_members WHERE group_id=$1 AND user_id=$2 AND status='active'", [id, uid])).rowCount) fail(403, "Avval ko‘rish havolasi orqali kiring");
+    if (!(await memberGroups(uid, target)).some((g) => g.id === b.from)) fail(403, "Siz bu guruh a’zosi emassiz");
+    const names = (await pool.query("SELECT id,name,archived FROM cls_groups WHERE id = ANY($1::uuid[])", [[b.from, target]])).rows;
+    const fromName = names.find((x: any) => x.id === b.from)?.name, to = names.find((x: any) => x.id === target);
+    if (!to || to.archived) fail(404, "Guruh topilmadi");
+    await moveMember(b.from, target, uid);
+    const who = (await pool.query("SELECT COALESCE(NULLIF(m.display_name,''),u.full_name) AS n FROM cls_members m JOIN users u ON u.id=m.user_id WHERE m.group_id=$1 AND m.user_id=$2", [target, uid])).rows[0]?.n || "O‘quvchi";
+    const staff = [...new Set([...(await groupStaff(target)), ...(await groupStaff(b.from))].filter((s) => s.role === "teacher").map((s) => s.user_id))];
+    await notifyUsers(staff, target, { title: "O‘quvchi guruhini almashtirdi", body: `${who}: «${fromName}» → «${to.name}» (o‘zi, ko‘rish havolasidan). To‘lovi o‘zgarmadi.`, path: "", ref: `switch-${uid}-${target}-${Date.now()}` }).catch(() => undefined);
+    await notifyUsers([uid], target, { title: `Siz «${to.name}» guruhiga o‘tdingiz`, body: "Darslar, chat va jonli darslar endi shu guruhda. To‘lovingiz o‘zgarmadi.", path: "darslar", ref: `switch-self-${uid}-${target}` }).catch(() => undefined);
+    return { moved: true, groupId: target, from: { id: b.from, name: fromName }, to: { id: target, name: to.name } };
   }));
 
   /* ---------- Ommaviy: havola sahifasi (kirishsiz) ---------- */

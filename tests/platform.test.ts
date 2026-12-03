@@ -1941,45 +1941,58 @@ test("classroom live: chat permissions, Zoom join and recording import, recitati
   assert.equal(cheat.status, 422);
   assert.match((await cheat.json()).message, /Qayta yozing: 3 marta kameraga qaralmadi/);
   const sub = await (await submit({ proctor: good, snapshots: [jpeg.toString("base64")] })).json();
-  // 83% to'g'ri, 1 ta uzun to'xtalish (jarimasiz, 2 tagacha), 1 ta kamera ogohlantirishi (−5) → 78% → 8 ball, o'tmadi (80%)
-  assert.deepEqual([sub.auto, sub.aiPercent, sub.finalPercent, sub.score, sub.passed, sub.pauses, sub.warnings, sub.attemptsLeft], [true, 83, 78, 8, false, 1, 1, 4]);
+  // O'quvchiga baho ko'rsatilmaydi: yozuv o'qituvchiga yuborildi. AI faqat taklif (83% → 8 ball; to'xtalish uchun kamaytirilmaydi, kamera −5 → 78%).
+  assert.deepEqual([sub.received, sub.status, sub.score, sub.aiPercent], [true, "submitted", undefined, undefined]);
+  const row = (await pool.query("SELECT status, ai_percent, final_percent, suggested_score, score FROM cls_submissions WHERE id=$1", [sub.id])).rows[0];
+  assert.deepEqual([row.status, row.ai_percent, row.final_percent, row.suggested_score, row.score], ["submitted", 83, 78, 8, null]);
+  // Bitta vazifaga bitta yozuv: ikkinchisi qabul qilinmaydi.
   setTranscriber(async () => ({ text: "بسم الله الرحمن الرحيم الحمد لله", words: words(["بسم", "الله", "الرحمن", "الرحيم", "الحمد", "لله"]) }));
-  const sub2 = await (await submit({ proctor: { ...good, awaySeconds: 0, events: [] } })).json();
-  assert.deepEqual([sub2.finalPercent, sub2.score, sub2.passed, sub2.attemptsLeft], [100, 10, true, 3]);
+  const again = await submit({ proctor: { ...good, awaySeconds: 0, events: [] } });
+  assert.equal(again.status, 409);
   assert.equal((await get(`/submissions/${sub.id}/audio`, P.h)).status, 404, "boshqa o'quvchi eshita olmaydi");
   assert.equal(Buffer.from(await (await get(`/submissions/${sub.id}/audio`, S.h)).arrayBuffer()).length, webm.length);
   assert.equal((await get(`/submissions/${sub.id}/snap/0`, S.h)).status, 404, "kamera suratini faqat o'qituvchi ko'radi");
   assert.equal((await get(`/submissions/${sub.id}/snap/0`, T.h)).status, 404, "yuz suratlari serverda saqlanmaydi");
   assert.equal((await get(`/groups/${group.id}/review`, S.h)).status, 403);
-  const graded = await (await get(`/groups/${group.id}/review?status=graded`, T.h)).json();
-  assert.deepEqual(graded.items.map((i: any) => [i.name, i.final_percent, i.score, i.auto]), [["Ali", 100, 10, true], ["Ali", 78, 8, true]]);
-  assert.equal((await (await get(`/groups/${group.id}/review?status=rejected`, T.h)).json()).items.length, 1);
-  assert.equal((await (await get(`/groups/${group.id}/review`, T.h)).json()).waiting, 0, "o'qituvchi qo'lda tekshirishi shart emas");
+  // O'quvchi darsda «tekshirilmoqda» ko'radi, ball va AI tafsiloti yo'q.
+  let view = (await (await get(`/groups/${group.id}/lessons/${lesson.id}`, S.h)).json()).tasks.find((t: any) => t.id === task.id).submission;
+  assert.deepEqual([view.status, view.score, view.ai_percent, view.final_percent], ["submitted", null, null, null]);
   let res = await (await get(`/groups/${group.id}/results`, S.h)).json();
-  assert.deepEqual([res.me.points, res.tasks.length, res.tasks[0].score], [10, 1, 10], "eng yaxshi natija hisoblanadi");
-  // AI ishlamay qolsa — zaxira: o'qituvchi navbati
-  setTranscriber(async () => {
-    throw new Error("down");
-  });
-  const sub3 = await (await submit({ proctor: { ...good, events: [] } })).json();
-  assert.equal(sub3.auto, false);
-  const queue = await (await get(`/groups/${group.id}/review`, T.h)).json();
-  assert.deepEqual(queue.items.map((i: any) => i.id), [sub3.id]);
-  assert.equal((await call(`/submissions/${sub3.id}/grade`, { score: 11 }, T.h)).status, 400);
-  assert.equal((await call(`/submissions/${sub3.id}/grade`, { score: 9, comment: "Barakalla" }, T.h)).status, 200);
+  assert.equal(res.me.points, 0, "tasdiqlanmaguncha reytingga qo'shilmaydi");
+  // O'qituvchi: navbatda taklif bilan; qaytarish → o'quvchi qayta yozadi.
+  const queue = await (await get(`/staff/submissions?group=${group.id}`, T.h)).json();
+  assert.deepEqual(queue.items.map((i: any) => [i.id, i.suggested, i.warnings]), [[sub.id, 8, 1]]);
+  assert.equal(queue.counts.pending, 1);
+  assert.equal((await call(`/staff/submissions/${sub.id}/return`, { comment: "Oxirgi gapni unutdingiz" }, T.h)).status, 200);
+  view = (await (await get(`/groups/${group.id}/lessons/${lesson.id}`, S.h)).json()).tasks.find((t: any) => t.id === task.id).submission;
+  assert.deepEqual([view.status, view.comment], ["returned", "Oxirgi gapni unutdingiz"]);
+  const sub2 = await (await submit({ proctor: { ...good, awaySeconds: 0, events: [] } })).json();
+  assert.equal(sub2.status, "submitted");
+  // Guruh bo'yicha tasdiqlash (taklif bilan); ball o'zgartirish ham mumkin.
+  assert.equal((await call(`/staff/submissions/approve`, { items: [{ id: sub2.id }] }, P.h)).status, 403);
+  const ok = await (await call(`/staff/submissions/approve`, { items: [{ id: sub2.id }] }, T.h)).json();
+  assert.deepEqual([ok.approved, ok.skipped], [1, []]);
+  view = (await (await get(`/groups/${group.id}/lessons/${lesson.id}`, S.h)).json()).tasks.find((t: any) => t.id === task.id).submission;
+  assert.deepEqual([view.status, view.score, view.final_percent], ["graded", 10, 100]);
+  res = await (await get(`/groups/${group.id}/results`, S.h)).json();
+  assert.deepEqual([res.me.points, res.tasks.length, res.tasks[0].score], [10, 1, 10]);
+  assert.equal((await submit({ proctor: { ...good, events: [] } })).status, 409, "baholangandan keyin qayta yuborilmaydi");
+  assert.equal((await call(`/submissions/${sub2.id}/grade`, { score: 11 }, T.h)).status, 400);
+  assert.equal((await call(`/submissions/${sub2.id}/grade`, { score: 10, comment: "Barakalla" }, T.h)).status, 200);
   res = await (await get(`/groups/${group.id}/results`, S.h)).json();
   assert.equal(res.me.points, 10);
   assert.deepEqual(res.me.sections.find((x: any) => x.key === "oral"), { key: "oral", label: "Og‘zaki", points: 10, rank: 1 }, "bo'lim bo'yicha o'rin");
   assert.ok(res.sections.some((x: any) => x.key === "oral" && x.leaderboard[0].me));
   assert.equal((await call(`/admin/tasks/${task.id}`, {}, T.h, "DELETE")).status, 409);
-  /* yumshoq kamera rejimi: ogohlantirish bor, lekin yozuv qabul qilinadi va ball kamaymaydi */
+  /* yumshoq kamera rejimi: ogohlantirish bor, lekin yozuv qabul qilinadi */
   assert.equal((await call(`/admin/groups/${group.id}`, { cameraStrict: false }, T.h, "PATCH")).status, 200);
   const lessonView = await (await get(`/groups/${group.id}/lessons/${lesson.id}`, S.h)).json();
   assert.equal(lessonView.tasks.find((t: any) => t.id === task.id).strict, false);
-  setTranscriber(async () => ({ text: "بسم الله الرحمن الرحيم الحمد لله", words: words(["بسم", "الله", "الرحمن", "الرحيم", "الحمد", "لله"]) }));
+  await pool.query("UPDATE cls_submissions SET status='returned' WHERE id=$1", [sub2.id]);
   const soft = await submit({ proctor: { ...good, awaySeconds: 6, events: [1, 4, 8].map((t) => ({ t, kind: "down", seconds: 2 })) } });
   assert.equal(soft.status, 200);
-  assert.deepEqual(((x: any) => [x.finalPercent, x.warnings])(await soft.json()), [100, 0]);
+  const softRow = (await pool.query("SELECT final_percent, flagged FROM cls_submissions WHERE id=$1", [(await soft.json()).id])).rows[0];
+  assert.deepEqual([softRow.final_percent, softRow.flagged], [100, true], "ball kamaymaydi, lekin o'qituvchi e'tiboriga");
 
   /* ---------- Push bildirishnoma ---------- */
   assert.equal(quietDelaySeconds(new Date("2026-11-17T18:30:00Z")), 7 * 3600 + 30 * 60, "23:30 → 07:00");
@@ -2410,7 +2423,8 @@ test("A1 lesson import: parts, match questions, vocab learn+exam, oral judge, te
   setJudge(async () => ({ percent: 92, missing: [], wrong: [], extra: [], note: "Yaxshi" }));
   const webm = Buffer.concat([Buffer.from([0x1a, 0x45, 0xdf, 0xa3]), randomBytes(400)]);
   const oral = await (await call(`/groups/${group.id}/tasks/${lesson.tasks[0].id}/submit`, { audio: webm.toString("base64"), mime: "audio/webm", seconds: 8 }, X.h)).json();
-  assert.deepEqual([oral.aiPercent, oral.passed, oral.judge.note], [92, true, "Yaxshi"]);
+  const oralRow = (await pool.query("SELECT ai_percent, ai_judge FROM cls_submissions WHERE id=$1", [oral.id])).rows[0];
+  assert.deepEqual([oral.status, oralRow.ai_percent, oralRow.ai_judge.note], ["submitted", 92, "Yaxshi"]);
   setTranscriber(undefined); setJudge(undefined);
   // Ovoz: kalit sozlanmagan — 503 (sayt brauzer ovoziga o'tadi); begona matn so'rab bo'lmaydi.
   assert.equal((await call(`/groups/${group.id}/tts`, { source: "word", id: vocab.id, index: 0 }, X.h)).status, 503);
@@ -2822,16 +2836,19 @@ test("yodlash videosi: o'qituvchi videoni ko'radi, AI faqat bo'laklarni tekshira
   let judgeSampled: boolean | undefined;
   setTranscriber(async () => ({ text: "اسكن في بيت صغير مع عائلتي البيت هادئ وجميل احب بيتي كثيرا" }));
   setJudge(async (_o: string, _s: string, lcs: number, s?: boolean) => ((judgeSampled = s), { percent: lcs, missing: [], wrong: [], extra: [], note: "" }));
+  const row = async (id: string) => (await pool.query("SELECT auto, final_percent, ai_diff, pauses, flagged, (sampled IS NOT NULL) AS sampled, (video_key IS NOT NULL) AS video FROM cls_submissions WHERE id=$1", [id])).rows[0];
   const good = await (await submit({ video: webmVideo.toString("base64") })).json();
   assert.equal(judgeSampled, true, "AI'ga bo'laklar ekani aytiladi");
-  assert.deepEqual([good.auto, good.sampled, good.video, good.diff, good.pauses], [true, true, true, null, null]);
-  assert.ok(good.finalPercent >= 90);
+  const g1 = await row(good.id);
+  assert.deepEqual([g1.auto, g1.sampled, g1.video, g1.ai_diff, g1.pauses], [true, true, true, null, null]);
+  assert.ok(g1.final_percent >= 90);
+  await pool.query("UPDATE cls_submissions SET status='returned' WHERE id=$1", [good.id]);
   setTranscriber(async () => ({ text: "انا طالب في المدرسة" }));
   const weak = await (await submit({ video: webmVideo.toString("base64") })).json();
-  assert.ok(weak.finalPercent < 50);
-  // O'qituvchi: shubhali (past ball) video ro'yxat boshida, videoni ko'ra oladi.
-  const review = await (await get(`/groups/${group.id}/review?status=graded`, T.h)).json();
-  assert.equal(review.flagged, 1);
+  assert.ok((await row(weak.id)).final_percent < 50);
+  // O'qituvchi: navbatda shubhali (past taklif) belgisi bilan, videoni ko'ra oladi.
+  const review = await (await get(`/staff/submissions?group=${group.id}`, T.h)).json();
+  assert.equal(review.counts.flagged, 1);
   assert.deepEqual([review.items[0].id, review.items[0].flagged, review.items[0].video, review.items[0].sampled], [weak.id, true, true, true]);
   const v = await (await get(`/submissions/${weak.id}/video`, T.h)).json();
   assert.ok(v.url.endsWith(`/submissions/${weak.id}/video-file`), "bucket bo'lmasa server orqali");
@@ -2842,7 +2859,7 @@ test("yodlash videosi: o'qituvchi videoni ko'radi, AI faqat bo'laklarni tekshira
   assert.equal((await get(`/submissions/${weak.id}/video`, O.h)).status, 404, "boshqa o'quvchi ko'rmaydi");
   // Qo'lda baholash — belgi olinadi.
   assert.equal((await call(`/submissions/${weak.id}/grade`, { score: 6, comment: "Yaxshiroq yodlang" }, T.h)).status, 200);
-  assert.equal((await (await get(`/groups/${group.id}/review?status=graded`, T.h)).json()).flagged, 0);
+  assert.equal((await (await get(`/staff/submissions?group=${group.id}`, T.h)).json()).counts.flagged, 0);
   // Muddat: 60 kundan keyin video o'chadi, baho qoladi.
   assert.equal(await pruneRecitationVideos(Date.now() + 61 * 86400000, true), 2);
   assert.equal((await get(`/submissions/${weak.id}/video`, T.h)).status, 410);
@@ -2926,11 +2943,14 @@ test("B1: matnli qism, bo'limlar, iboralar vaqti, erkin gapirish videosi va B1 s
   let seen: any = null;
   setTranscriber(async () => ({ text: "من وجهة نظري التعلم التطبيقي افضل على سبيل المثال اكتب كل يوم" }));
   setSpeakJudge(async (topic: string, phrases: string, spoken: string, s: boolean) => ((seen = { topic, phrases, spoken, s }), { percent: 88, missing: [], wrong: [], extra: ["مِنْ وِجْهَةِ نَظَرِي"], note: "Yaxshi" }));
-  const r = await (await submit(62)).json();
-  assert.deepEqual([r.finalPercent, r.diff, r.pauses, r.judge.extra], [88, null, null, ["مِنْ وِجْهَةِ نَظَرِي"]]);
+  const r0 = await (await submit(62)).json();
+  const r = (await pool.query("SELECT final_percent, ai_diff, pauses, ai_judge FROM cls_submissions WHERE id=$1", [r0.id])).rows[0];
+  assert.deepEqual([r.final_percent, r.ai_diff, r.pauses, r.ai_judge.extra], [88, null, null, ["مِنْ وِجْهَةِ نَظَرِي"]]);
+  await pool.query("UPDATE cls_submissions SET status='returned' WHERE id=$1", [r0.id]);
   assert.ok(seen.s && seen.topic.includes("O‘rganish usullari") && seen.phrases.includes("عَلَى سَبِيلِ الْمِثَالِ"));
   setSpeakJudge(null);
-  const fb = await (await submit(60)).json();
+  const fb0 = await (await submit(60)).json();
+  const fb = { finalPercent: (await pool.query("SELECT final_percent FROM cls_submissions WHERE id=$1", [fb0.id])).rows[0].final_percent };
   assert.equal(fb.finalPercent, speakFallback("من وجهة نظري التعلم التطبيقي افضل على سبيل المثال اكتب كل يوم"));
   assert.ok(speakFallback("hello world") === 0);
   setTranscriber(undefined); setSpeakJudge(undefined);
@@ -2978,6 +2998,7 @@ test("shaxsiy xabarlar: boshqa o'qituvchi hisobiga yozilgani admin kabinetida ko
   try {
     await pool.query("INSERT INTO telegram_bot_links(user_id,telegram_user_id,chat_id) VALUES($1,'555001','555001')", [U.id]);
     await pool.query("UPDATE notification_outbox SET next_attempt_at=now() WHERE kind='class_notice'");
+    await pool.query("UPDATE notification_outbox SET state='sent' WHERE kind='class_notice' AND NOT (payload->>'dmFrom' IS NOT NULL)");
     await processClassNotices(50);
     const note = sent.find((x) => x.method === "sendMessage" && String(x.body.text).includes("To‘lovni bo‘lib"));
     assert.ok(note && /Reply/.test(note.body.text), "Telegram'ga javob berish ko'rsatmasi bilan keladi");

@@ -84,6 +84,11 @@ function config() {
   return { token, secret, appUrl, adminIds, available };
 }
 
+/** Sinfxona bot moduli (class-bot) uchun. */
+export const botApi = <T = unknown>(method: string, body: Record<string, unknown> | FormData = {}) => botCall<T>(method, body);
+export const botAdminIds = () => config().adminIds;
+export const botReady = () => config().available || Boolean(botCallOverride);
+
 let botIdentity: { tokenHash: string; username: string; expires: number } | undefined;
 async function botCall<T = unknown>(method: string, body: Record<string, unknown> | FormData = {}): Promise<T> {
   if (botCallOverride) return (await botCallOverride(method, body)) as T;
@@ -127,78 +132,10 @@ export async function sendBotMessage(userId: string, text: string, button?: { te
   const sent = await botCall<{ message_id?: number }>("sendMessage", { chat_id: target.chat_id, text: text.slice(0, 4000), ...(button ? { reply_markup: { inline_keyboard: [[button]] } } : {}) });
   return { chatId: String(target.chat_id), messageId: Number(sent?.message_id || 0) };
 }
-/** Sinfxona: guruhga qo'shilish arizasi — guruh o'qituvchilariga chek rasmi va «Tasdiqlash / Rad etish» tugmalari. */
+/** Eski nom: sinov havolasidan ariza — bot adminlariga kartochka. */
 export async function sendJoinRequestToBot(requestId: number) {
-  if (!config().available && !botCallOverride) return 0;
-  const r = (
-    await pool.query(
-      `SELECT r.*, g.name AS group_name FROM cls_join_requests r JOIN cls_groups g ON g.id=r.group_id WHERE r.id=$1`,
-      [requestId],
-    )
-  ).rows[0];
-  if (!r) return 0;
-  const targets = (
-    await pool.query(
-      `SELECT DISTINCT l.chat_id FROM cls_group_staff gs JOIN telegram_bot_links l ON l.user_id=gs.user_id JOIN users u ON u.id=gs.user_id
-        WHERE gs.group_id=$1 AND gs.role='teacher' AND u.is_active`,
-      [r.group_id],
-    )
-  ).rows;
-  if (!targets.length) return 0;
-  const { classStore } = await import("./class-storage");
-  const f = await classStore().get(r.file_key);
-  const money = Number(r.amount).toLocaleString("ru-RU").replace(/,/g, " ");
-  const caption = `🆕 Guruhga qo‘shilish arizasi\nGuruh: ${r.group_name}\nO‘quvchi: ${String(r.full_name).slice(0, 80)}\nTelefon: ${r.phone}\nSumma: ${money} so‘m (qolgan ${r.remaining} ta dars uchun)\n\nKartaga pul tushganini tekshirib, tasdiqlang.`;
-  const markup = { inline_keyboard: [[{ text: "✅ Tasdiqlash", callback_data: `jr:ok:${r.id}` }, { text: "❌ Rad etish", callback_data: `jr:no:${r.id}` }]] };
-  let sent = 0;
-  for (const t of targets) {
-    try {
-      if (f) {
-        const form = new FormData();
-        form.set("chat_id", String(t.chat_id));
-        form.set("caption", caption.slice(0, 1000));
-        form.set("reply_markup", JSON.stringify(markup));
-        form.set("document", new Blob([new Uint8Array(f.data)], { type: r.file_mime }), r.file_name || `chek-${r.id}`);
-        await botCall("sendDocument", form);
-      } else await botCall("sendMessage", { chat_id: String(t.chat_id), text: caption, reply_markup: markup });
-      sent++;
-    } catch (e) {
-      console.warn("[join-request] bot send failed", (e as Error).message);
-    }
-  }
-  return sent;
-}
-
-/** Ariza tugmalari va «rad etish sababi» javobi. Bog'langan foydalanuvchi guruh o'qituvchisi bo'lishi kerak. */
-async function joinRequestCallback(update: TelegramUpdate, telegramId: string, chatId: string) {
-  const callback = update.callback_query!;
-  const m = /^jr:(ok|no):(\d+)$/.exec(callback.data || "")!;
-  const link = (await pool.query("SELECT user_id FROM telegram_bot_links WHERE telegram_user_id=$1 AND chat_id=$2", [telegramId, chatId])).rows[0];
-  await botCall("answerCallbackQuery", { callback_query_id: callback.id, text: link ? "Qabul qilindi" : "Bot hisobingizga ulanmagan" }).catch(() => undefined);
-  if (!link) return;
-  const id = Number(m[2]);
-  const { decideJoinRequest } = await import("./classroom-join");
-  if (m[1] === "ok") {
-    try {
-      const r = await decideJoinRequest(id, link.user_id, "approve");
-      await botCall("sendMessage", { chat_id: chatId, text: `✅ ${r.name} «${r.groupName}» guruhiga qabul qilindi. To‘lovi Moliya bo‘limida yozildi.` });
-    } catch (e: any) {
-      await botCall("sendMessage", { chat_id: chatId, text: `⚠️ ${e?.message || "Tasdiqlab bo‘lmadi"}` });
-    }
-    return;
-  }
-  const st = (await pool.query("SELECT status, full_name FROM cls_join_requests WHERE id=$1", [id])).rows[0];
-  if (!st || st.status !== "pending") {
-    await botCall("sendMessage", { chat_id: chatId, text: "⚠️ Bu ariza allaqachon ko‘rib chiqilgan" });
-    return;
-  }
-  const ask = await botCall<{ message_id?: number }>("sendMessage", {
-    chat_id: chatId,
-    text: `${st.full_name}: rad etish sababini shu xabarga «Reply» qilib yozing (o‘quvchi uni ko‘radi).`,
-    reply_markup: { force_reply: true, input_field_placeholder: "Masalan: kartaga pul tushmadi" },
-  });
-  if (ask?.message_id)
-    await pool.query("INSERT INTO cls_bot_prompts(chat_id,message_id,kind,ref,user_id) VALUES($1,$2,'jr-reject',$3,$4) ON CONFLICT DO NOTHING", [chatId, ask.message_id, String(id), link.user_id]);
+  const { sendJoinRequestToAdmins } = await import("./class-bot");
+  return sendJoinRequestToAdmins(requestId);
 }
 
 /** Testlar uchun: Telegram'ga chiqmasdan bot xabarini «yuborish». */
@@ -398,6 +335,7 @@ async function linkBot(update: TelegramUpdate, token: string, telegramId: string
     else throw error;
   } finally { client.release(); }
   await reply(update.update_id, "link", chatId, message);
+  await import("./class-bot").then((m) => m.sendMenuIfStaff(telegramId, chatId)).catch(() => undefined);
 }
 
 async function adminActor(telegramId: string, chatId: string) {
@@ -418,22 +356,14 @@ async function processTelegramUpdate(update: TelegramUpdate) {
   const text = (update.message?.text || "").trim();
   const start = /^\/start(?:@[A-Za-z0-9_]+)?\s+([A-Za-z0-9_-]{32})$/.exec(text);
   if (start) return linkBot(update, start[1], telegramId, chatId);
-  if (/^jr:(ok|no):\d+$/.test(update.callback_query?.data || "")) return joinRequestCallback(update, telegramId, chatId);
+  // Sinfxona: o'qituvchi/admin menyusi, kartochka tugmalari va ularning «Reply» javoblari.
+  {
+    const { handleStaffUpdate } = await import("./class-bot");
+    if (await handleStaffUpdate(update as any, telegramId, chatId)) return;
+  }
   // Sinfxona: shaxsiy xabar bildirishnomasiga «Reply» — javob saytdagi yozishmaga tushadi.
   const replyTo = update.message?.reply_to_message?.message_id;
   if (replyTo && text && !text.startsWith("/")) {
-    const prompt = (
-      await pool.query(
-        `SELECT p.* FROM cls_bot_prompts p JOIN telegram_bot_links l ON l.user_id=p.user_id AND l.chat_id=p.chat_id
-          WHERE p.chat_id=$1 AND p.message_id=$2 AND l.telegram_user_id=$3`,
-        [chatId, replyTo, telegramId],
-      )
-    ).rows[0];
-    if (prompt?.kind === "jr-reject") {
-      const { decideJoinRequest } = await import("./classroom-join");
-      const done = await decideJoinRequest(Number(prompt.ref), prompt.user_id, "reject", text.slice(0, 300)).catch((e: any) => ({ error: e?.message || "Rad etib bo‘lmadi" }) as any);
-      return reply(update.update_id, "jr-reject", chatId, done.error ? `⚠️ ${done.error}` : `❌ ${done.name}: ariza rad etildi. Sababi o‘quvchiga ko‘rsatiladi.`);
-    }
     const thread = (
       await pool.query(
         `SELECT t.* FROM cls_bot_threads t JOIN telegram_bot_links l ON l.user_id=t.recipient_id AND l.chat_id=t.chat_id

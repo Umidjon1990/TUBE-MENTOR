@@ -186,6 +186,7 @@ export function registerClassBilling(app: Express) {
       ref: `pay-${p.id}`,
       tag: "billing",
     });
+    import("./class-bot").then((m) => m.sendPaymentToAdmins(Number(p.id))).catch((e) => console.warn("[payment] bot", (e as Error).message));
     return { payment: p };
   }));
 
@@ -303,41 +304,7 @@ export function registerClassBilling(app: Express) {
       reason: z.string().trim().max(300).optional(),
       paidUntil: ymd.optional(),
     }).parse(req.body);
-    const head = (await pool.query("SELECT group_id FROM cls_payments WHERE id=$1", [pid])).rows[0];
-    if (!head) fail(404, "Chek topilmadi");
-    await needGroup(head.group_id, me);
-    // Kech qo'shilganning birinchi to'lovi uchun guruh davri (tranzaksiyadan oldin hisoblanadi).
-    const pm = (await pool.query("SELECT m.joined_at, m.paid_until FROM cls_payments p JOIN cls_members m ON m.group_id=p.group_id AND m.user_id=p.user_id WHERE p.id=$1", [pid])).rows[0];
-    const cyc = pm && !pm.paid_until ? await cyclePricing(head.group_id, new Date(pm.joined_at)) : null;
-    const c = await pool.connect();
-    let notice: { user: string; group: string; title: string; body: string } | null = null;
-    try {
-      await c.query("BEGIN");
-      const p = (await c.query("SELECT * FROM cls_payments WHERE id=$1 FOR UPDATE", [pid])).rows[0];
-      if (p.status !== "pending") fail(409, "Bu chek allaqachon ko‘rib chiqilgan");
-      const m = (await c.query("SELECT * FROM cls_members WHERE group_id=$1 AND user_id=$2 FOR UPDATE", [p.group_id, p.user_id])).rows[0];
-      if (b.action === "reject") {
-        if (!b.reason) fail(400, "Rad etish sababini yozing");
-        await c.query("UPDATE cls_payments SET status='rejected', reason=$2, decided_by=$3, decided_at=now() WHERE id=$1", [pid, b.reason, me]);
-        notice = { user: p.user_id, group: p.group_id, title: "Chek rad etildi", body: b.reason! + " — chekni qayta yuboring." };
-      } else {
-        let period = nextPeriod({ paid_until: m?.paid_until, joined_at: m?.joined_at });
-        // Davr o'rtasida qo'shilgan: birinchi to'lov guruh davri oxirigacha (keyin hamma bilan birga to'laydi).
-        if (m && !m.paid_until && cyc && cyc.held > 0 && cyc.cycleEnd.getTime() > Date.now()) period = { from: new Date(m.joined_at), to: cyc.cycleEnd };
-        const to = b.paidUntil ? endOfDay(b.paidUntil) : period.to;
-        if (to.getTime() <= Date.now()) fail(400, "To‘lov sanasi bugundan keyin bo‘lishi kerak");
-        await c.query("UPDATE cls_payments SET status='approved', period_from=$2, period_to=$3, decided_by=$4, decided_at=now() WHERE id=$1", [pid, period.from, to, me]);
-        if (m) await c.query("UPDATE cls_members SET paid_until=$3, promise_until=NULL, removal_due_at=NULL WHERE group_id=$1 AND user_id=$2", [p.group_id, p.user_id, to]);
-        notice = { user: p.user_id, group: p.group_id, title: "To‘lov tasdiqlandi", body: `Rahmat! Kurs ${fmt(to)}gacha to‘langan.` };
-      }
-      await c.query("COMMIT");
-    } catch (e) {
-      await c.query("ROLLBACK").catch(() => {});
-      throw e;
-    } finally {
-      c.release();
-    }
-    if (notice) await notifyUsers([notice.user], notice.group, { title: notice.title, body: notice.body, path: "tolov", ref: `pay-decide-${pid}`, tag: "billing" });
+    await decidePayment(pid, me, b);
     return { ok: true };
   }));
 
@@ -494,4 +461,85 @@ export async function runBilling(force = false) {
     if (s.state === "overdue" && s.dueAt && (await once(r.group_id, r.user_id, "locked", s.dueAt.toISOString())))
       await send(r, "Darslar yopildi", "To‘lov qilinmagani uchun darslar vaqtincha yopildi. Chekni yuborsangiz, tasdiqlangach yana ochiladi.", `locked-${r.group_id}-${r.user_id}-${s.dueAt.toISOString()}`, true);
   }
+}
+
+/**
+ * Chek bo'yicha qaror (sayt va Telegram bot shu funksiyani chaqiradi). Qaror qilingach botdagi kartochkalar yangilanadi.
+ */
+export async function decidePayment(pid: number, me: string, b: { action: "approve" | "reject"; reason?: string; paidUntil?: string }) {
+  let until: Date | null = null;
+  const head = (await pool.query("SELECT group_id FROM cls_payments WHERE id=$1", [pid])).rows[0];
+  if (!head) fail(404, "Chek topilmadi");
+  await needGroup(head.group_id, me);
+  // Kech qo'shilganning birinchi to'lovi uchun guruh davri (tranzaksiyadan oldin hisoblanadi).
+  const pm = (await pool.query("SELECT m.joined_at, m.paid_until FROM cls_payments p JOIN cls_members m ON m.group_id=p.group_id AND m.user_id=p.user_id WHERE p.id=$1", [pid])).rows[0];
+  const cyc = pm && !pm.paid_until ? await cyclePricing(head.group_id, new Date(pm.joined_at)) : null;
+  const c = await pool.connect();
+  let notice: { user: string; group: string; title: string; body: string } | null = null;
+  try {
+    await c.query("BEGIN");
+    const p = (await c.query("SELECT * FROM cls_payments WHERE id=$1 FOR UPDATE", [pid])).rows[0];
+    if (p.status !== "pending") fail(409, "Bu chek allaqachon ko‘rib chiqilgan");
+    const m = (await c.query("SELECT * FROM cls_members WHERE group_id=$1 AND user_id=$2 FOR UPDATE", [p.group_id, p.user_id])).rows[0];
+    if (b.action === "reject") {
+      if (!b.reason) fail(400, "Rad etish sababini yozing");
+      await c.query("UPDATE cls_payments SET status='rejected', reason=$2, decided_by=$3, decided_at=now() WHERE id=$1", [pid, b.reason, me]);
+      notice = { user: p.user_id, group: p.group_id, title: "Chek rad etildi", body: b.reason! + " — chekni qayta yuboring." };
+    } else {
+      let period = nextPeriod({ paid_until: m?.paid_until, joined_at: m?.joined_at });
+      // Davr o'rtasida qo'shilgan: birinchi to'lov guruh davri oxirigacha (keyin hamma bilan birga to'laydi).
+      if (m && !m.paid_until && cyc && cyc.held > 0 && cyc.cycleEnd.getTime() > Date.now()) period = { from: new Date(m.joined_at), to: cyc.cycleEnd };
+      const to = b.paidUntil ? endOfDay(b.paidUntil) : period.to;
+      if (to.getTime() <= Date.now()) fail(400, "To‘lov sanasi bugundan keyin bo‘lishi kerak");
+      await c.query("UPDATE cls_payments SET status='approved', period_from=$2, period_to=$3, decided_by=$4, decided_at=now() WHERE id=$1", [pid, period.from, to, me]);
+      if (m) await c.query("UPDATE cls_members SET paid_until=$3, promise_until=NULL, removal_due_at=NULL WHERE group_id=$1 AND user_id=$2", [p.group_id, p.user_id, to]);
+      notice = { user: p.user_id, group: p.group_id, title: "To‘lov tasdiqlandi", body: `Rahmat! Kurs ${fmt(to)}gacha to‘langan.` };
+      until = to;
+    }
+    await c.query("COMMIT");
+  } catch (e) {
+    await c.query("ROLLBACK").catch(() => {});
+    throw e;
+  } finally {
+    c.release();
+  }
+  if (notice) await notifyUsers([notice.user], notice.group, { title: notice.title, body: notice.body, path: "tolov", ref: `pay-decide-${pid}`, tag: "billing" });
+  const info = (
+    await pool.query(
+      "SELECT COALESCE(NULLIF(m.display_name,''),u.full_name) AS name, g.name AS group_name, p.amount FROM cls_payments p JOIN users u ON u.id=p.user_id JOIN cls_groups g ON g.id=p.group_id LEFT JOIN cls_members m ON m.group_id=p.group_id AND m.user_id=p.user_id WHERE p.id=$1",
+      [pid],
+    )
+  ).rows[0];
+  const who = (await pool.query("SELECT full_name FROM users WHERE id=$1", [me])).rows[0]?.full_name || "";
+  const { markBotCards } = await import("./class-bot");
+  await markBotCards("cp", String(pid), b.action === "approve" ? `✅ Tasdiqlandi — ${who}${until ? ` (${fmt(until)}gacha)` : ""}` : `❌ Rad etildi — ${who}: ${b.reason}`).catch(() => undefined);
+  return { status: b.action === "approve" ? "approved" : "rejected", name: info?.name as string, groupName: info?.group_name as string, amount: Number(info?.amount || 0), until };
+}
+
+/** Chek kartochkasi (Telegram bot) uchun: kim, qaysi guruh, qancha, tasdiqlansa qaysi kungacha. */
+export async function paymentPreview(pid: number) {
+  const p = (
+    await pool.query(
+      `SELECT p.*, COALESCE(NULLIF(m.display_name,''),u.full_name) AS name, COALESCE(m.phone,u.phone) AS phone, g.name AS group_name,
+              m.paid_until, m.trial_until, m.joined_at
+         FROM cls_payments p JOIN users u ON u.id=p.user_id JOIN cls_groups g ON g.id=p.group_id
+         LEFT JOIN cls_members m ON m.group_id=p.group_id AND m.user_id=p.user_id WHERE p.id=$1`,
+      [pid],
+    )
+  ).rows[0];
+  if (!p) return null;
+  let suggestedUntil = nextPeriod(p).to;
+  let expectedAmount: number | null = null, remainingLessons: number | null = null;
+  if (!p.paid_until && p.joined_at) {
+    const cyc = await cyclePricing(p.group_id, new Date(p.joined_at));
+    if (cyc && cyc.held > 0) {
+      if (cyc.cycleEnd > new Date()) suggestedUntil = cyc.cycleEnd;
+      expectedAmount = cyc.amount;
+      remainingLessons = cyc.remaining;
+    }
+  }
+  return {
+    name: p.name as string, phone: p.phone as string | null, groupName: p.group_name as string, amount: Number(p.amount), paidOn: p.paid_on, createdAt: p.created_at, note: p.note as string | null,
+    paidUntil: p.paid_until, trialUntil: p.trial_until, suggestedUntil, expectedAmount, remainingLessons, fileKey: p.file_key as string, fileMime: p.file_mime as string, status: p.status as string,
+  };
 }

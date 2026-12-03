@@ -86,6 +86,11 @@ export async function decideJoinRequest(id: number, actorId: string, action: "ap
   } finally {
     c.release();
   }
+  {
+    const who = (await pool.query("SELECT full_name FROM users WHERE id=$1", [actorId])).rows[0]?.full_name || "";
+    const { markBotCards } = await import("./class-bot");
+    await markBotCards("jr", String(id), action === "approve" ? `✅ Qabul qilindi — ${who}` : `❌ Rad etildi — ${who}: ${(reason || "").trim()}`).catch(() => undefined);
+  }
   if (action === "approve")
     await notifyUsers([r.user_id], r.group_id, {
       title: "Guruhga qabul qilindingiz",
@@ -159,8 +164,8 @@ export function registerClassJoin(app: Express) {
     });
     // Telegram: chek rasmi va «Tasdiqlash / Rad etish» tugmalari (bot ulanmagan bo'lsa jim o'tadi).
     try {
-      const { sendJoinRequestToBot } = await import("./payment-bot");
-      await sendJoinRequestToBot(rid);
+      const { sendJoinRequestToAdmins } = await import("./class-bot");
+      await sendJoinRequestToAdmins(rid);
     } catch (e) {
       console.warn("[join-request] telegram", (e as Error).message);
     }

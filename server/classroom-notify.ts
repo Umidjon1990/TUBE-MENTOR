@@ -43,7 +43,7 @@ export function staffPath(groupId: string, rel: string) {
   const [head, query = ""] = rel.replace(/^\//, "").split("?");
   const params = new URLSearchParams(query);
   if (head === "chat") return `/ustoz/xabarlar?group=${groupId}${params.get("with") ? "&with=" + encodeURIComponent(params.get("with")!) : ""}`;
-  if (head === "tekshirish" || head === "natijalar") return "/ustoz/vazifalar";
+  if (head === "tekshirish" || head === "natijalar") return `/ustoz/vazifalar?group=${groupId}`;
   if (head === "jonli") return "/ustoz/darslar";
   return `/ustoz/guruh/${groupId}`;
 }
@@ -111,7 +111,12 @@ async function deliver(job: any) {
   const dm = p.dmFrom && p.groupId ? { group: String(p.groupId), from: String(p.dmFrom) } : null;
   if (!delivered || (dm && p.staff)) {
     const text = dm ? `${p.title}\n${p.body}\n\n↩️ Javob berish uchun shu xabarga «Reply» qilib yozing.` : `${p.title}\n${p.body}`;
-    const sent = await sendBotMessage(userId, text, { text: "Saytda ochish", url: portal() + p.path }).catch(() => null);
+    // O'qituvchiga: Telegram ichki brauzerida ham hisobga o'zi kiradigan shaxsiy havola.
+    const url = p.staff && String(p.path).startsWith("/ustoz") ? await (await import("./class-bot")).siteLink(userId, p.path).catch(() => portal() + p.path) : portal() + p.path;
+    const oral = p.staff && String(p.path).startsWith("/ustoz/vazifalar");
+    const sent = await sendBotMessage(userId, oral ? `${text}
+
+🎤 Botning o‘zida baholash: pastdagi «🎤 Og‘zaki vazifalar» tugmasi.` : text, { text: "Saytda ochish", url }).catch(() => null);
     if (sent && dm && sent.messageId)
       await pool.query("INSERT INTO cls_bot_threads(chat_id,message_id,group_id,recipient_id,peer_id) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING", [sent.chatId, sent.messageId, dm.group, userId, dm.from]);
   }

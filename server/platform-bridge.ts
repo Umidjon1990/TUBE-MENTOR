@@ -191,6 +191,17 @@ export function registerPlatformBridge(app: Express) {
       res.json({ passcode: code, phone: target.phone, fullName: target.fullName });
     } catch (error) { next(error); }
   });
+  // ── Telegram botdagi «Saytda ochish»: 24 soatlik shaxsiy havola → sessiya (Telegram ichki brauzerida ham kirilgan bo'ladi) ──
+  app.post('/api/platform/auth/link', requireService, async (req, res, next) => {
+    try {
+      const { useSiteLink } = await import('./class-bot');
+      const found = await useSiteLink(typeof req.body?.token === 'string' ? req.body.token : '');
+      if (!found) return res.status(410).json({ message: 'Havola eskirgan. Botdan qayta oching.' });
+      const user = await storage.getUser(found.userId);
+      if (!user) return res.status(410).json({ message: 'Havola eskirgan' });
+      res.json({ ...(await sessionFor(user)), path: found.path });
+    } catch (error) { next(error); }
+  });
   // ── Sinov havolasi mehmoni: ro'yxatsiz, telefon va parolsiz hisob (faqat shu qurilmadagi sessiya) ──
   // Sayt har IP uchun cheklaydi; bu yerda umumiy sutkalik chegara (havola botlar orqali tarqab ketsa ham baza to'lib ketmasin).
   app.post('/api/platform/auth/guest', requireService, async (req, res, next) => {

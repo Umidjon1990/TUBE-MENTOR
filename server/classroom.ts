@@ -757,7 +757,7 @@ export function registerClassroom(app: Express) {
       ? (await pool.query("SELECT count(*)::int AS n FROM cls_submissions WHERE group_id=$1 AND status='submitted'", [id])).rows[0].n
       : 0;
     return {
-      group: { id: group.id, name: group.name, allowPeerDm: group.allow_peer_dm, audience: group.audience },
+      group: { id: group.id, name: group.name, allowPeerDm: group.allow_peer_dm, audience: group.audience, discipline: !!group.discipline, task_hours: group.task_hours || 48 },
       teacher,
       todo,
       live,
@@ -767,7 +767,7 @@ export function registerClassroom(app: Express) {
       pendingReview,
       billing: teacher || demo ? null : await (await import("./classroom-billing")).billingInfo(id, uid),
       // Sinov havolasi orqali kirgan mehmon: qo'shilish ma'lumotlari (narx, qolgan darslar, taklif havolasi).
-      demo: demo ? await (await import("./classroom-demo")).demoOffer(demo.source) : null,
+      demo: demo ? { ...(await (await import("./classroom-demo")).demoOffer(demo.source)), ...(await (await import("./classroom-join")).myJoinRequest(demo.source, uid)) } : null,
     };
   }));
   app.get(P + "/groups/:id/lessons", requireAuth, route(async (req) => {

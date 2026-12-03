@@ -63,7 +63,6 @@ export async function demoOffer(realId: string) {
     groupId: g.id,
     groupName: g.name,
     courseTitle: g.course_title,
-    joinCode: g.invite_active ? g.invite_code : null,
     openLessons: lessons.map((l: any) => ({ id: l.id, title: l.title, position: l.position })),
     lessonsTotal: total,
     nextLive: next ? { title: next.title, startsAt: next.starts_at, durationMinutes: next.duration_minutes } : null,

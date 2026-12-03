@@ -537,48 +537,16 @@ export function registerClassStaff(app: Express) {
 
   /** Bir nechta yozuvni birdaniga tasdiqlash: har biriga ball (berilmasa — taklif), ixtiyoriy izoh. */
   app.post(P + "/staff/submissions/approve", requireStaff, route(async (req) => {
-    const me = userOf(req);
     const b = z.object({
       items: z.array(z.object({ id: uuid, score: z.number().int().min(0).max(100).optional(), comment: z.string().trim().max(1000).optional() })).min(1).max(200),
     }).parse(req.body);
-    const rows = (
-      await pool.query(
-        `SELECT s.id, s.group_id, s.user_id, s.status, s.suggested_score, s.ai_percent, t.max_score, t.title
-           FROM cls_submissions s JOIN cls_tasks t ON t.id=s.task_id WHERE s.id = ANY($1::uuid[])`,
-        [b.items.map((x) => x.id)],
-      )
-    ).rows;
-    const okGroups = new Set<string>();
-    for (const g of [...new Set(rows.map((r: any) => r.group_id))]) if ((await groupRole(g, me)) && (await groupRole(g, me)) !== "assistant") okGroups.add(g);
-    let approved = 0;
-    const skipped: string[] = [];
-    for (const it of b.items) {
-      const r = rows.find((x: any) => x.id === it.id);
-      if (!r || !okGroups.has(r.group_id) || !["submitted", "graded"].includes(r.status)) {
-        skipped.push(it.id);
-        continue;
-      }
-      const score = Math.min(r.max_score, it.score ?? r.suggested_score ?? (r.ai_percent === null ? r.max_score : Math.round((r.max_score * r.ai_percent) / 100)));
-      await pool.query(
-        "UPDATE cls_submissions SET status='graded', score=$2, final_percent=$3, comment=COALESCE($4, comment), auto=false, flagged=false, approved_by=$5, graded_at=now() WHERE id=$1",
-        [r.id, score, Math.round((score * 100) / Math.max(1, r.max_score)), it.comment ?? null, me],
-      );
-      approved++;
-      await notifyUsers([r.user_id], r.group_id, { title: "Vazifangiz baholandi", body: `${r.title}: ${score}/${r.max_score}${it.comment ? " — " + it.comment.slice(0, 80) : ""}`, path: "natijalar", ref: `graded-${r.id}-${Date.now()}` });
-    }
-    return { approved, skipped };
+    return approveSubmissions(userOf(req), b.items);
   }));
 
   /** Qayta yozishga qaytarish: o'quvchi sababini ko'radi va yangi yozuv yubora oladi. */
   app.post(P + "/staff/submissions/:id/return", requireStaff, route(async (req) => {
-    const me = userOf(req), id = uuid.parse(req.params.id);
     const b = z.object({ comment: z.string().trim().min(3, "Sababini yozing").max(1000) }).parse(req.body);
-    const s = (await pool.query("SELECT s.*, t.title FROM cls_submissions s JOIN cls_tasks t ON t.id=s.task_id WHERE s.id=$1", [id])).rows[0] || fail(404, "Topilmadi");
-    const role = await groupRole(s.group_id, me);
-    if (!role || role === "assistant") fail(403, "Faqat o‘qituvchi");
-    if (!["submitted", "graded"].includes(s.status)) fail(409, "Bu yozuvni qaytarib bo‘lmaydi");
-    await pool.query("UPDATE cls_submissions SET status='returned', comment=$2, score=NULL, approved_by=$3, graded_at=now() WHERE id=$1", [id, b.comment, me]);
-    await notifyUsers([s.user_id], s.group_id, { title: "Vazifani qayta yozing", body: `${s.title}: ${b.comment.slice(0, 120)}`, path: "darslar", ref: `returned-${id}`, urgent: true });
+    await returnSubmission(userOf(req), uuid.parse(req.params.id), b.comment);
     return { ok: true };
   }));
 
@@ -622,4 +590,53 @@ export async function moveMember(fromId: string, toId: string, sid: string) {
   } finally {
     c.release();
   }
+}
+
+/** Og'zaki vazifalarni tasdiqlash (sayt va Telegram bot). O'qituvchi yoki admin; yordamchi emas. */
+export async function approveSubmissions(me: string, items: { id: string; score?: number; comment?: string }[]) {
+  const rows = (
+    await pool.query(
+      `SELECT s.id, s.group_id, s.user_id, s.status, s.suggested_score, s.ai_percent, t.max_score, t.title
+         FROM cls_submissions s JOIN cls_tasks t ON t.id=s.task_id WHERE s.id = ANY($1::uuid[])`,
+      [items.map((x) => x.id)],
+    )
+  ).rows;
+  const okGroups = new Set<string>();
+  for (const g of [...new Set(rows.map((r: any) => r.group_id))]) {
+    const role = await groupRole(g as string, me);
+    if (role && role !== "assistant") okGroups.add(g as string);
+  }
+  let approved = 0;
+  const skipped: string[] = [];
+  const who = (await pool.query("SELECT full_name FROM users WHERE id=$1", [me])).rows[0]?.full_name || "";
+  for (const it of items) {
+    const r = rows.find((x: any) => x.id === it.id);
+    if (!r || !okGroups.has(r.group_id) || !["submitted", "graded"].includes(r.status)) {
+      skipped.push(it.id);
+      continue;
+    }
+    const score = Math.min(r.max_score, it.score ?? r.suggested_score ?? (r.ai_percent === null ? r.max_score : Math.round((r.max_score * r.ai_percent) / 100)));
+    await pool.query(
+      "UPDATE cls_submissions SET status='graded', score=$2, final_percent=$3, comment=COALESCE($4, comment), auto=false, flagged=false, approved_by=$5, graded_at=now() WHERE id=$1",
+      [r.id, score, Math.round((score * 100) / Math.max(1, r.max_score)), it.comment ?? null, me],
+    );
+    approved++;
+    await notifyUsers([r.user_id], r.group_id, { title: "Vazifangiz baholandi", body: `${r.title}: ${score}/${r.max_score}${it.comment ? " — " + it.comment.slice(0, 80) : ""}`, path: "natijalar", ref: `graded-${r.id}-${Date.now()}` });
+    const { markBotCards } = await import("./class-bot");
+    await markBotCards("or", r.id, `✅ Baholandi: ${score}/${r.max_score} — ${who}`).catch(() => undefined);
+  }
+  return { approved, skipped };
+}
+
+/** Qayta yozishga qaytarish: o'quvchi sababini ko'radi va yangi yozuv yubora oladi. */
+export async function returnSubmission(me: string, id: string, comment: string) {
+  const s = (await pool.query("SELECT s.*, t.title FROM cls_submissions s JOIN cls_tasks t ON t.id=s.task_id WHERE s.id=$1", [id])).rows[0] || fail(404, "Topilmadi");
+  const role = await groupRole(s.group_id, me);
+  if (!role || role === "assistant") fail(403, "Faqat o‘qituvchi");
+  if (!["submitted", "graded"].includes(s.status)) fail(409, "Bu yozuvni qaytarib bo‘lmaydi");
+  await pool.query("UPDATE cls_submissions SET status='returned', comment=$2, score=NULL, approved_by=$3, graded_at=now() WHERE id=$1", [id, comment, me]);
+  await notifyUsers([s.user_id], s.group_id, { title: "Vazifani qayta yozing", body: `${s.title}: ${comment.slice(0, 120)}`, path: "darslar", ref: `returned-${id}`, urgent: true });
+  const who = (await pool.query("SELECT full_name FROM users WHERE id=$1", [me])).rows[0]?.full_name || "";
+  const { markBotCards } = await import("./class-bot");
+  await markBotCards("or", id, `↩️ Qaytarildi — ${who}: ${comment.slice(0, 120)}`).catch(() => undefined);
 }

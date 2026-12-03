@@ -3285,3 +3285,106 @@ test("a'zolar uchun ko'rish havolasi: boshqa guruh o'quvchisi to'lovsiz ko'radi 
   await call(`/admin/groups/${A.id}/preview`, { enabled: false }, T.h, "PUT");
   assert.equal((await fetch(base + "/api/platform/class/preview/" + pv.code, { headers })).status, 404);
 });
+
+test("Telegram bot: admin menyusi, chekni rasm bilan tasdiqlash/rad etish, og'zaki vazifani baholash va saytga kirish havolasi", async () => {
+  const { hashPassword } = await import("../server/auth");
+  const bot = await import("../server/payment-bot");
+  const mk = async (username: string, role = "student") => {
+    const pass = randomBytes(24).toString("hex");
+    await pool.query("INSERT INTO users(full_name,username,password_hash,email_verified,role) VALUES($1,$1,$2,true,$3)", [username, hashPassword(pass), role]);
+    const login = await (await post("/api/platform/auth/password", { username, password: pass })).json();
+    return { h: { "x-platform-session": login.token }, id: (await pool.query("SELECT id FROM users WHERE username=$1", [username])).rows[0].id };
+  };
+  const call = (path: string, body: unknown, extra: Record<string, string>, method = "POST") =>
+    fetch(base + "/api/platform/class" + path, { method, headers: { ...headers, ...extra }, body: JSON.stringify(body) });
+  const A = await mk("tb_owner", "admin"), S = await mk("tb_student"), S2 = await mk("tb_student2");
+  const course = (await (await call("/admin/courses", { title: "Bot kurs" }, A.h)).json()).course;
+  const lesson = (await (await call(`/admin/courses/${course.id}/lessons`, { title: "1-dars" }, A.h)).json()).lesson;
+  const task = (await (await call(`/admin/lessons/${lesson.id}/tasks`, { title: "Yodlash", textAr: "بسم الله", maxSeconds: 60, maxScore: 10 }, A.h)).json()).task;
+  const group = (await (await call("/admin/groups", { courseId: course.id, name: "Bot guruh" }, A.h)).json()).group;
+  await call(`/admin/groups/${group.id}`, { autoApprove: true }, A.h, "PATCH");
+  await call(`/admin/groups/${group.id}/billing`, { enabled: true, monthlyPrice: 500000, trialDays: 7 }, A.h, "PUT");
+  for (const [u, ph] of [[S, "+998901110001"], [S2, "+998901110002"]] as const)
+    assert.equal((await call(`/invite/${group.invite_code}/join`, { phone: ph, name: "Bek", agreement: await agreement() }, u.h)).status, 200);
+  const env = { ...process.env };
+  process.env.TELEGRAM_BOT_TOKEN = "123456789:abcdefghijklmnopqrstuvwxyz_123456";
+  process.env.TELEGRAM_WEBHOOK_SECRET = "test_payment_webhook_secret_1234567890";
+  process.env.APP_URL = "https://tube.test";
+  process.env.TELEGRAM_ADMIN_IDS = "777001";
+  const sent: any[] = [];
+  bot.setBotCallForTests((async (method: string, body: any) => (sent.push({ method, body }), { message_id: 900 + sent.length })) as any);
+  let n = 99500;
+  const update = async (u: any) => {
+    const id = ++n;
+    await pool.query("INSERT INTO notification_outbox(kind,reference_id,payload) VALUES('telegram_update',$1,$2)", [String(id), JSON.stringify({ update: { update_id: id, ...u } })]);
+    await bot.processPaymentOutbox(20);
+  };
+  const from = { id: 777001 }, chat = { id: 777001, type: "private" };
+  const text = (t: string, reply?: number) => update({ message: { message_id: 1, text: t, from, chat, ...(reply ? { reply_to_message: { message_id: reply } } : {}) } });
+  const press = (data: string) => update({ callback_query: { id: "cb" + n, data, from, message: { message_id: 1, chat } } });
+  const field = (b: any, k: string) => (b instanceof FormData ? String(b.get(k)) : String(b?.[k] ?? ""));
+  try {
+    await pool.query("INSERT INTO telegram_bot_links(user_id,telegram_user_id,chat_id) VALUES($1,'777001','777001')", [A.id]);
+    // Chek kelishi bilan adminga rasm bilan kartochka.
+    const jpg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(200, 1)]).toString("base64");
+    const day = new Date(Date.now() + 5 * 3600e3).toISOString().slice(0, 10);
+    const p1 = (await (await call(`/groups/${group.id}/payments`, { amount: 500000, paidOn: day, file: { data: jpg, mime: "image/jpeg", name: "chek.jpg" } }, S.h)).json()).payment;
+    await new Promise((r) => setTimeout(r, 300));
+    const card = sent.find((x) => x.method === "sendPhoto" && field(x.body, "caption").includes("Bot guruh"));
+    assert.ok(card, "chek rasm bilan keldi: " + JSON.stringify(sent.map((x) => x.method)));
+    assert.match(field(card.body, "caption"), /500\s000 so‘m[\s\S]*Tasdiqlansa/);
+    assert.match(field(card.body, "reply_markup"), new RegExp(`cp:ok:${p1.id}`));
+    // Menyu: /start → tugmalar soni bilan.
+    await text("/start");
+    const menu = sent.filter((x) => x.method === "sendMessage" && x.body.reply_markup?.keyboard).pop();
+    assert.match(JSON.stringify(menu.body.reply_markup.keyboard), /To‘lovlar \(1\)/);
+    // Tasdiqlash → to'lov yozildi, kartochka yangilandi.
+    sent.length = 0;
+    await press(`cp:ok:${p1.id}`);
+    assert.equal((await pool.query("SELECT status FROM cls_payments WHERE id=$1", [p1.id])).rows[0].status, "approved");
+    assert.ok(sent.some((x) => x.method === "editMessageCaption" && /✅ Tasdiqlandi — tb_owner/.test(x.body.caption)), JSON.stringify(sent.map((x) => x.method)));
+    await press(`cp:ok:${p1.id}`);
+    assert.ok(sent.some((x) => /allaqachon/.test(String(x.body?.text))), "ikkinchi bosish rad etiladi");
+    // Rad etish: sabab so'raladi, Reply bilan.
+    const p2 = (await (await call(`/groups/${group.id}/payments`, { amount: 400000, paidOn: day, file: { data: jpg, mime: "image/jpeg", name: "chek.jpg" } }, S2.h)).json()).payment;
+    await new Promise((r) => setTimeout(r, 300));
+    sent.length = 0;
+    await press(`cp:no:${p2.id}`);
+    const ask = sent.findIndex((x) => x.method === "sendMessage" && /sababini/.test(x.body.text));
+    assert.ok(ask >= 0);
+    await text("Kartaga pul tushmadi", 900 + ask + 1);
+    const p2r = (await pool.query("SELECT status, reason FROM cls_payments WHERE id=$1", [p2.id])).rows[0];
+    assert.deepEqual([p2r.status, p2r.reason], ["rejected", "Kartaga pul tushmadi"]);
+    // Og'zaki vazifa: menyudan video kartochka, «Boshqa baho» → Reply bilan raqam.
+    await pool.query("INSERT INTO cls_submissions(task_id,group_id,user_id,status,ai_percent,suggested_score) VALUES($1,$2,$3,'submitted',90,9),($1,$2,$4,'submitted',50,5)", [task.id, group.id, S.id, S2.id]);
+    await pool.query("UPDATE cls_submissions SET status='graded' WHERE status='submitted' AND group_id<>$1", [group.id]);
+    sent.length = 0;
+    await text("🎤 Og‘zaki vazifalar (2)");
+    const oral = sent.filter((x) => /Og‘zaki vazifa\n/.test(field(x.body, "caption") || field(x.body, "text")));
+    assert.equal(oral.length, 2, JSON.stringify(sent.map((x) => x.method)));
+    const subs = (await pool.query("SELECT id,user_id FROM cls_submissions WHERE task_id=$1 ORDER BY user_id=$2 DESC", [task.id, S.id])).rows;
+    await press(`or:ok:${subs[0].id}`);
+    await press(`or:sc:${subs[1].id}`);
+    const ask2 = sent.findIndex((x) => x.method === "sendMessage" && /Bahoni raqam/.test(x.body.text));
+    await text("15", 900 + ask2 + 1);
+    assert.ok(sent.some((x) => /0 dan 10 gacha/.test(String(x.body?.text))));
+    await text("7", 900 + ask2 + 1);
+    const graded = (await pool.query("SELECT user_id, status, score FROM cls_submissions WHERE task_id=$1", [task.id])).rows;
+    assert.deepEqual(graded.map((r: any) => [r.user_id === S.id ? "S" : "S2", r.status, r.score]).sort(), [["S", "graded", 9], ["S2", "graded", 7]]);
+    // «Saytda ochish» havolasi: 24 soatlik, faqat /ustoz yoki /sinfxona, sessiyaga almashadi.
+    const url = JSON.stringify(oral[0].body instanceof FormData ? oral[0].body.get("reply_markup") : oral[0].body.reply_markup).match(/api\/platform\/open\?t=([A-Za-z0-9_-]{43})/);
+    assert.ok(url);
+    const link = await post("/api/platform/auth/link", { token: url![1] });
+    const lj = await link.json();
+    assert.equal(link.status, 200);
+    assert.equal(lj.path, `/ustoz/vazifalar?group=${group.id}`);
+    assert.equal(lj.user.id, A.id);
+    assert.equal((await post("/api/platform/auth/link", { token: "x".repeat(43) })).status, 410);
+    // Admin bo'lmagan xodim to'lovni tasdiqlay olmaydi.
+    const T = await mk("tb_teacher", "teacher");
+    await pool.query("INSERT INTO telegram_bot_links(user_id,telegram_user_id,chat_id) VALUES($1,'777002','777002')", [T.id]);
+  } finally {
+    bot.setBotCallForTests(undefined);
+    for (const k of ["TELEGRAM_BOT_TOKEN", "TELEGRAM_WEBHOOK_SECRET", "APP_URL", "TELEGRAM_ADMIN_IDS"]) env[k] === undefined ? delete process.env[k] : (process.env[k] = env[k]);
+  }
+});

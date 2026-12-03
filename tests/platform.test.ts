@@ -3114,6 +3114,8 @@ test("sinov havolasi: mehmon ro'yxatsiz ochiq darsni ishlaydi, natijasi haqiqiy 
   assert.equal((await get(`/groups/${group.id}/lessons`, G)).status, 403, "haqiqiy guruh yopiq");
   const home = await (await get(`/groups/${shadow}/home`, G)).json();
   assert.deepEqual([home.demo.groupId, home.demo.pricing.now, home.billing], [group.id, 450000, null]);
+  const demoFlow = await (await get(`/groups/${shadow}/flow`, G)).json();
+  assert.ok(demoFlow.lessons[0].steps.every((x: any) => x.state !== "overdue"), "sinovda muddat yo'q");
   // Test ishlaydi; 2-dars yopiq.
   const a = await (await call(`/groups/${shadow}/lessons/${l1.id}/attempts`, {}, G)).json();
   const r = await (await call(`/attempts/${a.attemptId}/submit`, { answers: a.questions.map((q: any) => q.options.indexOf(q.options.find((o: string) => ["أحمد", "هناك"].includes(o)))) }, G)).json();

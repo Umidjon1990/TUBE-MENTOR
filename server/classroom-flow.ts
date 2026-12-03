@@ -331,7 +331,8 @@ async function lessonFlow(groupId: string, userId: string, teacher: boolean) {
   )).rows.map((r: any) => [r.lesson_id, { total: r.total, done: r.done }]));
   const now = Date.now();
   return states.map((s) => {
-    const x = lateDue(t.get(s.id)!);
+    // Sinov rejimida muddat yo'q (vazifalar hech qachon «muddati o'tgan» bo'lmaydi).
+    const x = demo ? { ...t.get(s.id)!, quickDue: null, mainDue: null } : lateDue(t.get(s.id)!);
     const mark = x.sessionId && !demo ? marks.get(x.sessionId) || null : null;
     const quickPct = quick.get(s.id) ?? null;
     const hasQuick = (quickQ.get(s.id) || 0) > 0;

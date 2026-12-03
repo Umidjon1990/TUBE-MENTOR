@@ -791,7 +791,7 @@ export function registerClassroom(app: Express) {
     const tasks = (
       await pool.query(
         `SELECT t.id,t.kind,t.title,t.text_ar,t.max_seconds,t.max_score,t.proctor,t.pass_percent,t.shadow,t.prompt_ar,t.prompt_uz,t.text_uz,t.video,t.mode,t.min_seconds,
-                (SELECT row_to_json(s) FROM (SELECT id,status,score,ai_percent,final_percent,comment,created_at,auto,flagged FROM cls_submissions s WHERE s.task_id=t.id AND s.group_id=$2 AND s.user_id=$3 AND s.status IN ('graded','submitted') ORDER BY (s.status='graded') DESC, s.score DESC NULLS LAST, s.created_at DESC LIMIT 1) s) AS submission,
+                (SELECT row_to_json(s) FROM (SELECT id,status,score,ai_percent,final_percent,comment,created_at,auto,flagged FROM cls_submissions s WHERE s.task_id=t.id AND s.group_id=$2 AND s.user_id=$3 AND s.status IN ('graded','submitted','returned') ORDER BY (s.status='graded') DESC, (s.status='submitted') DESC, s.created_at DESC LIMIT 1) s) AS submission,
                 (SELECT count(*)::int FROM cls_submissions s WHERE s.task_id=t.id AND s.group_id=$2 AND s.user_id=$3 AND s.status<>'rejected') AS attempts
            FROM cls_tasks t WHERE t.lesson_id=$1 ORDER BY t.created_at`,
         [lessonId, id, uid],
@@ -802,7 +802,15 @@ export function registerClassroom(app: Express) {
       lesson: { ...l, dueAt: state.due_at },
       quiz: q ? { questions: q.n, timeLimitMinutes: q.time_limit_minutes, maxAttempts: q.max_attempts, attempts: state.attempts, best: state.best, passed: state.passed } : null,
       // strict=false: kamera faqat ogohlantiradi, yozuv qayta yozdirilmaydi.
-      tasks: tasks.map((t: any) => ({ ...t, strict: !!group.camera_strict })),
+      // O'quvchiga baho faqat o'qituvchi tasdiqlagach ko'rinadi; avtomatik taklif va uning tafsilotlari ko'rsatilmaydi.
+      tasks: tasks.map((t: any) => ({
+        ...t,
+        strict: !!group.camera_strict,
+        submission:
+          !t.submission || teacher || t.submission.status === "graded"
+            ? t.submission && !teacher ? { ...t.submission, ai_percent: null, auto: false, flagged: false } : t.submission
+            : { id: t.submission.id, status: t.submission.status, created_at: t.submission.created_at, comment: t.submission.status === "returned" ? t.submission.comment : null, score: null, final_percent: null, ai_percent: null, auto: false, flagged: false },
+      })),
     };
   }));
   app.post(P + "/groups/:id/lessons/:lessonId/attempts", requireAuth, route(async (req) => {

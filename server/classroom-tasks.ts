@@ -140,7 +140,10 @@ const realJudge: Judger = async (original, spoken, lcs, sampled) => {
           "You grade an Arabic memorization (recitation) exam. ORIGINAL is the text the student had to memorize word for word. TRANSCRIPT is an automatic speech-to-text (Whisper) result of the student's recording. " +
           "Compare them word by word, ignoring diacritics (harakat), punctuation, hamza/alif/ta-marbuta spelling variants and obvious speech-recognition spelling errors of the SAME word. " +
           "Count as errors only words the student omitted, replaced with a different word, or added. Return JSON: {\"percent\": integer 0-100 = share of ORIGINAL words said correctly and in order, minus small penalty for added words, " +
-          "\"missing\": [original words not said], \"wrong\": [{\"said\": word, \"expected\": word}], \"extra\": [added words], \"note\": one short sentence in Uzbek (Latin script) for the student}. Be strict: the text must be memorized verbatim." +
+          "\"missing\": [original words not said], \"wrong\": [{\"said\": word, \"expected\": word}], \"extra\": [added words], \"note\": one short sentence in Uzbek (Latin script) for the teacher}. " +
+          "Be LENIENT and fair: the goal is to check that the text is memorized. Whisper often mishears Arabic (wrong letters, merged or split words, dropped short words, words cut at the start/end of the recording) — " +
+          "treat any word that is phonetically close to the expected word as CORRECT, and do not penalize pronunciation, accent, harakat, small slips that the student corrected, repetitions or hesitations. " +
+          "Only count a word as missing/wrong when it is clearly absent or clearly a different word. If the transcript clearly follows the whole text, the percent should be 85-100." +
           (sampled
             ? " IMPORTANT: to save cost, TRANSCRIPT contains only three short clips of the recording (from the beginning, the middle and the end), joined together. Do NOT count original words outside these clips as missing. percent = share of TRANSCRIPT words that match the ORIGINAL verbatim and in order (each clip must be a continuous fragment of the ORIGINAL; the last clip should come from the end of the ORIGINAL). \"missing\" lists only words skipped INSIDE a clip."
             : ""),
@@ -242,7 +245,6 @@ export function autoPercent(accuracy: number, pauses: number | null, warnings: n
 }
 
 const MAX_AUDIO = 20 * 1024 * 1024;
-const MAX_ATTEMPTS = 5;
 async function sniffMime(data: Buffer, declared: string) {
   const head = data.subarray(0, 12).toString("latin1");
   if (head.startsWith("OggS")) return "audio/ogg";
@@ -277,10 +279,11 @@ export async function submitRecitation(input: { groupId: string; taskId: string;
   if (video && video.length > MAX_VIDEO) fail(413, "Video hajmi juda katta. Qisqaroq yozing");
   const vMime = video ? videoMime(video) || fail(415, "Video formati tanilmadi") : null;
   const sampled = input.sampled && input.sampled.clips.length ? input.sampled : null;
-  const used = (await pool.query("SELECT count(*)::int AS n FROM cls_submissions WHERE task_id=$1 AND group_id=$2 AND user_id=$3 AND status<>'rejected'", [task.id, input.groupId, input.userId])).rows[0].n;
   const test = !!(await pool.query("SELECT is_test FROM users WHERE id=$1", [input.userId])).rows[0]?.is_test;
-  const passedBefore = (await pool.query("SELECT 1 FROM cls_submissions WHERE task_id=$1 AND group_id=$2 AND user_id=$3 AND status='graded' AND final_percent >= $4 LIMIT 1", [task.id, input.groupId, input.userId, task.pass_percent])).rowCount;
-  if (used >= MAX_ATTEMPTS && !test && !passedBefore) fail(409, `Bu vazifa uchun urinishlar tugadi (${MAX_ATTEMPTS} ta)`);
+  // Har vazifaga bitta yozuv: o'quvchi telefonida bir necha marta yozib, eng yaxshisini tanlab yuboradi. Yuborilgani o'qituvchida;
+  // qayta yuborish faqat o'qituvchi «qayta yozing» deb qaytarsa (status='returned') mumkin.
+  const active = (await pool.query("SELECT status FROM cls_submissions WHERE task_id=$1 AND group_id=$2 AND user_id=$3 AND status IN ('submitted','graded') LIMIT 1", [task.id, input.groupId, input.userId])).rows[0];
+  if (active && !test) fail(409, active.status === "graded" ? "Bu vazifa baholangan" : "Bu vazifani yuborgansiz. O‘qituvchi tekshirib, baho qo‘yadi");
   const proctor = task.proctor === "off" ? null : input.proctor;
   // Yumshoq rejim (guruhda camera_strict o'chiq): hisobot saqlanadi, o'qituvchi ko'radi, lekin yozuv rad etilmaydi va ball kamaymaydi.
   const strict = !!(await pool.query("SELECT camera_strict FROM cls_groups WHERE id=$1", [input.groupId])).rows[0]?.camera_strict;
@@ -309,7 +312,10 @@ export async function submitRecitation(input: { groupId: string; taskId: string;
   const snaps: Buffer[] = [];
   const due = (await pool.query("SELECT due_at FROM cls_group_lessons WHERE group_id=$1 AND lesson_id=$2", [input.groupId, task.lesson_id])).rows[0]?.due_at;
   const late = !!due && new Date(due).getTime() < Date.now();
-  await pool.query("UPDATE cls_submissions SET status='replaced' WHERE task_id=$1 AND group_id=$2 AND user_id=$3 AND status='submitted'", [task.id, input.groupId, input.userId]);
+  await pool.query(
+    `UPDATE cls_submissions SET status='replaced' WHERE task_id=$1 AND group_id=$2 AND user_id=$3 AND status IN ('submitted','returned'${test ? ",'graded'" : ""})`,
+    [task.id, input.groupId, input.userId],
+  );
   await pool.query(
     `INSERT INTO cls_submissions(id,task_id,group_id,user_id,audio_key,audio_seconds,audio_mime,source,late,status,proctor,snapshots,video_key,video_mime,video_bytes,sampled)
      VALUES($1,$2,$3,$4,$5,$6,$7,'web',$8,'submitted',$9,$10,$11,$12,$13,$14)`,
@@ -330,36 +336,30 @@ export async function submitRecitation(input: { groupId: string; taskId: string;
     const accuracy = verdictAi ? verdictAi.percent : lcs;
     // Bo'laklarda to'xtalishni o'lchab bo'lmaydi; to'liq matn farqi ham ko'rsatilmaydi (bo'laklardan tashqarisi aytilmagan bo'lib chiqadi).
     const pauses = sampled || speak ? null : countPauses(t.words);
-    const final = autoPercent(accuracy, pauses, verdict.warnings);
+    // AI bahosi faqat o'qituvchiga taklif: to'xtalishlar uchun ball kamaytirilmaydi (faqat ma'lumot), kamera — qat'iy rejimda.
+    const final = autoPercent(accuracy, null, verdict.warnings);
     const diff = sampled || speak ? null : cmp.diff;
-    // O'qituvchi avval ko'rishi kerak bo'lganlar: o'tish chegarasiga yaqin yoki past ball, kamera ogohlantirishi.
-    const flagged = !!video && (final < task.pass_percent + 10 || judged.warnings > 0);
+    // O'qituvchi e'tiborini tortadi: past taklif yoki kamera ogohlantirishi ko'p.
+    const events = Array.isArray((proctor as any)?.events) ? (proctor as any).events.length : 0;
+    const flagged = final < task.pass_percent || events >= 3;
     result = { accuracy, diff, pauses, final, score: Math.round((task.max_score * final) / 100), judge: verdictAi };
     await pool.query(
-      `UPDATE cls_submissions SET transcript=$2, ai_percent=$3, ai_diff=$4, pauses=$5, final_percent=$6, score=$7, ai_judge=$8, flagged=$9, status='graded', auto=true, graded_at=now() WHERE id=$1`,
+      `UPDATE cls_submissions SET transcript=$2, ai_percent=$3, ai_diff=$4, pauses=$5, final_percent=$6, suggested_score=$7, ai_judge=$8, flagged=$9, auto=true WHERE id=$1`,
       [id, t.text.slice(0, 10000), accuracy, diff ? JSON.stringify(diff) : null, pauses, final, result.score, verdictAi ? JSON.stringify(verdictAi) : null, flagged],
     );
   } catch {
-    // AI vaqtincha ishlamasa — o'qituvchi navbatiga tushadi (zaxira yo'l).
-    const staffIds = (await groupStaff(input.groupId)).map((x) => x.user_id);
-    if (staffIds.length) await notifyUsers(staffIds, input.groupId, { title: "Vazifani qo‘lda tekshirish kerak", body: task.title, path: "tekshirish", ref: `review-${input.groupId}-${Math.floor(Date.now() / 900000)}` });
+    // Avtomatik taklif tayyorlanmadi — o'qituvchi baribir o'zi ko'rib baholaydi.
   }
+  // Baho faqat o'qituvchi tasdiqlagach ko'rinadi. O'qituvchiga 15 daqiqada bitta umumiy eslatma.
+  const staffIds = (await groupStaff(input.groupId)).filter((x: any) => x.role !== "assistant").map((x: any) => x.user_id);
+  if (staffIds.length)
+    await notifyUsers(staffIds, input.groupId, { title: "Yangi og‘zaki vazifalar", body: "Tekshirib, baholarni tasdiqlang", path: "tekshirish", ref: `oral-${input.groupId}-${Math.floor(Date.now() / 900000)}` });
   return {
     id,
-    auto: !!result,
-    aiPercent: result?.accuracy ?? null,
-    finalPercent: result?.final ?? null,
-    score: result?.score ?? null,
+    received: true,
+    status: "submitted",
     maxScore: task.max_score,
-    passed: result ? result.final >= task.pass_percent : null,
-    passPercent: task.pass_percent,
-    pauses: result?.pauses ?? null,
-    warnings: verdict.warnings,
     late,
-    diff: result?.diff ?? null,
-    judge: result?.judge ?? null,
-    attemptsLeft: test ? 99 : MAX_ATTEMPTS - used - 1,
-    sampled: !!sampled,
     video: !!video,
   };
 }
@@ -372,7 +372,7 @@ export async function pruneRecitationVideos(now = Date.now(), force = false) {
   const rows = (
     await pool.query(
       `SELECT id, video_key FROM cls_submissions WHERE video_key IS NOT NULL AND video_deleted_at IS NULL AND (
-         (status IN ('replaced','rejected') AND created_at < $1::timestamptz - interval '7 days') OR
+         (status IN ('replaced','rejected','returned') AND created_at < $1::timestamptz - interval '7 days') OR
          (status='graded' AND COALESCE(graded_at,created_at) < $1::timestamptz - interval '60 days')) LIMIT 200`,
       [new Date(now).toISOString()],
     )
@@ -543,10 +543,10 @@ export function registerClassTasks(app: Express) {
     const s = (await pool.query("SELECT s.*, t.max_score, t.title FROM cls_submissions s JOIN cls_tasks t ON t.id=s.task_id WHERE s.id=$1", [id])).rows[0] || fail(404, "Topilmadi");
     const { manage } = await membership(s.group_id, me);
     if (!manage) fail(403, "Bahoni faqat o‘qituvchi o‘zgartiradi");
-    if (s.status === "rejected" || s.status === "replaced") fail(409, "Bu yozuvni baholab bo‘lmaydi");
+    if (["rejected", "replaced", "returned"].includes(s.status)) fail(409, "Bu yozuvni baholab bo‘lmaydi");
     if (b.score > s.max_score) fail(400, `Ball ${s.max_score} dan oshmasin`);
-    await pool.query("UPDATE cls_submissions SET score=$2, comment=$3, status='graded', auto=false, flagged=false, graded_at=now() WHERE id=$1", [id, b.score, b.comment]);
-    await notifyUsers([s.user_id], s.group_id, { title: "O‘qituvchi bahoni tasdiqladi", body: `${s.title}: ${b.score}/${s.max_score}${b.comment ? " — " + b.comment.slice(0, 80) : ""}`, path: "natijalar", ref: `graded-${id}-${Date.now()}` });
+    await pool.query("UPDATE cls_submissions SET score=$2, comment=$3, final_percent=$4, status='graded', auto=false, flagged=false, approved_by=$5, graded_at=now() WHERE id=$1", [id, b.score, b.comment, Math.round((b.score * 100) / Math.max(1, s.max_score)), me]);
+    await notifyUsers([s.user_id], s.group_id, { title: "Vazifangiz baholandi", body: `${s.title}: ${b.score}/${s.max_score}${b.comment ? " — " + b.comment.slice(0, 80) : ""}`, path: "natijalar", ref: `graded-${id}-${Date.now()}` });
     return { ok: true };
   }));
 }

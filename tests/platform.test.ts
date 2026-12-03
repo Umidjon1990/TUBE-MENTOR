@@ -2994,3 +2994,52 @@ test("shaxsiy xabarlar: boshqa o'qituvchi hisobiga yozilgani admin kabinetida ko
     for (const k of ["TELEGRAM_BOT_TOKEN", "TELEGRAM_WEBHOOK_SECRET", "APP_URL"]) env[k] === undefined ? delete process.env[k] : (process.env[k] = env[k]);
   }
 });
+
+test("o'quvchini boshqa guruhga o'tkazish: to'lov holati va cheklar ko'chadi, faqat guruh o'zgaradi", async () => {
+  const { hashPassword } = await import("../server/auth");
+  const mk = async (username: string, role = "student") => {
+    const pass = randomBytes(24).toString("hex");
+    await pool.query("INSERT INTO users(full_name,username,password_hash,email_verified,role) VALUES($1,$1,$2,true,$3)", [username, hashPassword(pass), role]);
+    const login = await (await post("/api/platform/auth/password", { username, password: pass })).json();
+    const id = (await pool.query("SELECT id FROM users WHERE username=$1", [username])).rows[0].id;
+    return { h: { "x-platform-session": login.token }, id };
+  };
+  const get = async (path: string, extra: Record<string, string>) => fetch(base + "/api/platform/class" + path, { headers: { ...headers, ...extra } });
+  const call = (path: string, body: unknown, extra: Record<string, string>, method = "POST") =>
+    fetch(base + "/api/platform/class" + path, { method, headers: { ...headers, ...extra }, body: JSON.stringify(body) });
+  const A = await mk("mv_admin", "admin"), T = await mk("mv_teacher"), O = await mk("mv_other"), S = await mk("mv_student");
+  for (const login of ["mv_teacher", "mv_other"]) assert.equal((await call("/admin/staff", { login, role: "teacher" }, A.h)).status, 200);
+  const course = (await (await call("/admin/courses", { title: "MV kurs" }, T.h)).json()).course;
+  const g1 = (await (await call("/admin/groups", { courseId: course.id, name: "MV A1" }, T.h)).json()).group;
+  const g2 = (await (await call("/admin/groups", { courseId: course.id, name: "MV B1" }, T.h)).json()).group;
+  const foreign = (await (await call("/admin/groups", { courseId: (await (await call("/admin/courses", { title: "Boshqa" }, O.h)).json()).course.id, name: "Begona" }, O.h)).json()).group;
+  await call(`/admin/groups/${g1.id}`, { autoApprove: true }, T.h, "PATCH");
+  assert.equal((await (await call(`/invite/${g1.invite_code}/join`, { phone: "+998901234567", name: "Gulnoza", agreement: await agreement() }, S.h)).json()).status, "active");
+  await pool.query("UPDATE cls_members SET paid_until=now()+interval '20 days', billing_exempt=false WHERE group_id=$1 AND user_id=$2", [g1.id, S.id]);
+  await pool.query(
+    "INSERT INTO cls_payments(group_id,user_id,amount,paid_on,file_key,file_mime,file_name,file_size,status) VALUES($1,$2,300000,current_date,'k','image/jpeg','chek.jpg',10,'approved')",
+    [g1.id, S.id],
+  );
+  const before = (await pool.query("SELECT paid_until FROM cls_members WHERE group_id=$1 AND user_id=$2", [g1.id, S.id])).rows[0].paid_until;
+  // qidirib topadi
+  const found = await (await get(`/staff/students?q=gulno`, T.h)).json();
+  assert.deepEqual(found.students.map((x: any) => [x.user_id, x.group_id]), [[S.id, g1.id]]);
+  // begona guruhga yoki boshqa o'qituvchi o'tkaza olmaydi
+  assert.equal((await call(`/staff/students/${S.id}/move`, { from: g1.id, to: foreign.id }, T.h)).status, 404);
+  assert.equal((await call(`/staff/students/${S.id}/move`, { from: g1.id, to: g2.id }, O.h)).status, 404);
+  assert.equal((await call(`/staff/students/${S.id}/move`, { from: g1.id, to: g1.id }, T.h)).status, 400);
+  const moved = await (await call(`/staff/students/${S.id}/move`, { from: g1.id, to: g2.id }, T.h)).json();
+  assert.deepEqual([moved.moved, moved.to.name], [true, "MV B1"]);
+  const rows = (await pool.query("SELECT group_id, status, paid_until, phone, display_name FROM cls_members WHERE user_id=$1 ORDER BY status", [S.id])).rows;
+  assert.deepEqual(rows.map((r: any) => [r.group_id, r.status]), [[g2.id, "active"], [g1.id, "removed"]]);
+  assert.equal(rows[0].paid_until.getTime(), before.getTime(), "to'langan muddat o'zgarmaydi");
+  assert.deepEqual([rows[0].phone, rows[0].display_name], ["+998901234567", "Gulnoza"]);
+  assert.equal((await pool.query("SELECT group_id FROM cls_payments WHERE user_id=$1", [S.id])).rows[0].group_id, g2.id, "cheklar ham ko'chadi");
+  assert.equal((await pool.query("SELECT count(*)::int AS n FROM cls_agreements WHERE user_id=$1 AND group_id=$2", [S.id, g2.id])).rows[0].n, 1);
+  assert.equal((await get(`/groups/${g2.id}/home`, S.h)).status, 200, "yangi guruh ochiladi");
+  assert.equal((await get(`/groups/${g1.id}/home`, S.h)).status, 403, "eski guruh yopiladi");
+  assert.equal((await call(`/staff/students/${S.id}/move`, { from: g1.id, to: g2.id }, T.h)).status, 404, "qayta o'tkazib bo'lmaydi");
+  // qaytarish ham ishlaydi (eski «chiqarilgan» yozuv yangilanadi)
+  assert.equal((await call(`/staff/students/${S.id}/move`, { from: g2.id, to: g1.id }, T.h)).status, 200);
+  assert.equal((await pool.query("SELECT status FROM cls_members WHERE group_id=$1 AND user_id=$2", [g1.id, S.id])).rows[0].status, "active");
+});

@@ -7,7 +7,7 @@ import { Readable } from "node:stream";
 import { z } from "zod";
 import { pool } from "./db";
 import { requireAuth } from "./auth";
-import { ClassError, membership, needGroup, notifyGroup, requireStaff, route, uuid } from "./classroom";
+import { ClassError, demoOf, membership, needGroup, notifyGroup, requireStaff, route, uuid } from "./classroom";
 import { classStore } from "./class-storage";
 import { canWatch, onParticipant } from "./classroom-flow";
 
@@ -352,13 +352,19 @@ export function registerClassZoom(app: Express) {
   app.get(P + "/groups/:id/live", requireAuth, route(async (req) => {
     const id = uuid.parse(req.params.id), me = userOf(req);
     const { teacher } = await membership(id, me);
-    const rows = (
+    // Sinov nusxasi: haqiqiy guruhning jadvali; o'tgan darslardan faqat ochiq qilinganlari, kirish tugmasi yo'q.
+    const demo = teacher ? null : await demoOf(id);
+    let rows = (
       await pool.query(
         `SELECT s.*, EXISTS(SELECT 1 FROM cls_attendance a WHERE a.session_id=s.id AND a.user_id=$2) AS attended
            FROM cls_live_sessions s WHERE s.group_id=$1 AND s.status<>'cancelled' ORDER BY s.starts_at`,
-        [id, me],
+        [demo ? demo.source : id, me],
       )
     ).rows;
+    if (demo) {
+      const nowMs = Date.now();
+      rows = rows.filter((s: any) => (s.lesson_id && demo.lessons.includes(String(s.lesson_id))) || (s.status !== "ended" && new Date(s.starts_at).getTime() > nowMs - 3 * 3600e3));
+    }
     const now = Date.now();
     const endOf = (s: any) => new Date(s.starts_at).getTime() + s.duration_minutes * 60000;
     const upcoming = rows.filter((s) => s.status !== "ended" && endOf(s) + 3600e3 > now);
@@ -366,7 +372,8 @@ export function registerClassZoom(app: Express) {
     return {
       teacher,
       zoomReady: zoomConfig().sdk,
-      upcoming: upcoming.map((s) => ({ ...publicSession(s), canJoin: s.status === "live" || new Date(s.starts_at).getTime() - 15 * 60000 <= now })),
+      demo: !!demo,
+      upcoming: upcoming.map((s) => ({ ...publicSession(s), canJoin: !demo && (s.status === "live" || new Date(s.starts_at).getTime() - 15 * 60000 <= now) })),
       past: past.map((s) => ({ ...publicSession(s), hasRecording: s.recording_state === "ready" })),
     };
   }));
@@ -397,9 +404,11 @@ export function registerClassZoom(app: Express) {
   app.get(P + "/live/:id/recording", requireAuth, route(async (req) => {
     const id = uuid.parse(req.params.id), me = userOf(req);
     const s = (await pool.query("SELECT * FROM cls_live_sessions WHERE id=$1", [id])).rows[0] || fail(404, "Jonli dars topilmadi");
-    const { teacher } = await membership(s.group_id, me);
+    // Sinov havolasi mehmoni: faqat o'qituvchi ochgan darslarning yozuvi.
+    const guest = await (await import("./classroom-demo")).demoWatchOk(s, me);
+    const { teacher } = guest ? { teacher: false } : await membership(s.group_id, me);
     if (s.recording_state !== "ready" || !s.recording_key) fail(404, "Yozuv hali tayyor emas");
-    const access = await canWatch(s, me, teacher);
+    const access = guest ? { ok: true as const, request: null } : await canWatch(s, me, teacher);
     if (!access.ok) fail(403, access.request === "pending" ? "So‘rovingiz o‘qituvchida. Ruxsat berilgach yozuv ochiladi" : "Darsga sababsiz kirmagansiz. Yozuvni ko‘rish uchun o‘qituvchidan ruxsat so‘rang");
     const store = classStore();
     if (!store.url) fail(503, "Yozuvlar ombori sozlanmagan");

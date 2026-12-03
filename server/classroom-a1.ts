@@ -18,7 +18,7 @@ import { pool } from "./db";
 import { hashPassword, requireAuth } from "./auth";
 import { platformKeyMatches } from "./platform-bridge";
 import { classStore } from "./class-storage";
-import { ClassError, PREVIEW_OK, answersSchema, grade, inviteCode, isTestUser, lessonStates, makeLayout, membership, needCourse, present, questionSchema, requireStaff, route, uuid } from "./classroom";
+import { ClassError, PREVIEW_OK, answersSchema, grade, inviteCode, isGuest, isTestUser, lessonStates, makeLayout, membership, needCourse, present, questionSchema, requireStaff, route, uuid } from "./classroom";
 import { mainGate } from "./classroom-flow";
 
 const P = "/api/platform/class";
@@ -187,7 +187,7 @@ async function getWithRetry(key: string) {
     }
   }
 }
-async function ttsUrl(text: string, lang: "ar" | "uz" = "ar") {
+async function ttsUrl(text: string, lang: "ar" | "uz" = "ar", cacheOnly = false) {
   const key = process.env.ELEVENLABS_API_KEY, voice = process.env.ELEVENLABS_VOICE_ID;
   // Eng sifatli model — Eleven v4 (arabcha ham, o'zbekcha ham). Til kodi aniq beriladi: o'zbekcha so'z arabcha
   // talaffuzda o'qilmaydi. Model va til xeshga kiradi — almashsa, ovozlar qayta yaratiladi.
@@ -196,6 +196,8 @@ async function ttsUrl(text: string, lang: "ar" | "uz" = "ar") {
   const hash = createHash("sha256").update(`${voice}|${model}|${lang}|${text}`).digest("hex").slice(0, 40);
   const cached = (await pool.query("SELECT hash FROM cls_tts WHERE hash=$1", [hash])).rows[0];
   if (cached) return `${P}/tts-file/${hash}`;
+  // Sinov havolasi mehmonlari faqat tayyor ovozlarni eshitadi — yangi ovoz (ElevenLabs krediti) yaratilmaydi.
+  if (cacheOnly) fail(404, "Bu ovoz sinov rejimida mavjud emas");
   if (!key || !voice) fail(503, "Ovoz xizmati sozlanmagan");
   const r = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voice!)}?output_format=mp3_44100_64`, {
     method: "POST",
@@ -480,7 +482,7 @@ export function registerClassroomA1(app: Express) {
       if (["uz", "defUz", "exUz"].includes(b.source)) lang = "uz";
       text = (w as any)?.[field] || fail(404, "So‘z topilmadi");
     }
-    return { url: await ttsUrl(text, lang) };
+    return { url: await ttsUrl(text, lang, await isGuest(uid)) };
   }));
   app.get(P + "/media/:hash", requireAuth, async (req, res, next) => {
     try {

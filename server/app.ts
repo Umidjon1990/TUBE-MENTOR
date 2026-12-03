@@ -1,4 +1,5 @@
 import {registerExperience} from './experience';
+import { registerClassDemo } from "./classroom-demo";
 import {registerPaymeWebhook,registerPaymeRoutes} from './payme';
 import { registerAdminDesk } from "./admin-desk";
 import { recoverAdministrator } from "./admin-recovery";
@@ -162,6 +163,7 @@ export async function createApplication(
   registerMarketplace(app, httpServer);
   registerMiniTests(app);
   registerClassBilling(app);
+  registerClassDemo(app);
   registerClassroomEnroll(app);
   registerClassroomFlow(app);
   registerClassroomA1(app);

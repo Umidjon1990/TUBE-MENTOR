@@ -190,7 +190,7 @@ export async function membership(groupId: string, userId: string) {
 /* Lesson state (ochilish qoidasi)                                     */
 /* ------------------------------------------------------------------ */
 type LessonRow = { id: string; position: number; kind: string; title: string; pass_percent: number; has_quiz: boolean; opens_at: Date | null; due_at: Date | null; question_count: number; max_attempts: number | null; task_count: number; live_status?: string | null; live_at?: Date | null };
-export type LessonState = LessonRow & { unlocked: boolean; reason: "open" | "date" | "previous" | "unscheduled" | "live"; best: number | null; attempts: number; passed: boolean };
+export type LessonState = LessonRow & { unlocked: boolean; reason: "open" | "date" | "previous" | "unscheduled" | "live" | "demo"; best: number | null; attempts: number; passed: boolean };
 
 /** Sinov hisobi (admin "O'quvchi sifatida kirish"): barcha qulflar ochiq, urinishlar cheklanmaydi, jarima yozilmaydi. */
 /** SQL shart: qism hammaga ochiq yoki foydalanuvchi sinov hisobi / admin / guruh o'qituvchisi (previewOnly qismlar uchun). */
@@ -198,11 +198,20 @@ export const PREVIEW_OK = (alias: string, groupParam: string, userParam: string)
   `(NOT COALESCE((${alias}.data->>'previewOnly')::boolean,false)
      OR EXISTS(SELECT 1 FROM users pu WHERE pu.id=${userParam} AND (pu.is_test OR pu.role='admin'))
      OR EXISTS(SELECT 1 FROM cls_group_staff ps WHERE ps.group_id=${groupParam} AND ps.user_id=${userParam}))`;
+/** Sinov havolasi: guruh sinov nusxasi bo'lsa — haqiqiy guruh va ochiq darslar, aks holda null. */
+export async function demoOf(groupId: string): Promise<{ source: string; lessons: string[] } | null> {
+  const r = (await pool.query("SELECT s.demo_of AS source, g.demo_lessons AS lessons FROM cls_groups s JOIN cls_groups g ON g.id=s.demo_of WHERE s.id=$1", [groupId])).rows[0];
+  return r ? { source: r.source, lessons: (r.lessons || []).map(String) } : null;
+}
+export async function isGuest(userId: string) {
+  return !!(await pool.query("SELECT is_guest FROM users WHERE id=$1", [userId])).rows[0]?.is_guest;
+}
 export async function isTestUser(userId: string) {
   return !!(await pool.query("SELECT is_test FROM users WHERE id=$1", [userId])).rows[0]?.is_test;
 }
 export async function lessonStates(groupId: string, userId: string, teacher = false, now = new Date()): Promise<LessonState[]> {
   if (!teacher && (await isTestUser(userId))) teacher = true;
+  const demo = await demoOf(groupId);
   const lessons: LessonRow[] = (
     await pool.query(
       `SELECT l.id,l.position,l.kind,l.title,l.pass_percent,(q.lesson_id IS NOT NULL) AS has_quiz,
@@ -236,7 +245,9 @@ export async function lessonStates(groupId: string, userId: string, teacher = fa
     const b = best.get(l.id);
     const passed = l.has_quiz ? (b?.best ?? -1) >= l.pass_percent : true;
     let reason: LessonState["reason"] = "open";
-    if (!teacher && !manual.has(l.id)) {
+    // Sinov nusxasi: faqat o'qituvchi ochib bergan darslar ochiq (jonli dars va sanaga qaralmaydi), qolgani qulf.
+    if (demo && !teacher) reason = demo.lessons.includes(String(l.id)) ? "open" : "demo";
+    else if (!teacher && !manual.has(l.id)) {
       // Jonli darsi bor dars: Zoom'da dars boshlangandan keyin ochiladi (oldingi darsdan o'tish shart emas).
       if (l.live_status) reason = l.live_status === "live" || l.live_status === "ended" ? "open" : "live";
       else if (!l.opens_at) reason = "unscheduled";
@@ -321,7 +332,7 @@ function rankBy<T>(rows: T[], score: (r: T) => number) {
   sorted.forEach((r, i) => rank.set(r, i > 0 && score(sorted[i - 1]) === score(r) ? rank.get(sorted[i - 1])! : i + 1));
   return rank;
 }
-export async function leaderboard(groupId: string) {
+export async function leaderboard(groupId: string, onlyUser?: string) {
   // Ball: har topshiriqning eng yaxshi natijasi (%) — asosiy test, tezkor topshiriq, qo'shimcha qismlar — va baholangan og'zaki vazifalar balli.
   // Bo'limlar: asosiy test, tezkor va mustahkamlash/tahlil → nahv va sarf; tarjima va matn qismlari → matn; so'z kartalari → so'z boyligi;
   // tinglash testlari → tinglash; video/ovozli vazifalar → og'zaki. Jarima ballari alohida ko'rsatiladi.
@@ -355,10 +366,10 @@ export async function leaderboard(groupId: string) {
               COALESCE(sum(i.p) FILTER (WHERE i.sec='oral'),0)::int AS oral,
               (SELECT COALESCE(sum(points),0) FROM cls_penalties pe WHERE pe.group_id=$1 AND pe.user_id=m.user_id AND NOT pe.cancelled)::int AS penalties
          FROM cls_members m JOIN users u ON u.id=m.user_id LEFT JOIN items i ON i.user_id=m.user_id
-        WHERE m.group_id=$1 AND m.status='active'
+        WHERE m.group_id=$1 AND m.status='active' AND ($2::text IS NULL OR m.user_id=$2)
         GROUP BY m.user_id, m.display_name, u.full_name
         ORDER BY points DESC, name`,
-      [groupId],
+      [groupId, onlyUser ?? null],
     )
   ).rows;
   const overall = rankBy(rows, (r: any) => r.points);
@@ -493,7 +504,7 @@ export function registerClassroom(app: Express) {
                 (SELECT count(*)::int FROM cls_members m WHERE m.group_id=g.id AND m.status='pending') AS pending
            FROM cls_groups g JOIN cls_courses c ON c.id=g.course_id
            LEFT JOIN cls_group_staff gs ON gs.group_id=g.id AND gs.user_id=$2
-          WHERE (g.archived = $3) AND ($1 OR gs.user_id IS NOT NULL) ORDER BY g.created_at DESC`,
+          WHERE (g.archived = $3) AND g.demo_of IS NULL AND ($1 OR gs.user_id IS NOT NULL) ORDER BY g.created_at DESC`,
         [res.locals.staffRole === "admin", userOf(req), req.query.archived === "1"],
       )
     ).rows,
@@ -675,6 +686,8 @@ export function registerClassroom(app: Express) {
   }));
   app.post(P + "/invite/:code/join", requireAuth, route(async (req) => {
     const code = z.string().min(4).max(40).parse(req.params.code);
+    // Sinov havolasi mehmoni avval telefon va kirish kodi bilan ro'yxatdan o'tadi (aks holda hisobiga boshqa qurilmadan kira olmaydi).
+    if (await isGuest(userOf(req))) fail(409, "Avval telefon raqamingiz va kirish kodingiz bilan ro‘yxatdan o‘ting");
     const b = z.object({
       phone: z.string().trim().transform((v) => v.replace(/[\s()-]/g, "")).pipe(z.string().regex(/^\+?\d{9,15}$/, "Telefon raqami noto‘g‘ri")),
       name: z.string().trim().min(2).max(80),
@@ -712,9 +725,12 @@ export function registerClassroom(app: Express) {
       await pool.query(
         role
           ? `SELECT g.id,g.name,c.title AS course_title,'active' AS status FROM cls_groups g JOIN cls_courses c ON c.id=g.course_id
-              WHERE NOT g.archived AND ($2 OR EXISTS(SELECT 1 FROM cls_group_staff gs WHERE gs.group_id=g.id AND gs.user_id=$1)) ORDER BY g.created_at DESC`
-          : `SELECT g.id,g.name,c.title AS course_title,m.status,g.audience FROM cls_members m JOIN cls_groups g ON g.id=m.group_id JOIN cls_courses c ON c.id=g.course_id
-              WHERE m.user_id=$1 AND m.status IN ('active','pending') AND NOT g.archived ORDER BY m.joined_at DESC`,
+              WHERE NOT g.archived AND g.demo_of IS NULL AND ($2 OR EXISTS(SELECT 1 FROM cls_group_staff gs WHERE gs.group_id=g.id AND gs.user_id=$1)) ORDER BY g.created_at DESC`
+          : `SELECT g.id,g.name,c.title AS course_title,m.status,g.audience,(g.demo_of IS NOT NULL) AS demo FROM cls_members m JOIN cls_groups g ON g.id=m.group_id JOIN cls_courses c ON c.id=g.course_id
+              WHERE m.user_id=$1 AND m.status IN ('active','pending') AND NOT g.archived
+                -- haqiqiy guruhga qo'shilgach sinov nusxasi ro'yxatdan yo'qoladi
+                AND NOT (g.demo_of IS NOT NULL AND EXISTS(SELECT 1 FROM cls_members r WHERE r.group_id=g.demo_of AND r.user_id=$1 AND r.status IN ('active','pending')))
+              ORDER BY m.joined_at DESC`,
         role ? [uid, role === "admin"] : [uid],
       )
     ).rows;
@@ -732,8 +748,9 @@ export function registerClassroom(app: Express) {
           .slice(0, 5)
           .map((s) => ({ lessonId: s.id, title: s.title, kind: s.kind, hasQuiz: s.has_quiz, dueAt: s.due_at, overdue: !!s.due_at && new Date(s.due_at).getTime() < now }));
     const nextLesson = states.find((s) => !s.unlocked && s.opens_at);
+    const demo = teacher ? null : await demoOf(id);
     const live = (
-      await pool.query("SELECT id,title,starts_at,duration_minutes,status FROM cls_live_sessions WHERE group_id=$1 AND starts_at+make_interval(mins=>duration_minutes) > now() AND status<>'cancelled' ORDER BY starts_at LIMIT 1", [id])
+      await pool.query("SELECT id,title,starts_at,duration_minutes,status FROM cls_live_sessions WHERE group_id=$1 AND starts_at+make_interval(mins=>duration_minutes) > now() AND status<>'cancelled' ORDER BY starts_at LIMIT 1", [demo ? demo.source : id])
     ).rows[0] || null;
     const announcements = (await pool.query("SELECT id,body,pinned,created_at FROM cls_announcements WHERE group_id=$1 ORDER BY pinned DESC, created_at DESC LIMIT 3", [id])).rows;
     const pendingReview = teacher
@@ -748,7 +765,9 @@ export function registerClassroom(app: Express) {
       progress: { done: states.filter((s) => s.unlocked && s.passed).length, total: states.length },
       announcements,
       pendingReview,
-      billing: teacher ? null : await (await import("./classroom-billing")).billingInfo(id, uid),
+      billing: teacher || demo ? null : await (await import("./classroom-billing")).billingInfo(id, uid),
+      // Sinov havolasi orqali kirgan mehmon: qo'shilish ma'lumotlari (narx, qolgan darslar, taklif havolasi).
+      demo: demo ? await (await import("./classroom-demo")).demoOffer(demo.source) : null,
     };
   }));
   app.get(P + "/groups/:id/lessons", requireAuth, route(async (req) => {
@@ -836,7 +855,8 @@ export function registerClassroom(app: Express) {
   app.get(P + "/groups/:id/results", requireAuth, route(async (req) => {
     const id = uuid.parse(req.params.id), uid = userOf(req);
     const { group, teacher } = await membership(id, uid);
-    const board = await leaderboard(id);
+    // Sinov nusxasida boshqa mehmonlar ko'rinmaydi — faqat o'z natijasi.
+    const board = await leaderboard(id, group.demo_of ? uid : undefined);
     const keys = await courseSections(id);
     const mine = board.find((r: any) => r.user_id === uid) || null;
     const all = teacher || group.leaderboard_mode === "all";
@@ -881,6 +901,7 @@ export function setClassNotifier(fn: typeof notifier) {
 }
 export async function notifyGroup(groupId: string, notice: ClassNotice, exceptUserId?: string) {
   try {
+    if (await demoOf(groupId)) return; // sinov nusxasida bildirishnoma yo'q
     const ids = (await pool.query("SELECT user_id FROM cls_members WHERE group_id=$1 AND status='active'", [groupId])).rows
       .map((r: any) => r.user_id)
       .filter((u: string) => u !== exceptUserId);
@@ -891,6 +912,7 @@ export async function notifyGroup(groupId: string, notice: ClassNotice, exceptUs
 }
 export async function notifyUsers(userIds: string[], groupId: string, notice: ClassNotice) {
   try {
+    if (await demoOf(groupId)) return; // sinov nusxasida bildirishnoma yo'q
     if (userIds.length) await notifier(userIds, groupId, notice);
   } catch {
     console.error("Class notification failed");

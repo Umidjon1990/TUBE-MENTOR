@@ -23,7 +23,7 @@ export async function myGroups(userId: string) {
       `SELECT g.id, g.name, g.course_id, c.title AS course_title, COALESCE(gs.role, 'admin') AS my_role
          FROM cls_groups g JOIN cls_courses c ON c.id=g.course_id
          LEFT JOIN cls_group_staff gs ON gs.group_id=g.id AND gs.user_id=$1
-        WHERE NOT g.archived AND ($2 OR gs.user_id IS NOT NULL) ORDER BY g.created_at DESC`,
+        WHERE NOT g.archived AND g.demo_of IS NULL AND ($2 OR gs.user_id IS NOT NULL) ORDER BY g.created_at DESC`,
       [userId, role === "admin"],
     )
   ).rows as { id: string; name: string; course_id: string; course_title: string; my_role: string }[];

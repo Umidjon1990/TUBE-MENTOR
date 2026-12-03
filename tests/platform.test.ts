@@ -3043,3 +3043,96 @@ test("o'quvchini boshqa guruhga o'tkazish: to'lov holati va cheklar ko'chadi, fa
   assert.equal((await call(`/staff/students/${S.id}/move`, { from: g2.id, to: g1.id }, T.h)).status, 200);
   assert.equal((await pool.query("SELECT status FROM cls_members WHERE group_id=$1 AND user_id=$2", [g1.id, S.id])).rows[0].status, "active");
 });
+
+test("sinov havolasi: mehmon ro'yxatsiz ochiq darsni ishlaydi, natijasi haqiqiy guruhga tushmaydi, qo'shilsa qolgan darslarga to'laydi", async () => {
+  const { hashPassword } = await import("../server/auth");
+  const mk = async (username: string, role = "student") => {
+    const pass = randomBytes(24).toString("hex");
+    await pool.query("INSERT INTO users(full_name,username,password_hash,email_verified,role) VALUES($1,$1,$2,true,$3)", [username, hashPassword(pass), role]);
+    const login = await (await post("/api/platform/auth/password", { username, password: pass })).json();
+    return { h: { "x-platform-session": login.token }, id: (await pool.query("SELECT id FROM users WHERE username=$1", [username])).rows[0].id };
+  };
+  const get = (path: string, extra: Record<string, string>) => fetch(base + "/api/platform/class" + path, { headers: { ...headers, ...extra } });
+  const call = (path: string, body: unknown, extra: Record<string, string>, method = "POST") =>
+    fetch(base + "/api/platform/class" + path, { method, headers: { ...headers, ...extra }, body: JSON.stringify(body) });
+  const T = await mk("demo_admin", "admin");
+  const course = (await (await call("/admin/courses", { title: "Demo kurs" }, T.h)).json()).course;
+  const l1 = (await (await call(`/admin/courses/${course.id}/lessons`, { title: "1-dars" }, T.h)).json()).lesson;
+  const l2 = (await (await call(`/admin/courses/${course.id}/lessons`, { title: "2-dars" }, T.h)).json()).lesson;
+  const questions = [{ q: "ما اسمك؟", options: ["أحمد", "كتاب"], correct: 0 }, { q: "أين البيت؟", options: ["هناك", "أمس"], correct: 0 }];
+  for (const l of [l1, l2]) assert.equal((await call(`/admin/lessons/${l.id}/quiz`, { questions, maxAttempts: 3 }, T.h, "PUT")).status, 200);
+  const group = (await (await call("/admin/groups", { courseId: course.id, name: "Demo A1" }, T.h)).json()).group;
+  await call(`/admin/groups/${group.id}`, { autoApprove: true }, T.h, "PATCH");
+  assert.equal((await call(`/admin/groups/${group.id}/billing`, { enabled: true, monthlyPrice: 600000, trialDays: 0 }, T.h, "PUT")).status, 200);
+  // 3 ta dars o'tgan: birinchisi 2 soat oldin, yozuvi tayyor.
+  const ago = (h: number) => new Date(Date.now() - h * 3600e3).toISOString();
+  const s1 = (await pool.query("INSERT INTO cls_live_sessions(group_id,lesson_id,title,starts_at,duration_minutes,status,started_at,ended_at,recording_state,recording_key) VALUES($1,$2,'1-dars',$3,60,'ended',$3,$4,'ready','rec1.mp4') RETURNING id", [group.id, l1.id, ago(50), ago(49)])).rows[0];
+  const s2 = (await pool.query("INSERT INTO cls_live_sessions(group_id,lesson_id,title,starts_at,duration_minutes,status,started_at,ended_at,recording_state,recording_key) VALUES($1,$2,'2-dars',$3,60,'ended',$3,$4,'ready','rec2.mp4') RETURNING id", [group.id, l2.id, ago(26), ago(25)])).rows[0];
+  await pool.query("INSERT INTO cls_live_sessions(group_id,title,starts_at,duration_minutes,status) VALUES($1,'3-dars',$2,60,'ended')", [group.id, ago(2)]);
+
+  // O'qituvchi havolani yoqadi: standart — faqat 1-dars ochiq.
+  const on = await (await call(`/admin/groups/${group.id}/demo`, { enabled: true }, T.h, "PUT")).json();
+  assert.ok(/^[a-z0-9]{8}$/.test(on.code));
+  assert.deepEqual(on.lessons, [l1.id]);
+  assert.ok(!(await (await get("/admin/groups", T.h)).json()).groups.some((g: any) => g.demo_of), "sinov nusxasi guruhlar ro'yxatida ko'rinmaydi");
+
+  // Ommaviy sahifa: kirishsiz.
+  const pub = await (await fetch(base + "/api/platform/class/demo/" + on.code, { headers })).json();
+  assert.deepEqual([pub.offer.groupName, pub.offer.openLessons.map((l: any) => l.id), pub.offer.pricing.held, pub.offer.pricing.remaining, pub.offer.pricing.now], ["Demo A1", [l1.id], 3, 9, 450000]);
+  assert.equal((await fetch(base + "/api/platform/class/demo/yoqkod12", { headers })).status, 404);
+
+  // Mehmon: telefon va parolsiz hisob.
+  const guest = await (await post("/api/platform/auth/guest", { name: "Aziz" })).json();
+  assert.equal(guest.user.isGuest, true);
+  const G = { "x-platform-session": guest.token };
+  const enter = await (await call(`/demo/${on.code}/enter`, {}, G)).json();
+  assert.ok(enter.groupId && enter.groupId !== group.id && !enter.real);
+  const shadow = enter.groupId;
+  const lessons = (await (await get(`/groups/${shadow}/lessons`, G)).json()).lessons;
+  assert.deepEqual(lessons.map((l: any) => [l.unlocked, l.reason]), [[true, "open"], [false, "demo"]]);
+  assert.equal((await get(`/groups/${group.id}/lessons`, G)).status, 403, "haqiqiy guruh yopiq");
+  const home = await (await get(`/groups/${shadow}/home`, G)).json();
+  assert.deepEqual([home.demo.groupId, home.demo.pricing.now, home.billing], [group.id, 450000, null]);
+  // Test ishlaydi; 2-dars yopiq.
+  const a = await (await call(`/groups/${shadow}/lessons/${l1.id}/attempts`, {}, G)).json();
+  const r = await (await call(`/attempts/${a.attemptId}/submit`, { answers: a.questions.map((q: any) => q.options.indexOf(q.options.find((o: string) => ["أحمد", "هناك"].includes(o)))) }, G)).json();
+  assert.equal(r.percent, 100);
+  assert.equal((await call(`/groups/${shadow}/lessons/${l2.id}/attempts`, {}, G)).status, 403);
+  // Natijalar: faqat o'zi; haqiqiy guruh reytingida yo'q.
+  const res = await (await get(`/groups/${shadow}/results`, G)).json();
+  assert.deepEqual([res.leaderboard.length, res.me.rank], [1, 1]);
+  const realBoard = await (await get(`/groups/${group.id}/results`, T.h)).json();
+  assert.ok(!realBoard.leaderboard.some((x: any) => x.name === "Aziz"));
+  // Chat, to'lov — sinovda yopiq; o'qilmaganlar 0.
+  assert.equal((await call(`/groups/${shadow}/chat`, { body: "salom" }, G)).status, 403);
+  assert.equal((await (await get(`/groups/${shadow}/chat/unread`, G)).json()).unread, 0);
+  assert.equal((await pool.query("SELECT count(*)::int AS n FROM cls_messages WHERE group_id=$1", [shadow])).rows[0].n, 0);
+  // Dars yozuvi: faqat ochiq dars (1-dars) uchun ruxsat.
+  assert.notEqual((await get(`/live/${s1.id}/recording`, G)).status, 403);
+  assert.equal((await get(`/live/${s2.id}/recording`, G)).status, 403);
+  const live = await (await get(`/groups/${shadow}/live`, G)).json();
+  assert.deepEqual([live.demo, live.past.map((x: any) => x.id)], [true, [s1.id]]);
+  // Mehmon to'g'ridan-to'g'ri qo'shila olmaydi — avval ro'yxatdan o'tadi (shu hisob oddiy hisobga aylanadi).
+  assert.equal((await call(`/invite/${group.invite_code}/join`, { phone: "+998901110022", name: "Aziz Karimov", agreement: await agreement() }, G)).status, 409);
+  const up = await post("/api/platform/auth/guest/upgrade", { phone: "+998901110022", fullName: "Aziz Karimov", passcode: "1234" }, G);
+  assert.equal(up.status, 200);
+  assert.equal((await up.json()).user.isGuest, false);
+  const joined = await (await call(`/invite/${group.invite_code}/join`, { phone: "+998901110022", name: "Aziz Karimov", agreement: await agreement() }, G)).json();
+  assert.equal(joined.status, "active");
+  const my = await (await get("/my", G)).json();
+  assert.deepEqual(my.groups.map((g: any) => g.id), [group.id], "sinov nusxasi ro'yxatdan yo'qoladi");
+  const billing = await (await get(`/groups/${group.id}/billing`, G)).json();
+  assert.deepEqual([billing.info.firstPayment.remaining, billing.info.firstPayment.amount], [9, 450000]);
+  // Kech qo'shilgan: oldingi darslar vazifasiga qo'shilgandan 48 soat.
+  const flow = await (await get(`/groups/${group.id}/flow`, G)).json();
+  const main1 = flow.lessons[0].steps.find((x: any) => x.key === "main");
+  assert.ok(main1.dueAt > Date.now() + 47 * 3600e3, "48 soat");
+  // Statistika va havolani yangilash/o'chirish.
+  const st = await (await get(`/admin/groups/${group.id}/demo`, T.h)).json();
+  assert.deepEqual([st.stats.visitors, st.stats.tried, st.stats.joined], [1, 1, 1]);
+  const again = await (await call(`/admin/groups/${group.id}/demo`, { enabled: true, regenerate: true, lessons: [l1.id, l2.id] }, T.h, "PUT")).json();
+  assert.notEqual(again.code, on.code);
+  assert.equal((await fetch(base + "/api/platform/class/demo/" + on.code, { headers })).status, 404, "eski havola ishlamaydi");
+  await call(`/admin/groups/${group.id}/demo`, { enabled: false }, T.h, "PUT");
+  assert.equal((await fetch(base + "/api/platform/class/demo/" + again.code, { headers })).status, 404);
+});

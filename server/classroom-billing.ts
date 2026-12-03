@@ -111,6 +111,8 @@ export async function billingInfo(groupId: string, userId: string) {
     promiseUntil: r.promise_until,
     removalAt: r.removal_due_at,
     price: r.monthly_price,
+    // Birinchi to'lov: kech qo'shilgan bo'lsa — faqat qolgan darslar uchun.
+    firstPayment: r.paid_until ? null : await cyclePricing(groupId, new Date(r.joined_at)),
   };
 }
 
@@ -275,8 +277,16 @@ export function registerClassBilling(app: Express) {
               ORDER BY (p.status='pending') DESC, p.created_at DESC LIMIT 200`,
             [billed],
           )
-        ).rows.map((p: any) => ({ ...p, suggestedUntil: nextPeriod(p).to }))
+        ).rows
       : [];
+    for (const p of payments as any[]) {
+      p.suggestedUntil = nextPeriod(p).to;
+      // Kech qo'shilganning birinchi to'lovi: guruh davri oxirigacha va kutilgan summa (qolgan darslar).
+      if (!p.paid_until && p.joined_at) {
+        const cyc = await cyclePricing(p.group_id, new Date(p.joined_at));
+        if (cyc && cyc.held > 0) Object.assign(p, { suggestedUntil: cyc.cycleEnd > new Date() ? cyc.cycleEnd : p.suggestedUntil, expectedAmount: cyc.amount, remainingLessons: cyc.remaining });
+      }
+    }
     const local = new Date(Date.now() + TASHKENT);
     const monthStart = new Date(Date.UTC(local.getUTCFullYear(), local.getUTCMonth(), 1) - TASHKENT);
     const monthSum = billed.length
@@ -296,6 +306,9 @@ export function registerClassBilling(app: Express) {
     const head = (await pool.query("SELECT group_id FROM cls_payments WHERE id=$1", [pid])).rows[0];
     if (!head) fail(404, "Chek topilmadi");
     await needGroup(head.group_id, me);
+    // Kech qo'shilganning birinchi to'lovi uchun guruh davri (tranzaksiyadan oldin hisoblanadi).
+    const pm = (await pool.query("SELECT m.joined_at, m.paid_until FROM cls_payments p JOIN cls_members m ON m.group_id=p.group_id AND m.user_id=p.user_id WHERE p.id=$1", [pid])).rows[0];
+    const cyc = pm && !pm.paid_until ? await cyclePricing(head.group_id, new Date(pm.joined_at)) : null;
     const c = await pool.connect();
     let notice: { user: string; group: string; title: string; body: string } | null = null;
     try {
@@ -308,7 +321,9 @@ export function registerClassBilling(app: Express) {
         await c.query("UPDATE cls_payments SET status='rejected', reason=$2, decided_by=$3, decided_at=now() WHERE id=$1", [pid, b.reason, me]);
         notice = { user: p.user_id, group: p.group_id, title: "Chek rad etildi", body: b.reason! + " — chekni qayta yuboring." };
       } else {
-        const period = nextPeriod({ paid_until: m?.paid_until, joined_at: m?.joined_at });
+        let period = nextPeriod({ paid_until: m?.paid_until, joined_at: m?.joined_at });
+        // Davr o'rtasida qo'shilgan: birinchi to'lov guruh davri oxirigacha (keyin hamma bilan birga to'laydi).
+        if (m && !m.paid_until && cyc && cyc.held > 0 && cyc.cycleEnd.getTime() > Date.now()) period = { from: new Date(m.joined_at), to: cyc.cycleEnd };
         const to = b.paidUntil ? endOfDay(b.paidUntil) : period.to;
         if (to.getTime() <= Date.now()) fail(400, "To‘lov sanasi bugundan keyin bo‘lishi kerak");
         await c.query("UPDATE cls_payments SET status='approved', period_from=$2, period_to=$3, decided_by=$4, decided_at=now() WHERE id=$1", [pid, period.from, to, me]);
@@ -380,6 +395,36 @@ export function registerClassBilling(app: Express) {
 }
 
 /** Keyingi to'lov davri: oxirgi to'langan sanadan (yoki qo'shilgan kundan) +1 oy; ancha kechiksa — bugundan. */
+/**
+ * Oylik davr guruh bo'yicha: birinchi jonli darsdan boshlab har oy 12 ta dars. Davr o'rtasida qo'shilgan o'quvchi
+ * birinchi oyda faqat qolgan darslar uchun to'laydi: narx / 12 × qolgan darslar (1000 so'mgacha yaxlitlanadi),
+ * to'lov muddati — guruh davrining oxiri (keyingi oydan hamma bilan bir xil).
+ */
+export const LESSONS_PER_MONTH = 12;
+export async function cyclePricing(groupId: string, at = new Date()) {
+  const g = (await pool.query(
+    `SELECT g.monthly_price, g.created_at,
+            (SELECT min(starts_at) FROM cls_live_sessions s WHERE s.group_id=g.id AND s.status<>'cancelled') AS anchor
+       FROM cls_groups g WHERE g.id=$1`,
+    [groupId],
+  )).rows[0];
+  if (!g) return null;
+  const anchor = new Date(g.anchor || g.created_at);
+  let start = anchor, k = 0;
+  while (addMonths(anchor, k + 1).getTime() <= at.getTime() && k < 240) k++;
+  start = addMonths(anchor, k);
+  const end = addMonths(anchor, k + 1);
+  const held = at < anchor ? 0 : Number((await pool.query(
+    `SELECT count(DISTINCT COALESCE(lesson_id::text, id::text))::int AS n FROM cls_live_sessions
+      WHERE group_id=$1 AND status<>'cancelled' AND starts_at >= $2 AND starts_at <= $3`,
+    [groupId, start, at],
+  )).rows[0].n);
+  const remaining = Math.max(1, LESSONS_PER_MONTH - held);
+  const price = g.monthly_price ? Number(g.monthly_price) : null;
+  const amount = price ? Math.round((price * remaining) / LESSONS_PER_MONTH / 1000) * 1000 : null;
+  return { price, perLesson: price ? Math.round(price / LESSONS_PER_MONTH) : null, held, remaining, amount, cycleStart: start, cycleEnd: end };
+}
+
 function nextPeriod(m: { paid_until?: Date | null; joined_at?: Date | null }) {
   let from = m.paid_until ? new Date(m.paid_until) : m.joined_at ? new Date(m.joined_at) : new Date();
   if (from.getTime() < Date.now() - 7 * DAY) from = new Date();

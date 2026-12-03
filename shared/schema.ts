@@ -30,6 +30,7 @@ export const users = pgTable("users", {
   phone: text("phone"),
   // Admin uchun "O'quvchi rejimi" hisobi: statistikaga kirmaydi.
   isTest: boolean("is_test").default(false).notNull(),
+  isGuest: boolean("is_guest").default(false).notNull(),
   testOwnerId: varchar("test_owner_id"),
   sessionVersion: integer("session_version").default(0).notNull(),
   learningLevel: text("learning_level").default("A1").notNull(),

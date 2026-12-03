@@ -194,6 +194,7 @@ export async function announceOpenedLessons() {
   }
 }
 
+let lastGuestCleanup = 0;
 export function startClassNotifications() {
   setClassNotifier(enqueueClassNotice);
   let busy = false;
@@ -206,6 +207,11 @@ export function startClassNotifications() {
       await runClassFlow();
       await (await import("./classroom-billing")).runBilling();
       await (await import("./classroom-tasks")).pruneRecitationVideos();
+      // Sinov havolasi mehmonlari: soatiga bir marta eskilarini tozalash.
+      if (Date.now() - lastGuestCleanup > 3600e3) {
+        lastGuestCleanup = Date.now();
+        await (await import("./classroom-demo")).cleanupGuests();
+      }
       await processClassNotices();
     } catch {
       console.error("Class notification worker failed");

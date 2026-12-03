@@ -26,9 +26,9 @@ export function hasVerifiedIdentity(user: User): boolean {
   return user.emailVerified || Boolean(user.googleId || user.telegramId);
 }
 
-/** Kirishga ruxsat: tasdiqlangan identifikator, telefon+kod hisobi yoki admin sinov hisobi. */
+/** Kirishga ruxsat: tasdiqlangan identifikator, telefon+kod hisobi, admin sinov hisobi yoki sinov havolasi mehmoni. */
 export function canSignIn(user: User): boolean {
-  return hasVerifiedIdentity(user) || Boolean(user.phone) || Boolean(user.isTest);
+  return hasVerifiedIdentity(user) || Boolean(user.phone) || Boolean(user.isTest) || Boolean(user.isGuest);
 }
 
 export function hashPassword(password: string): string {

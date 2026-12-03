@@ -26,7 +26,7 @@ function requireService(req: Request, res: Response, next: NextFunction) {
   next();
 }
 function publicUser(user: User) {
-  return { id: user.id, fullName: user.fullName, username: user.username, email: user.email, phone: user.phone || null, isTest: !!user.isTest, role: user.role, coins: user.coins, onboardingCompleted: user.onboardingCompleted, learningLevel: user.learningLevel, dailyGoalMinutes: user.dailyGoalMinutes, timezone: user.timezone };
+  return { id: user.id, fullName: user.fullName, username: user.username, email: user.email, phone: user.phone || null, isTest: !!user.isTest, isGuest: !!user.isGuest, role: user.role, coins: user.coins, onboardingCompleted: user.onboardingCompleted, learningLevel: user.learningLevel, dailyGoalMinutes: user.dailyGoalMinutes, timezone: user.timezone };
 }
 async function sessionFor(user: User) {
   if (!user.isActive || !canSignIn(user)) throw Object.assign(new Error('Tasdiqlangan faol hisob kerak'), { status: 403 });
@@ -189,6 +189,42 @@ export function registerPlatformBridge(app: Express) {
       await pool.query('UPDATE users SET password_hash=$1,session_version=session_version+1,updated_at=now() WHERE id=$2', [hashPassword(code), target.id]);
       await pool.query('DELETE FROM phone_login_attempts WHERE phone=$1', [target.phone]);
       res.json({ passcode: code, phone: target.phone, fullName: target.fullName });
+    } catch (error) { next(error); }
+  });
+  // ── Sinov havolasi mehmoni: ro'yxatsiz, telefon va parolsiz hisob (faqat shu qurilmadagi sessiya) ──
+  // Sayt har IP uchun cheklaydi; bu yerda umumiy sutkalik chegara (havola botlar orqali tarqab ketsa ham baza to'lib ketmasin).
+  app.post('/api/platform/auth/guest', requireService, async (req, res, next) => {
+    try {
+      const day = Number((await pool.query("SELECT count(*)::int AS n FROM users WHERE is_guest AND created_at > now() - interval '1 day'")).rows[0].n);
+      if (day >= Number(process.env.GUEST_DAILY_LIMIT || 5000)) return res.status(429).json({ message: 'Hozir juda ko‘p kirish bo‘lyapti. Birozdan keyin urinib ko‘ring.' });
+      const name = typeof req.body?.name === 'string' ? req.body.name.replace(/\s+/g, ' ').trim().slice(0, 60) : '';
+      const created = await pool.query(
+        "INSERT INTO users(full_name,username,email_verified,password_hash,role,is_guest) VALUES($1,$2,false,$3,'student',true) RETURNING id",
+        [name.length >= 2 ? name : 'Mehmon', 'guest_' + randomBytes(12).toString('hex'), hashPassword(randomBytes(32).toString('hex'))],
+      );
+      const user = await storage.getUser(created.rows[0].id);
+      res.json(await sessionFor(user!));
+    } catch (error) { next(error); }
+  });
+  // Mehmon qo'shilishga qaror qildi: shu hisobning o'zi telefon + kirish kodi bilan oddiy hisobga aylanadi (sessiya saqlanadi).
+  app.post('/api/platform/auth/guest/upgrade', requireService, async (req, res, next) => {
+    try {
+      const user = res.locals.validatedUser as User | undefined;
+      if (!user?.isGuest) return res.status(400).json({ message: 'Hisobingiz allaqachon ro‘yxatdan o‘tgan' });
+      const phone = normPhone(req.body?.phone);
+      const fullName = typeof req.body?.fullName === 'string' ? req.body.fullName.replace(/\s+/g, ' ').trim() : '';
+      if (!phone) return res.status(400).json({ message: 'Telefon raqamni to‘liq yozing, masalan +998 90 123 45 67' });
+      if (fullName.length < 3 || fullName.length > 80) return res.status(400).json({ message: 'Ism-familiyani to‘liq yozing' });
+      if (!passcodeOk(req.body?.passcode)) return res.status(400).json({ message: 'Kirish kodi kamida 4 ta belgidan iborat bo‘lsin' });
+      const taken = await pool.query('SELECT 1 FROM users WHERE phone=$1', [phone]);
+      if (taken.rowCount) return res.status(409).json({ message: 'Bu raqam bilan hisob bor. «Kirish» orqali shu raqam va kodingiz bilan kiring.', code: 'phone_taken' });
+      const r = await pool.query(
+        "UPDATE users SET full_name=$2, username=$3, phone=$4, password_hash=$5, is_guest=false, updated_at=now() WHERE id=$1 AND is_guest RETURNING id",
+        [user.id, fullName, 'phone_' + phone.slice(1), phone, hashPassword(req.body.passcode)],
+      ).catch((e: any) => (e?.code === '23505' ? null : Promise.reject(e)));
+      if (!r?.rowCount) return res.status(409).json({ message: 'Bu raqam bilan hisob bor. «Kirish» orqali kiring.', code: 'phone_taken' });
+      const fresh = await storage.getUser(user.id);
+      res.json({ user: publicUser(fresh!) });
     } catch (error) { next(error); }
   });
   // ── Admin uchun "O'quvchi rejimi": adminga bog'langan alohida sinov o'quvchi hisobi ──

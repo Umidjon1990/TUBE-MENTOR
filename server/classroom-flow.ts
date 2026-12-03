@@ -11,7 +11,7 @@ import type { Express, Request } from "express";
 import { z } from "zod";
 import { pool } from "./db";
 import { requireAuth } from "./auth";
-import { ClassError, PREVIEW_OK, SECTIONS, answersSchema, courseSections, grade, groupStaff, isTestUser, leaderboard, lessonStates, makeLayout, membership, needGroup, notifyUsers, present, questionSchema, requireStaff, route, uuid } from "./classroom";
+import { ClassError, PREVIEW_OK, SECTIONS, answersSchema, courseSections, demoOf, grade, groupStaff, isTestUser, leaderboard, lessonStates, makeLayout, membership, needGroup, notifyUsers, present, questionSchema, requireStaff, route, uuid } from "./classroom";
 
 const P = "/api/platform/class";
 const userOf = (req: Request) => String(req.session.userId);
@@ -238,6 +238,7 @@ async function absentInfo(sessionId: string | null, userId: string) {
 /** Asosiy topshiriq ochiqmi: jonli darsi bo'lmagan dars, yozuv ≥90% ko'rilgan, tezkor ≥85%, qo'lda ochilgan yoki yozuv 24 soatda tayyor bo'lmagan. */
 export async function mainGate(groupId: string, lessonId: string, userId: string) {
   if (await isTestUser(userId)) return { ok: true, reason: "test" };
+  if (await demoOf(groupId)) return { ok: true, reason: "demo" }; // sinov nusxasi: ochiq darsning hamma topshirig'i ochiq
   const t = (await timings(groupId)).get(lessonId);
   if (!t?.sessionId) return { ok: true, reason: "no-live" };
   if ((await pool.query("SELECT 1 FROM cls_unlocks WHERE group_id=$1 AND user_id=$2 AND lesson_id=$3", [groupId, userId, lessonId])).rowCount) return { ok: true, reason: "manual" };
@@ -261,6 +262,7 @@ export async function penalizeOverdue(now = Date.now()) {
       if (quick.has(lessonId) && x.quickDue && x.quickDue < now && x.quickDue > now - 48 * H) {
         const late = (await pool.query(
           `SELECT m.user_id FROM cls_members m WHERE m.group_id=$1 AND m.status='active' AND NOT EXISTS(${excused})
+             AND m.joined_at <= $3::timestamptz - interval '1 hour'
              AND NOT EXISTS(SELECT 1 FROM cls_marks mk WHERE mk.session_id=$4 AND mk.user_id=m.user_id AND mk.status='absent')
              AND NOT EXISTS(SELECT 1 FROM cls_quick_attempts a WHERE a.group_id=$1 AND a.lesson_id=$2 AND a.user_id=m.user_id AND a.submitted_at <= $3)`,
           [g.id, lessonId, new Date(x.quickDue), x.sessionId],
@@ -270,6 +272,7 @@ export async function penalizeOverdue(now = Date.now()) {
       if (main.has(lessonId) && x.mainDue && x.mainDue < now && x.mainDue > now - 48 * H) {
         const late = (await pool.query(
           `SELECT m.user_id FROM cls_members m WHERE m.group_id=$1 AND m.status='active' AND NOT EXISTS(${excused})
+             AND m.joined_at <= $3::timestamptz - interval '48 hours'
              AND NOT EXISTS(SELECT 1 FROM cls_attempts a WHERE a.group_id=$1 AND a.lesson_id=$2 AND a.user_id=m.user_id AND a.submitted_at <= $3)`,
           [g.id, lessonId, new Date(x.mainDue), x.sessionId],
         )).rows;
@@ -298,10 +301,19 @@ async function partProgress(groupId: string, userId: string) {
 
 /** O'quvchi uchun bitta darsning 5 bosqichi va cheklisti. */
 async function lessonFlow(groupId: string, userId: string, teacher: boolean) {
-  const test = !teacher && (await isTestUser(userId));
+  const demo = teacher ? null : await demoOf(groupId);
+  // Sinov nusxasi: ochiq darslarning barcha bosqichlari ochiq, dars yozuvi — haqiqiy guruhdan.
+  const test = !teacher && (!!demo || (await isTestUser(userId)));
   const states = await lessonStates(groupId, userId, teacher);
   const parts = await partProgress(groupId, userId);
-  const t = await timings(groupId);
+  const t = await timings(demo ? demo.source : groupId);
+  // Guruhga kech qo'shilgan o'quvchi: qo'shilishidan oldin o'tgan darslar vazifalari uchun qo'shilgan paytdan 48 soat.
+  const joined = demo || teacher ? null : (await pool.query("SELECT joined_at FROM cls_members WHERE group_id=$1 AND user_id=$2", [groupId, userId])).rows[0]?.joined_at;
+  const lateDue = (x: Timing): Timing => {
+    if (!joined || !x.quickOpens || x.quickOpens >= new Date(joined).getTime()) return x;
+    const due = new Date(joined).getTime() + 48 * H;
+    return { ...x, quickDue: Math.max(x.quickDue ?? 0, due), mainDue: Math.max(x.mainDue ?? 0, due) };
+  };
   const quickQ = new Map<string, number>((await pool.query(
     "SELECT q.lesson_id, jsonb_array_length(q.questions)::int AS n FROM cls_quick_quizzes q JOIN cls_lessons l ON l.id=q.lesson_id JOIN cls_groups g ON g.course_id=l.course_id WHERE g.id=$1",
     [groupId],
@@ -319,8 +331,8 @@ async function lessonFlow(groupId: string, userId: string, teacher: boolean) {
   )).rows.map((r: any) => [r.lesson_id, { total: r.total, done: r.done }]));
   const now = Date.now();
   return states.map((s) => {
-    const x = t.get(s.id)!;
-    const mark = x.sessionId ? marks.get(x.sessionId) || null : null;
+    const x = lateDue(t.get(s.id)!);
+    const mark = x.sessionId && !demo ? marks.get(x.sessionId) || null : null;
     const quickPct = quick.get(s.id) ?? null;
     const hasQuick = (quickQ.get(s.id) || 0) > 0;
     const watched = x.sessionId ? watch.get(x.sessionId) || 0 : 0;
@@ -330,7 +342,7 @@ async function lessonFlow(groupId: string, userId: string, teacher: boolean) {
     const mainHas = s.has_quiz || task.total > 0 || pp.total > 0;
     const mainDone = (!s.has_quiz || s.attempts > 0) && task.done >= task.total && pp.done >= pp.total && mainHas;
     const state = (done: boolean, open: boolean, due: number | null) => (done ? "done" : !open ? "locked" : due && due < now ? "overdue" : "todo");
-    const liveItem = x.sessionId
+    const liveItem = x.sessionId && !demo
       ? { key: "live", state: ["present", "late", "excused"].includes(mark || "") ? "done" : mark === "absent" ? "overdue" : mark === "pending" ? "todo" : x.ended ? "todo" : "locked", mark, excuse: excuses.get(x.sessionId) || null }
       : null;
     const absent = mark === "absent";
@@ -394,8 +406,11 @@ export function registerClassroomFlow(app: Express) {
     const id = uuid.parse(req.params.id), uid = userOf(req);
     const b = z.object({ from: z.number().min(0).max(36000), to: z.number().min(0).max(36000), duration: z.number().min(1).max(36000) }).parse(req.body);
     const s = (await pool.query("SELECT * FROM cls_live_sessions WHERE id=$1", [id])).rows[0] || fail(404, "Dars topilmadi");
-    const { teacher } = await membership(s.group_id, uid);
-    if (!(await canWatch(s, uid, teacher)).ok) fail(403, "Yozuvni ko‘rishga ruxsat yo‘q");
+    const guest = await (await import("./classroom-demo")).demoWatchOk(s, uid);
+    if (!guest) {
+      const { teacher } = await membership(s.group_id, uid);
+      if (!(await canWatch(s, uid, teacher)).ok) fail(403, "Yozuvni ko‘rishga ruxsat yo‘q");
+    }
     if (b.to - b.from > 45 || b.to < b.from) return { percent: null };
     const row = (await pool.query("SELECT buckets,duration FROM cls_watch WHERE session_id=$1 AND user_id=$2", [id, uid])).rows[0];
     const set = new Set<number>(row?.buckets || []);
@@ -418,8 +433,9 @@ export function registerClassroomFlow(app: Express) {
     const quiz = (await pool.query("SELECT questions FROM cls_quick_quizzes WHERE lesson_id=$1", [lessonId])).rows[0];
     if (!quiz?.questions?.length) fail(404, "Bu darsda tezkor topshiriq yo‘q");
     const state = (await lessonStates(id, uid, teacher)).find((s) => s.id === lessonId) || fail(404, "Dars topilmadi");
-    const t = (await timings(id)).get(lessonId);
-    const test = !teacher && (await isTestUser(uid));
+    const demo = teacher ? null : await demoOf(id);
+    const t = demo ? undefined : (await timings(id)).get(lessonId);
+    const test = !teacher && (!!demo || (await isTestUser(uid)));
     if (!teacher && !test && (!state.unlocked || !t?.quickOpens || t.quickOpens > Date.now())) fail(403, "Tezkor topshiriq dars tugagach ochiladi");
     const ab = await absentInfo(t?.sessionId || null, uid);
     if (!teacher && !test && ab.absent && ab.watched < 90) fail(403, "Darsga kirmagansiz: avval dars yozuvini oxirigacha ko‘ring, so‘ng tezkor topshiriq ochiladi");

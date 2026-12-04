@@ -38,8 +38,8 @@ const fmt = (d: Date | string) => {
   return `${t.getUTCDate()}-${M[t.getUTCMonth()]}`;
 };
 
-export type BillingState = "off" | "exempt" | "paid" | "review" | "promise" | "trial" | "grace" | "overdue";
-type MemberRow = { trial_until: Date | null; paid_until: Date | null; promise_until: Date | null; billing_exempt: boolean; removal_due_at?: Date | null };
+export type BillingState = "off" | "blocked" | "exempt" | "paid" | "review" | "promise" | "trial" | "grace" | "overdue";
+type MemberRow = { trial_until: Date | null; paid_until: Date | null; promise_until: Date | null; billing_exempt: boolean; billing_blocked?: boolean; removal_due_at?: Date | null };
 type GroupRow = { billing_enabled: boolean; grace_days: number; trial_days: number; monthly_price: number | null };
 
 export function billingState(g: GroupRow, m: MemberRow, pending: boolean, now = Date.now()) {
@@ -48,6 +48,7 @@ export function billingState(g: GroupRow, m: MemberRow, pending: boolean, now = 
   const dueAt = paid ?? trial; // keyingi to'lov sanasi: to'langan bo'lsa — davr oxiri, bo'lmasa — sinov oxiri
   let state: BillingState;
   if (!g.billing_enabled) state = "off";
+  else if (m.billing_blocked) state = "blocked"; // o'qituvchi qo'lda yopgan — faqat o'qituvchi ochadi
   else if (m.billing_exempt) state = "exempt";
   else if (paid && paid > now) state = "paid";
   else if (pending) state = "review";
@@ -56,7 +57,7 @@ export function billingState(g: GroupRow, m: MemberRow, pending: boolean, now = 
   else if (dueAt && now < dueAt + g.grace_days * DAY) state = "grace";
   else if (!dueAt) state = "trial"; // sinov hali boshlanmagan (bir lahza) — yopmaymiz
   else state = "overdue";
-  return { state, locked: state === "overdue", dueAt: dueAt ? new Date(dueAt) : null, lockAt: dueAt ? new Date(dueAt + g.grace_days * DAY) : null };
+  return { state, locked: state === "overdue" || state === "blocked", dueAt: dueAt ? new Date(dueAt) : null, lockAt: dueAt ? new Date(dueAt + g.grace_days * DAY) : null };
 }
 
 /** Sinov va oldindan to'lov qilganlar: faol a'zoga birinchi marta sana qo'yish (qaysi yo'l bilan faollashganidan qat'i nazar). */
@@ -247,10 +248,14 @@ export function registerClassBilling(app: Express) {
     const rows = billed.length
       ? (
           await pool.query(
-            `SELECT m.group_id,m.user_id,m.phone,m.joined_at,m.trial_until,m.paid_until,m.promise_until,m.billing_exempt,m.removal_due_at,
+            `SELECT m.group_id,m.user_id,m.phone,m.joined_at,m.trial_until,m.paid_until,m.promise_until,m.billing_exempt,m.billing_blocked,m.removal_due_at,
+                    lp.amount AS last_amount, lp.full_amount AS last_full, lp.paid_on AS last_paid_on, lp.source AS last_source,
                     COALESCE(NULLIF(m.display_name,''),u.full_name) AS name, g.name AS group_name, g.billing_enabled,g.grace_days,g.trial_days,g.monthly_price,
                     EXISTS (SELECT 1 FROM cls_payments p WHERE p.group_id=m.group_id AND p.user_id=m.user_id AND p.status='pending') AS pending
                FROM cls_members m JOIN users u ON u.id=m.user_id JOIN cls_groups g ON g.id=m.group_id
+               LEFT JOIN LATERAL (SELECT amount, full_amount, paid_on, source FROM cls_payments p
+                                   WHERE p.group_id=m.group_id AND p.user_id=m.user_id AND p.status='approved'
+                                   ORDER BY p.decided_at DESC NULLS LAST, p.id DESC LIMIT 1) lp ON true
               WHERE m.group_id = ANY($1::uuid[]) AND m.status='active' AND NOT u.is_test ORDER BY name`,
             [billed],
           )
@@ -260,16 +265,22 @@ export function registerClassBilling(app: Express) {
       const s = billingState(r, r, r.pending);
       return {
         groupId: r.group_id, groupName: r.group_name, userId: r.user_id, name: r.name, phone: r.phone, joinedAt: r.joined_at,
-        trialUntil: r.trial_until, paidUntil: r.paid_until, promiseUntil: r.promise_until, exempt: r.billing_exempt, removalAt: r.removal_due_at,
+        trialUntil: r.trial_until, paidUntil: r.paid_until, promiseUntil: r.promise_until, exempt: r.billing_exempt, blocked: r.billing_blocked, removalAt: r.removal_due_at,
         state: s.state, dueAt: s.dueAt, lockAt: s.lockAt,
+        lastPayment: r.last_amount ? { amount: Number(r.last_amount), full: r.last_full ? Number(r.last_full) : null, paidOn: r.last_paid_on, source: r.last_source } : null,
+        // Qisman to'lagan: oxirgi tasdiqlangan to'lov to'liq summadan kam va hozir to'langan davrda.
+        partial: s.state === "paid" && !!r.last_amount && !!r.last_full && Number(r.last_amount) < Number(r.last_full),
       };
     });
     const counts: Record<string, number> = { total: members.length };
-    for (const m of members) counts[m.state] = (counts[m.state] || 0) + 1;
+    for (const m of members) {
+      counts[m.state] = (counts[m.state] || 0) + 1;
+      if (m.partial) counts.partial = (counts.partial || 0) + 1;
+    }
     const payments = billed.length
       ? (
           await pool.query(
-            `SELECT p.id,p.group_id,p.user_id,p.amount,p.paid_on,p.note,p.status,p.reason,p.created_at,p.file_mime,p.period_to,p.decided_at,
+            `SELECT p.id,p.group_id,p.user_id,p.amount,p.paid_on,p.note,p.status,p.reason,p.created_at,p.file_mime,p.period_to,p.decided_at,p.source,p.method,p.full_amount,
                     COALESCE(NULLIF(m.display_name,''),u.full_name) AS name, g.name AS group_name, m.paid_until, m.joined_at, d.full_name AS decided_by_name
                FROM cls_payments p JOIN users u ON u.id=p.user_id JOIN cls_groups g ON g.id=p.group_id
                LEFT JOIN cls_members m ON m.group_id=p.group_id AND m.user_id=p.user_id
@@ -313,7 +324,7 @@ export function registerClassBilling(app: Express) {
     const id = uuid.parse(req.params.id), me = userOf(req);
     const { group } = await needGroup(id, me);
     const userId = z.string().min(1).max(100).parse(req.params.userId);
-    const b = z.object({ promiseUntil: ymd.nullable().optional(), exempt: z.boolean().optional(), paidUntil: ymd.nullable().optional() }).parse(req.body);
+    const b = z.object({ promiseUntil: ymd.nullable().optional(), exempt: z.boolean().optional(), paidUntil: ymd.nullable().optional(), blocked: z.boolean().optional() }).parse(req.body);
     const m = (await pool.query("SELECT * FROM cls_members WHERE group_id=$1 AND user_id=$2 AND status='active'", [id, userId])).rows[0];
     if (!m) fail(404, "O‘quvchi topilmadi");
     const promise = b.promiseUntil === undefined ? m.promise_until : b.promiseUntil && endOfDay(b.promiseUntil);
@@ -321,15 +332,80 @@ export function registerClassBilling(app: Express) {
     const paid = b.paidUntil === undefined ? m.paid_until : b.paidUntil && endOfDay(b.paidUntil);
     const r = (
       await pool.query(
-        `UPDATE cls_members SET promise_until=$3, billing_exempt=COALESCE($4,billing_exempt), paid_until=$5,
+        `UPDATE cls_members SET promise_until=$3, billing_exempt=COALESCE($4,billing_exempt), paid_until=$5, billing_blocked=COALESCE($6,billing_blocked),
                 removal_due_at = CASE WHEN $3::timestamptz IS NOT NULL OR $4 IS TRUE THEN NULL ELSE removal_due_at END
-          WHERE group_id=$1 AND user_id=$2 RETURNING trial_until,paid_until,promise_until,billing_exempt,removal_due_at`,
-        [id, userId, promise || null, b.exempt ?? null, paid || null],
+          WHERE group_id=$1 AND user_id=$2 RETURNING trial_until,paid_until,promise_until,billing_exempt,billing_blocked,removal_due_at`,
+        [id, userId, promise || null, b.exempt ?? null, paid || null, b.blocked ?? null],
       )
     ).rows[0];
-    if (b.promiseUntil)
-      await notifyUsers([userId], id, { title: "To‘lov sanasi belgilandi", body: `${group.name}: to‘lovni ${fmt(promise!)}gacha qiling. Shu kungacha darslar ochiq.`, path: "tolov", ref: `promise-set-${id}-${userId}-${b.promiseUntil}`, tag: "billing" });
+    if (b.blocked === true && !m.billing_blocked)
+      await notifyUsers([userId], id, { title: "Darslar vaqtincha yopildi", body: `${group.name}: to‘lov masalasi bo‘yicha darslar yopildi. To‘lov qilib chekni yuboring yoki o‘qituvchiga yozing.`, path: "tolov", ref: `blocked-${id}-${userId}-${Date.now()}`, urgent: true, tag: "billing" });
+    else if (b.blocked === false && m.billing_blocked)
+      await notifyUsers([userId], id, { title: "Darslar yana ochildi", body: `${group.name}: o‘qituvchi darslarni ochdi.${b.promiseUntil ? ` To‘lovni ${fmt(promise!)}gacha qiling.` : ""}`, path: "tolov", ref: `unblocked-${id}-${userId}-${Date.now()}`, tag: "billing" });
+    else if (b.promiseUntil)
+      await notifyUsers([userId], id, { title: "To‘lov sanasi belgilandi", body: `${group.name}: to‘lovni ${fmt(promise!)}gacha qiling. Shu kungacha darslar ochiq, to‘lanmasa yopiladi.`, path: "tolov", ref: `promise-set-${id}-${userId}-${b.promiseUntil}`, tag: "billing" });
     return { member: r };
+  }));
+
+  /** O'quvchining to'lovlar tarixi va qo'lda kiritish uchun hisob-kitob (narx, bir dars narxi, qaysi sanadan). */
+  app.get(P + "/admin/groups/:id/members/:userId/payments", requireStaff, route(async (req) => {
+    const id = uuid.parse(req.params.id);
+    const { group } = await needGroup(id, userOf(req));
+    const userId = z.string().min(1).max(100).parse(req.params.userId);
+    const m = (await pool.query("SELECT * FROM cls_members WHERE group_id=$1 AND user_id=$2", [id, userId])).rows[0];
+    if (!m) fail(404, "O‘quvchi topilmadi");
+    const payments = (
+      await pool.query(
+        `SELECT p.id,p.amount,p.paid_on,p.note,p.status,p.reason,p.source,p.method,p.full_amount,p.period_from,p.period_to,p.created_at,p.decided_at,
+                (p.file_key IS NOT NULL) AS has_file, d.full_name AS decided_by_name
+           FROM cls_payments p LEFT JOIN users d ON d.id=p.decided_by WHERE p.group_id=$1 AND p.user_id=$2 ORDER BY p.created_at DESC LIMIT 50`,
+        [id, userId],
+      )
+    ).rows;
+    return { payments, price: group.monthly_price, perLesson: group.monthly_price ? Math.round(group.monthly_price / LESSONS_PER_MONTH) : null, lessonsPerMonth: LESSONS_PER_MONTH, expected: await expectedAmount(id, m) };
+  }));
+
+  /** Qo'lda to'lov kiritish: o'quvchi chekni saytga yubora olmagan (naqd, karta, boshqa). Darhol tasdiqlangan. */
+  app.post(P + "/admin/groups/:id/members/:userId/payments", requireStaff, route(async (req) => {
+    const id = uuid.parse(req.params.id), me = userOf(req);
+    const { group } = await needGroup(id, me);
+    if (!group.billing_enabled) fail(400, "Bu guruhda to‘lov yoqilmagan");
+    const userId = z.string().min(1).max(100).parse(req.params.userId);
+    const b = z.object({
+      amount: z.coerce.number().int().min(1000, "Summani so‘mda yozing").max(100_000_000),
+      paidOn: ymd,
+      paidUntil: ymd,
+      method: z.enum(["cash", "card", "other"]).default("card"),
+      note: z.string().trim().max(300).optional(),
+    }).parse(req.body);
+    const to = endOfDay(b.paidUntil);
+    if (to.getTime() <= Date.now()) fail(400, "«Qaysi sanagacha» bugundan keyin bo‘lishi kerak");
+    const m = (await pool.query("SELECT * FROM cls_members WHERE group_id=$1 AND user_id=$2 AND status='active'", [id, userId])).rows[0];
+    if (!m) fail(404, "O‘quvchi topilmadi");
+    const full = await expectedAmount(id, m);
+    const from = m.paid_until && new Date(m.paid_until).getTime() > Date.now() ? new Date(m.paid_until) : new Date();
+    const c = await pool.connect();
+    let pid = 0;
+    try {
+      await c.query("BEGIN");
+      pid = (
+        await c.query(
+          `INSERT INTO cls_payments(group_id,user_id,amount,paid_on,note,status,source,method,full_amount,period_from,period_to,decided_by,decided_at)
+           VALUES($1,$2,$3,$4,$5,'approved','manual',$6,$7,$8,$9,$10,now()) RETURNING id`,
+          [id, userId, b.amount, b.paidOn, b.note || null, b.method, full, from, to, me],
+        )
+      ).rows[0].id;
+      await c.query("UPDATE cls_members SET paid_until=$3, promise_until=NULL, removal_due_at=NULL, billing_blocked=false WHERE group_id=$1 AND user_id=$2", [id, userId, to]);
+      await c.query("COMMIT");
+    } catch (e) {
+      await c.query("ROLLBACK").catch(() => {});
+      throw e;
+    } finally {
+      c.release();
+    }
+    const sum = b.amount.toLocaleString("ru-RU").replace(/,/g, " ");
+    await notifyUsers([userId], id, { title: "To‘lov qabul qilindi", body: `${group.name}: ${sum} so‘m. Darslar ${fmt(to)}gacha ochiq.`, path: "tolov", ref: `pay-manual-${pid}`, tag: "billing" });
+    return { ok: true, id: Number(pid), paidUntil: to, partial: !!full && b.amount < full };
   }));
 
   /** Ogohlantirib chiqarish: tanlangan o'quvchilarga xabar, 24 soatdan keyin to'lamaganlar o'zi chiqariladi. Bekor qilish ham shu yerda. */
@@ -392,6 +468,18 @@ export async function cyclePricing(groupId: string, at = new Date()) {
   return { price, perLesson: price ? Math.round(price / LESSONS_PER_MONTH) : null, held, remaining, amount, cycleStart: start, cycleEnd: end };
 }
 
+/** To'liq to'lov summasi: birinchi to'lov kech qo'shilganda — qolgan darslar uchun, aks holda oylik narx. */
+async function expectedAmount(groupId: string, m: { paid_until?: Date | null; joined_at?: Date | null }) {
+  const g = (await pool.query("SELECT monthly_price FROM cls_groups WHERE id=$1", [groupId])).rows[0];
+  const price = g?.monthly_price ? Number(g.monthly_price) : null;
+  if (!price) return null;
+  if (!m.paid_until && m.joined_at) {
+    const cyc = await cyclePricing(groupId, new Date(m.joined_at));
+    if (cyc && cyc.held > 0 && cyc.amount) return cyc.amount;
+  }
+  return price;
+}
+
 function nextPeriod(m: { paid_until?: Date | null; joined_at?: Date | null }) {
   let from = m.paid_until ? new Date(m.paid_until) : m.joined_at ? new Date(m.joined_at) : new Date();
   if (from.getTime() < Date.now() - 7 * DAY) from = new Date();
@@ -410,7 +498,7 @@ export async function runBilling(force = false) {
   await seedBilling();
   const rows = (
     await pool.query(
-      `SELECT m.group_id,m.user_id,m.trial_until,m.paid_until,m.promise_until,m.billing_exempt,m.removal_due_at,
+      `SELECT m.group_id,m.user_id,m.trial_until,m.paid_until,m.promise_until,m.billing_exempt,m.billing_blocked,m.removal_due_at,
               COALESCE(NULLIF(m.display_name,''),u.full_name) AS name, g.name AS group_name, g.billing_enabled,g.grace_days,g.trial_days,g.monthly_price,
               EXISTS (SELECT 1 FROM cls_payments p WHERE p.group_id=m.group_id AND p.user_id=m.user_id AND p.status='pending') AS pending
          FROM cls_members m JOIN cls_groups g ON g.id=m.group_id JOIN users u ON u.id=m.user_id
@@ -474,6 +562,7 @@ export async function decidePayment(pid: number, me: string, b: { action: "appro
   // Kech qo'shilganning birinchi to'lovi uchun guruh davri (tranzaksiyadan oldin hisoblanadi).
   const pm = (await pool.query("SELECT m.joined_at, m.paid_until FROM cls_payments p JOIN cls_members m ON m.group_id=p.group_id AND m.user_id=p.user_id WHERE p.id=$1", [pid])).rows[0];
   const cyc = pm && !pm.paid_until ? await cyclePricing(head.group_id, new Date(pm.joined_at)) : null;
+  const full = pm ? await expectedAmount(head.group_id, pm) : null;
   const c = await pool.connect();
   let notice: { user: string; group: string; title: string; body: string } | null = null;
   try {
@@ -491,8 +580,8 @@ export async function decidePayment(pid: number, me: string, b: { action: "appro
       if (m && !m.paid_until && cyc && cyc.held > 0 && cyc.cycleEnd.getTime() > Date.now()) period = { from: new Date(m.joined_at), to: cyc.cycleEnd };
       const to = b.paidUntil ? endOfDay(b.paidUntil) : period.to;
       if (to.getTime() <= Date.now()) fail(400, "To‘lov sanasi bugundan keyin bo‘lishi kerak");
-      await c.query("UPDATE cls_payments SET status='approved', period_from=$2, period_to=$3, decided_by=$4, decided_at=now() WHERE id=$1", [pid, period.from, to, me]);
-      if (m) await c.query("UPDATE cls_members SET paid_until=$3, promise_until=NULL, removal_due_at=NULL WHERE group_id=$1 AND user_id=$2", [p.group_id, p.user_id, to]);
+      await c.query("UPDATE cls_payments SET status='approved', period_from=$2, period_to=$3, decided_by=$4, decided_at=now(), full_amount=$5 WHERE id=$1", [pid, period.from, to, me, full]);
+      if (m) await c.query("UPDATE cls_members SET paid_until=$3, promise_until=NULL, removal_due_at=NULL, billing_blocked=false WHERE group_id=$1 AND user_id=$2", [p.group_id, p.user_id, to]);
       notice = { user: p.user_id, group: p.group_id, title: "To‘lov tasdiqlandi", body: `Rahmat! Kurs ${fmt(to)}gacha to‘langan.` };
       until = to;
     }

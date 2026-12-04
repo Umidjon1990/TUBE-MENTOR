@@ -724,7 +724,7 @@ export function registerClassroomFlow(app: Express) {
     await needGroup(id, userOf(req), "view");
     const attempts = (await pool.query(
       `SELECT a.lesson_id, a.layout, a.answers, q.questions, l.title FROM cls_attempts a JOIN cls_quizzes q ON q.lesson_id=a.lesson_id JOIN cls_lessons l ON l.id=a.lesson_id
-        WHERE a.group_id=$1 AND a.submitted_at IS NOT NULL
+        WHERE a.group_id=$1 AND a.submitted_at IS NOT NULL AND NOT a.practice
        UNION ALL
        SELECT a.lesson_id, a.layout, a.answers, q.questions, l.title FROM cls_quick_attempts a JOIN cls_quick_quizzes q ON q.lesson_id=a.lesson_id JOIN cls_lessons l ON l.id=a.lesson_id
         WHERE a.group_id=$1 AND a.submitted_at IS NOT NULL`,

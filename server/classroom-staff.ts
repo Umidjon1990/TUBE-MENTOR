@@ -371,7 +371,7 @@ export function registerClassStaff(app: Express) {
       const quiz = (
         await pool.query(
           `SELECT l.title, l.position, max(a.effective_percent)::int AS best, count(*)::int AS attempts
-             FROM cls_attempts a JOIN cls_lessons l ON l.id=a.lesson_id WHERE a.group_id=$1 AND a.user_id=$2 AND a.submitted_at IS NOT NULL
+             FROM cls_attempts a JOIN cls_lessons l ON l.id=a.lesson_id WHERE a.group_id=$1 AND a.user_id=$2 AND a.submitted_at IS NOT NULL AND NOT a.practice
             GROUP BY l.id, l.title, l.position ORDER BY l.position`,
           [gid, sid],
         )
@@ -536,6 +536,26 @@ export function registerClassStaff(app: Express) {
   }));
 
   /** Bir nechta yozuvni birdaniga tasdiqlash: har biriga ball (berilmasa — taklif), ixtiyoriy izoh. */
+  /* ---------- Dars testlarini mashq uchun qayta ochish (urinishlari tugaganlarga; natija hisobga olinmaydi) ---------- */
+  app.put(P + "/admin/groups/:id/lessons/:lessonId/practice", requireStaff, route(async (req) => {
+    const id = uuid.parse(req.params.id), lessonId = uuid.parse(req.params.lessonId), me = userOf(req);
+    const { group } = await needGroup(id, me);
+    const b = z.object({ until: z.string().datetime({ offset: true }).nullable() }).parse(req.body);
+    if (!(await pool.query("SELECT 1 FROM cls_lessons WHERE id=$1 AND course_id=$2", [lessonId, group.course_id])).rowCount) fail(404, "Dars topilmadi");
+    if (!b.until) {
+      await pool.query("DELETE FROM cls_practice_grants WHERE group_id=$1 AND lesson_id=$2", [id, lessonId]);
+      return { open: false, until: null };
+    }
+    const until = new Date(b.until);
+    if (until.getTime() <= Date.now()) fail(400, "Muddat kelajakda bo‘lishi kerak");
+    await pool.query(
+      `INSERT INTO cls_practice_grants(group_id,lesson_id,until,created_by) VALUES($1,$2,$3,$4)
+       ON CONFLICT(group_id,lesson_id) DO UPDATE SET until=EXCLUDED.until, created_by=EXCLUDED.created_by, created_at=now()`,
+      [id, lessonId, until, me],
+    );
+    return { open: true, until };
+  }));
+
   /* ---------- Qo'lda baholash: og'zaki vazifa sayt orqali emas (masalan, Telegram'da) qabul qilinganda ---------- */
   app.get(P + "/staff/manual-grade", requireStaff, route(async (req) => {
     const q = z.object({ groupId: uuid, userId: z.string().min(1).max(64), lessonId: uuid.optional() }).parse(req.query);

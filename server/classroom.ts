@@ -879,7 +879,7 @@ export function registerClassroom(app: Express) {
     const keys = await courseSections(id);
     const mine = board.find((r: any) => r.user_id === uid) || null;
     const all = teacher || group.leaderboard_mode === "all";
-    const row = (r: any, points: number, rank: number) => ({ rank, name: r.name, points, done: r.done, penalties: r.penalties, me: r.user_id === uid });
+    const row = (r: any, points: number, rank: number) => ({ rank, userId: r.user_id, name: r.name, points, done: r.done, penalties: r.penalties, me: r.user_id === uid });
     // Har bo'lim bo'yicha alohida reyting (o'z o'rni doim ko'rinadi, ro'yxat top 10 yoki hammasi — guruh sozlamasiga ko'ra).
     const sectionBoards = keys.map((k) => {
       const label = SECTIONS.find((x) => x.key === k)!.label;

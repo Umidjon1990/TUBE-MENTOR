@@ -470,6 +470,21 @@ export function registerClassTasks(app: Express) {
       sampled: b.sampled ?? null,
     });
   }));
+  /** Faylni Range (206) qo'llab-quvvatlagan holda yuborish: brauzer audio/videoni bo'laklab yuklaydi va istalgan joyga o'tadi. */
+  const sendRange = (req: Request, res: any, data: Buffer) => {
+    const size = data.length;
+    res.set("Accept-Ranges", "bytes");
+    const m = /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range || ""));
+    if (m && (m[1] || m[2])) {
+      const start = m[1] ? Number(m[1]) : Math.max(0, size - Number(m[2]));
+      const end = m[1] && m[2] ? Math.min(Number(m[2]), size - 1) : size - 1;
+      if (start >= size || start > end) return res.status(416).set("Content-Range", `bytes */${size}`).end();
+      res.status(206).set({ "Content-Range": `bytes ${start}-${end}/${size}`, "Content-Length": String(end - start + 1) });
+      return res.end(data.subarray(start, end + 1));
+    }
+    res.set("Content-Length", String(size));
+    res.end(data);
+  };
   const sendFile = (kind: "audio" | "snap") => async (req: Request, res: any, next: any) => {
     try {
       const id = uuid.parse(req.params.id), me = userOf(req);
@@ -481,8 +496,8 @@ export function registerClassTasks(app: Express) {
       const key = kind === "audio" ? s.audio_key : n < s.snapshots ? `class/snap/${s.group_id}/${s.id}-${n}.jpg` : null;
       const file = key ? await classStore().get(key) : null;
       if (!file) return res.status(404).json({ message: "Fayl topilmadi" });
-      res.set({ "Content-Type": kind === "audio" ? s.audio_mime || file.mime : "image/jpeg", "Cache-Control": "private, max-age=3600", "Content-Length": String(file.data.length) });
-      res.end(file.data);
+      res.set({ "Content-Type": kind === "audio" ? s.audio_mime || file.mime : "image/jpeg", "Cache-Control": "private, max-age=3600" });
+      sendRange(req, res, file.data);
     } catch (error) {
       if (error instanceof ClassError) return res.status(error.status).json({ message: error.message });
       next(error);
@@ -508,22 +523,8 @@ export function registerClassTasks(app: Express) {
       const s = await videoAccess(req);
       const file = await classStore().get(s.video_key);
       if (!file) return res.status(404).json({ message: "Fayl topilmadi" });
-      // Range qo'llab-quvvatlanadi: brauzer videoni bo'laklab yuklaydi va istalgan joyga o'tadi.
-      const size = file.data.length;
-      res.set({ "Content-Type": s.video_mime || file.mime, "Cache-Control": "private, max-age=3600", "Accept-Ranges": "bytes" });
-      const m = /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range || ""));
-      if (m && (m[1] || m[2])) {
-        let start = m[1] ? Number(m[1]) : Math.max(0, size - Number(m[2]));
-        let end = m[1] && m[2] ? Math.min(Number(m[2]), size - 1) : size - 1;
-        if (start >= size || start > end) {
-          res.status(416).set("Content-Range", `bytes */${size}`);
-          return res.end();
-        }
-        res.status(206).set({ "Content-Range": `bytes ${start}-${end}/${size}`, "Content-Length": String(end - start + 1) });
-        return res.end(file.data.subarray(start, end + 1));
-      }
-      res.set("Content-Length", String(size));
-      res.end(file.data);
+      res.set({ "Content-Type": s.video_mime || file.mime, "Cache-Control": "private, max-age=3600" });
+      sendRange(req, res, file.data);
     } catch (error) {
       if (error instanceof ClassError) return res.status(error.status).json({ message: error.message });
       next(error);

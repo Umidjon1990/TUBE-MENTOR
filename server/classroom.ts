@@ -826,13 +826,18 @@ export function registerClassroom(app: Express) {
     const open = (await pool.query("SELECT * FROM cls_attempts WHERE group_id=$1 AND lesson_id=$2 AND user_id=$3 AND submitted_at IS NULL ORDER BY started_at DESC LIMIT 1", [id, lessonId, uid])).rows[0];
     if (open) return { attemptId: open.id, questions: present(quiz.questions, open.layout), timeLimitMinutes: quiz.time_limit_minutes, startedAt: open.started_at };
     // Testdan o'tgan o'quvchi mustahkamlash uchun cheklovsiz qayta ishlay oladi (eng yaxshi natija saqlanadi).
-    if (!teacher && !state.passed && state.attempts >= quiz.max_attempts && !(await isTestUser(uid))) fail(409, "Urinishlar soni tugadi");
+    // Urinishlar tugagan, lekin o'qituvchi mashq uchun qayta ochgan — urinish «mashq» (baho/reytingga qo'shilmaydi).
+    let practice = false;
+    if (!teacher && !state.passed && state.attempts >= quiz.max_attempts && !(await isTestUser(uid))) {
+      if (!(await practiceOpen(id, lessonId))) fail(409, "Urinishlar soni tugadi");
+      practice = true;
+    }
     const layout = makeLayout(quiz.questions);
     const a = (await pool.query(
-      "INSERT INTO cls_attempts(group_id,lesson_id,user_id,layout,max_score) VALUES($1,$2,$3,$4,$5) RETURNING id,started_at",
-      [id, lessonId, uid, JSON.stringify(layout), layout.length],
+      "INSERT INTO cls_attempts(group_id,lesson_id,user_id,layout,max_score,practice) VALUES($1,$2,$3,$4,$5,$6) RETURNING id,started_at",
+      [id, lessonId, uid, JSON.stringify(layout), layout.length, practice],
     )).rows[0];
-    return { attemptId: a.id, questions: present(quiz.questions, layout), timeLimitMinutes: quiz.time_limit_minutes, startedAt: a.started_at };
+    return { attemptId: a.id, questions: present(quiz.questions, layout), timeLimitMinutes: quiz.time_limit_minutes, startedAt: a.started_at, practice };
   }));
   app.post(P + "/attempts/:id/submit", requireAuth, route(async (req) => {
     const id = uuid.parse(req.params.id), uid = userOf(req);
@@ -847,8 +852,14 @@ export function registerClassroom(app: Express) {
       const percent = Math.round((g.score / Math.max(1, g.max)) * 100);
       const late = !!a.due_at && new Date(a.due_at).getTime() < Date.now();
       const effective = late ? Math.round(percent * (1 - a.late_penalty / 100)) : percent;
-      await c.query("UPDATE cls_attempts SET answers=$2,score=$3,percent=$4,effective_percent=$5,late=$6,submitted_at=now() WHERE id=$1", [id, JSON.stringify(answers), g.score, percent, effective, late]);
       const pass = (await c.query("SELECT pass_percent FROM cls_lessons WHERE id=$1", [a.lesson_id])).rows[0].pass_percent;
+      if (a.practice) {
+        // Mashq: natija ko'rsatiladi, lekin hisobga olinmaydi (percent bo'sh — eng yaxshi natija va reytingga kirmaydi).
+        await c.query("UPDATE cls_attempts SET answers=$2,score=$3,practice_percent=$4,late=true,submitted_at=now() WHERE id=$1", [id, JSON.stringify(answers), g.score, percent]);
+        await c.query("COMMIT");
+        return { score: g.score, max: g.max, percent, effectivePercent: percent, late: false, passed: percent >= pass, passPercent: pass, review: g.review, practice: true };
+      }
+      await c.query("UPDATE cls_attempts SET answers=$2,score=$3,percent=$4,effective_percent=$5,late=$6,submitted_at=now() WHERE id=$1", [id, JSON.stringify(answers), g.score, percent, effective, late]);
       await c.query("COMMIT");
       // To'g'ri javoblar faqat muddat tugagach yoki test o'tilgandan keyin ko'rsatiladi (ko'chirishga qarshi).
       const reveal = effective >= pass || !a.due_at || new Date(a.due_at).getTime() < Date.now();
@@ -925,4 +936,9 @@ export async function notifyUsers(userIds: string[], groupId: string, notice: Cl
   } catch {
     console.error("Class notification failed");
   }
+}
+
+/** O'qituvchi shu dars testlarini mashq uchun qayta ochganmi (muddat hali tugamagan). */
+export async function practiceOpen(groupId: string, lessonId: string) {
+  return !!(await pool.query("SELECT 1 FROM cls_practice_grants WHERE group_id=$1 AND lesson_id=$2 AND until > now()", [groupId, lessonId])).rowCount;
 }

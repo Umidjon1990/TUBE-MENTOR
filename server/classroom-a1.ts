@@ -18,7 +18,7 @@ import { pool } from "./db";
 import { hashPassword, requireAuth } from "./auth";
 import { platformKeyMatches } from "./platform-bridge";
 import { classStore } from "./class-storage";
-import { ClassError, PREVIEW_OK, answersSchema, grade, inviteCode, isGuest, isTestUser, lessonStates, makeLayout, membership, needCourse, present, questionSchema, requireStaff, route, uuid } from "./classroom";
+import { ClassError, PREVIEW_OK, answersSchema, grade, inviteCode, isGuest, isTestUser, lessonStates, makeLayout, membership, needCourse, practiceOpen, present, questionSchema, requireStaff, route, uuid } from "./classroom";
 import { mainGate } from "./classroom-flow";
 
 const P = "/api/platform/class";
@@ -436,15 +436,20 @@ export function registerClassroomA1(app: Express) {
     if (open) return { attemptId: open.id, title: part.title, kind: part.kind, questions: present(open.layout.q, open.layout.l), startedAt: open.started_at, ...timing(open.layout.q, open.layout.l) };
     const used = (await pool.query("SELECT count(*)::int AS n FROM cls_part_attempts WHERE part_id=$1 AND group_id=$2 AND user_id=$3 AND submitted_at IS NOT NULL", [part.id, groupId, uid])).rows[0].n;
     const passed = (await pool.query("SELECT max(percent) AS p FROM cls_part_attempts WHERE part_id=$1 AND group_id=$2 AND user_id=$3 AND submitted_at IS NOT NULL", [part.id, groupId, uid])).rows[0].p >= part.pass_percent;
-    if (!teacher && !test && !passed && used >= part.max_attempts) fail(409, "Urinishlar soni tugadi. O‘qituvchingizga yozing");
+    let practice = false;
+    if (!teacher && !test && !passed && used >= part.max_attempts) {
+      // O'qituvchi mashq uchun qayta ochgan bo'lsa — urinish «mashq» (baho/reytingga qo'shilmaydi).
+      if (!(await practiceOpen(groupId, part.lesson_id))) fail(409, "Urinishlar soni tugadi. O‘qituvchingizga yozing");
+      practice = true;
+    }
     const questions = part.kind === "vocab" ? vocabExam(part.data) : part.data.questions;
     // Tinglashda savollar tartibi saqlanadi (audio tartibida), faqat variantlar aralashtiriladi.
     const layout = part.kind === "listening" ? makeLayout(questions).sort((x, y) => x.q - y.q) : makeLayout(questions);
     const a = (await pool.query(
-      "INSERT INTO cls_part_attempts(part_id,group_id,user_id,layout,max_score) VALUES($1,$2,$3,$4,$5) RETURNING id,started_at",
-      [part.id, groupId, uid, JSON.stringify({ q: questions, l: layout }), layout.length],
+      "INSERT INTO cls_part_attempts(part_id,group_id,user_id,layout,max_score,practice) VALUES($1,$2,$3,$4,$5,$6) RETURNING id,started_at",
+      [part.id, groupId, uid, JSON.stringify({ q: questions, l: layout }), layout.length, practice],
     )).rows[0];
-    return { attemptId: a.id, title: part.title, kind: part.kind, questions: present(questions, layout), startedAt: a.started_at, ...timing(questions, layout) };
+    return { attemptId: a.id, title: part.title, kind: part.kind, questions: present(questions, layout), startedAt: a.started_at, practice, ...timing(questions, layout) };
   }));
   app.post(P + "/part-attempts/:id/submit", requireAuth, route(async (req) => {
     const id = uuid.parse(req.params.id), uid = userOf(req);
@@ -457,9 +462,12 @@ export function registerClassroomA1(app: Express) {
     const overtime = limit !== null && Date.now() - new Date(a.started_at).getTime() > limit;
     const g = grade(a.layout.q, a.layout.l, a.layout.l.map((_: unknown, i: number) => (overtime ? null : answers[i] ?? null)));
     const percent = Math.round((g.score / Math.max(1, g.max)) * 100);
-    const r = await pool.query("UPDATE cls_part_attempts SET answers=$2,score=$3,percent=$4,submitted_at=now() WHERE id=$1 AND submitted_at IS NULL", [id, JSON.stringify(answers), g.score, percent]);
+    // Mashq urinishi: natija ko'rsatiladi, lekin percent bo'sh — eng yaxshi natija va reytingga kirmaydi.
+    const r = a.practice
+      ? await pool.query("UPDATE cls_part_attempts SET answers=$2,score=$3,practice_percent=$4,submitted_at=now() WHERE id=$1 AND submitted_at IS NULL", [id, JSON.stringify(answers), g.score, percent])
+      : await pool.query("UPDATE cls_part_attempts SET answers=$2,score=$3,percent=$4,submitted_at=now() WHERE id=$1 AND submitted_at IS NULL", [id, JSON.stringify(answers), g.score, percent]);
     if (!r.rowCount) fail(409, "Bu urinish allaqachon yuborilgan");
-    return { score: g.score, max: g.max, percent, passed: percent >= a.pass_percent, passPercent: a.pass_percent, review: g.review, overtime };
+    return { score: g.score, max: g.max, percent, passed: percent >= a.pass_percent, passPercent: a.pass_percent, review: g.review, overtime, practice: !!a.practice };
   }));
 
   // Ovoz: faqat bazadagi matnlar uchun (ixtiyoriy matn qabul qilinmaydi).

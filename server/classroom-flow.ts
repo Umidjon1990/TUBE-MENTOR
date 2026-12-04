@@ -632,6 +632,85 @@ export function registerClassroomFlow(app: Express) {
     return { lessons, lesson, rows, ranking, sections: SECTIONS.filter((x) => keys.includes(x.key)) };
   }));
 
+  // Topshirish statistikasi: tanlangan dars (tartib raqami bo'yicha — har guruhning o'z kursidagi shu dars) bo'yicha
+  // har o'quvchi to'liq / chala / urinib ko'rib yubormagan / umuman topshirmagan; eng yaxshi natijalar. groupId=all — barcha guruhlarim.
+  app.get(P + "/admin/submission-stats", requireStaff, route(async (req) => {
+    const me = userOf(req);
+    const { myGroups } = await import("./classroom-staff");
+    const mine = (await myGroups(me)).map((g) => g.id);
+    const students = mine.length
+      ? (await pool.query("SELECT id, name, course_id FROM cls_groups WHERE id = ANY($1::uuid[]) AND audience='students' ORDER BY name", [mine])).rows
+      : [];
+    const want = typeof req.query.groupId === "string" && req.query.groupId !== "all" ? uuid.parse(req.query.groupId) : null;
+    const groups = want ? students.filter((g: any) => g.id === want) : students;
+    if (want && !groups.length) throw new ClassError(404, "Guruh topilmadi");
+    // Darslar ro'yxati (tartib raqami bo'yicha) — tanlangan guruh(lar) kurslaridan.
+    const lessonRows = groups.length
+      ? (await pool.query("SELECT id, course_id, position, title FROM cls_lessons WHERE course_id = ANY($1::uuid[]) ORDER BY position", [[...new Set(groups.map((g: any) => g.course_id))]])).rows
+      : [];
+    const positions = [...new Set(lessonRows.map((l: any) => l.position as number))].sort((a, b) => a - b);
+    const out: any[] = [];
+    let picked = Number(req.query.position) || 0;
+    // Har guruhning dars holati (ochilganmi) — o'qituvchi ko'rinishida.
+    const opened = new Map<string, Set<number>>();
+    for (const g of groups) {
+      const st = await lessonStates(g.id, me, true);
+      opened.set(g.id, new Set(st.filter((x) => x.opens_at !== null && new Date(x.opens_at).getTime() <= Date.now()).map((x) => x.position)));
+    }
+    if (!picked) {
+      // Sukut: hamma guruhda ochilgan eng oxirgi dars.
+      const common = positions.filter((p) => groups.some((g: any) => opened.get(g.id)?.has(p)));
+      picked = common.length ? common[common.length - 1] : positions[0] || 1;
+    }
+    for (const g of groups) {
+      const lesson = lessonRows.find((l: any) => l.course_id === g.course_id && l.position === picked);
+      if (!lesson) {
+        out.push({ id: g.id, name: g.name, lesson: null, rows: [] });
+        continue;
+      }
+      const members = (await pool.query(
+        `SELECT m.user_id, COALESCE(NULLIF(m.display_name,''),u.full_name) AS name, COALESCE(m.phone,u.phone) AS phone
+           FROM cls_members m JOIN users u ON u.id=m.user_id WHERE m.group_id=$1 AND m.status='active' AND NOT COALESCE(u.is_test,false) ORDER BY name`,
+        [g.id],
+      )).rows;
+      const hasQuiz = !!(await pool.query("SELECT 1 FROM cls_quizzes WHERE lesson_id=$1", [lesson.id])).rowCount;
+      const tried = new Set((await pool.query(
+        `SELECT user_id FROM cls_attempts WHERE group_id=$1 AND lesson_id=$2
+         UNION SELECT user_id FROM cls_quick_attempts WHERE group_id=$1 AND lesson_id=$2
+         UNION SELECT a.user_id FROM cls_part_attempts a JOIN cls_parts p ON p.id=a.part_id WHERE a.group_id=$1 AND p.lesson_id=$2
+         UNION SELECT s.user_id FROM cls_submissions s JOIN cls_tasks t ON t.id=s.task_id WHERE s.group_id=$1 AND t.lesson_id=$2`,
+        [g.id, lesson.id],
+      )).rows.map((r: any) => r.user_id));
+      const rows = [];
+      for (const m of members) {
+        const flow = await lessonFlow(g.id, m.user_id, false);
+        const l = flow.find((x) => x.id === lesson.id);
+        if (!l) continue;
+        const step = (k: string) => (l.steps as any[]).find((x) => x.key === k) || null;
+        const quick = step("quick"), main = step("main");
+        const parts = main?.parts || { total: 0, done: 0 }, tasks = main?.tasks || { total: 0, done: 0 };
+        const total = (quick ? 1 : 0) + (hasQuiz ? 1 : 0) + parts.total + tasks.total;
+        const done = (quick && quick.percent !== null ? 1 : 0) + (hasQuiz && main?.best !== null && main?.best !== undefined ? 1 : 0) + parts.done + tasks.done;
+        const scores = [quick?.percent, hasQuiz ? main?.best : null].filter((v) => typeof v === "number") as number[];
+        const status = total > 0 && done >= total ? "full" : done > 0 ? "partial" : tried.has(m.user_id) ? "tried" : "none";
+        rows.push({
+          userId: m.user_id, name: m.name, phone: m.phone, status, done, total,
+          quick: quick ? quick.percent : undefined, test: hasQuiz ? main?.best ?? null : undefined,
+          parts: parts.total ? parts : undefined, tasks: tasks.total ? tasks : undefined,
+          score: scores.length ? Math.round(scores.reduce((a, b) => a + b, 0) / scores.length) : null,
+          overdue: (l.steps as any[]).some((x) => x.state === "overdue"),
+        });
+      }
+      out.push({ id: g.id, name: g.name, lesson: { id: lesson.id, position: lesson.position, title: lesson.title, opened: opened.get(g.id)?.has(lesson.position) || false }, rows });
+    }
+    const lessons = positions.map((p) => ({
+      position: p,
+      titles: groups.map((g: any) => lessonRows.find((l: any) => l.course_id === g.course_id && l.position === p)?.title).filter(Boolean),
+      opened: groups.some((g: any) => opened.get(g.id)?.has(p)),
+    }));
+    return { position: picked, lessons, groups: out, allGroups: students.map((g: any) => ({ id: g.id, name: g.name })) };
+  }));
+
   // Mavzu bo'yicha xatolar: guruhning yarmidan ko'pi xato qilgan mavzular — qayta tushuntirish kerak.
   app.get(P + "/admin/groups/:id/topics", requireStaff, route(async (req) => {
     const id = uuid.parse(req.params.id);

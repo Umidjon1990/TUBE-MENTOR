@@ -3529,3 +3529,32 @@ test("mashq uchun qayta ochish: urinishlari tugaganlar qayta ishlaydi, natija hi
   await call(`/admin/groups/${group.id}/lessons/${l1.id}/practice`, { until: null }, T.h, "PUT");
   assert.equal((await call(`/groups/${group.id}/lessons/${l1.id}/attempts`, {}, S.h)).status, 409);
 });
+
+test("tayyor izohlar: hamma o'qituvchilar uchun umumiy, o'zgartirish — admin yoki muallif", async () => {
+  const { hashPassword } = await import("../server/auth");
+  const mk = async (username: string, role = "student") => {
+    const pass = randomBytes(24).toString("hex");
+    await pool.query("INSERT INTO users(full_name,username,password_hash,email_verified,role) VALUES($1,$1,$2,true,$3)", [username, hashPassword(pass), role]);
+    const login = await (await post("/api/platform/auth/password", { username, password: pass })).json();
+    return { h: { "x-platform-session": login.token }, id: (await pool.query("SELECT id FROM users WHERE username=$1", [username])).rows[0].id };
+  };
+  const call = (path: string, body: unknown, extra: Record<string, string>, method = "POST") =>
+    fetch(base + "/api/platform/class" + path, { method, headers: { ...headers, ...extra }, ...(method === "GET" ? {} : { body: JSON.stringify(body) }) });
+  const A = await mk("cp_admin", "admin"), T1 = await mk("cp_t1"), T2 = await mk("cp_t2"), S = await mk("cp_st");
+  await pool.query("INSERT INTO cls_staff(user_id,role) VALUES($1,'teacher'),($2,'teacher')", [T1.id, T2.id]);
+  const list = await (await call("/staff/comment-presets", null, T1.h, "GET")).json();
+  assert.ok(list.presets.length >= 25, "boshlang'ich izohlar bor");
+  assert.ok(list.presets.some((p: any) => p.auto === "pauses" && /pauzalar ko‘p/.test(p.body)));
+  assert.equal((await call("/staff/comment-presets", null, S.h, "GET")).status, 403);
+  const add = await call("/staff/comment-presets", { category: "Talaffuz", body: "«ث» harfini tishlar orasidan chiqaring." }, T1.h);
+  const addText = await add.text();
+  assert.equal(add.status, 200, addText);
+  const mine = JSON.parse(addText).preset;
+  assert.equal((await call("/staff/comment-presets", { category: "Talaffuz", body: "«ث» harfini tishlar orasidan chiqaring." }, T2.h)).status, 409);
+  assert.ok((await (await call("/staff/comment-presets", null, T2.h, "GET")).json()).presets.some((p: any) => p.id === mine.id), "boshqa o'qituvchi ham ko'radi");
+  assert.equal((await call(`/staff/comment-presets/${mine.id}`, { category: "Talaffuz", body: "o'zgardi" }, T2.h, "PUT")).status, 403);
+  const sys = list.presets[0];
+  assert.equal((await call(`/staff/comment-presets/${sys.id}`, {}, T1.h, "DELETE")).status, 403, "tizim izohini faqat admin o'zgartiradi");
+  assert.equal((await call(`/staff/comment-presets/${mine.id}`, { category: "Talaffuz", body: "«ث» — tishlar orasidan", mode: "recite" }, T1.h, "PUT")).status, 200);
+  assert.equal((await call(`/staff/comment-presets/${mine.id}`, {}, A.h, "DELETE")).status, 200);
+});

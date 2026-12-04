@@ -3388,3 +3388,42 @@ test("Telegram bot: admin menyusi, chekni rasm bilan tasdiqlash/rad etish, og'za
     for (const k of ["TELEGRAM_BOT_TOKEN", "TELEGRAM_WEBHOOK_SECRET", "APP_URL", "TELEGRAM_ADMIN_IDS"]) env[k] === undefined ? delete process.env[k] : (process.env[k] = env[k]);
   }
 });
+
+test("topshirish statistikasi: to'liq / chala / urinib ko'rgan / topshirmagan, guruhlar bo'yicha", async () => {
+  const { hashPassword } = await import("../server/auth");
+  const mk = async (username: string, role = "student") => {
+    const pass = randomBytes(24).toString("hex");
+    await pool.query("INSERT INTO users(full_name,username,password_hash,email_verified,role) VALUES($1,$1,$2,true,$3)", [username, hashPassword(pass), role]);
+    const login = await (await post("/api/platform/auth/password", { username, password: pass })).json();
+    return { h: { "x-platform-session": login.token }, id: (await pool.query("SELECT id FROM users WHERE username=$1", [username])).rows[0].id };
+  };
+  const call = (path: string, body: unknown, extra: Record<string, string>, method = "POST") =>
+    fetch(base + "/api/platform/class" + path, { method, headers: { ...headers, ...extra }, body: JSON.stringify(body) });
+  const T = await mk("ss_admin", "admin");
+  const course = (await (await call("/admin/courses", { title: "Stat kurs" }, T.h)).json()).course;
+  const lesson = (await (await call(`/admin/courses/${course.id}/lessons`, { title: "1-dars" }, T.h)).json()).lesson;
+  const t1 = (await (await call(`/admin/lessons/${lesson.id}/tasks`, { title: "Yodlash 1", textAr: "بسم الله", maxSeconds: 60, maxScore: 10 }, T.h)).json()).task;
+  const t2 = (await (await call(`/admin/lessons/${lesson.id}/tasks`, { title: "Yodlash 2", textAr: "الحمد لله", maxSeconds: 60, maxScore: 10 }, T.h)).json()).task;
+  const group = (await (await call("/admin/groups", { courseId: course.id, name: "Stat guruh" }, T.h)).json()).group;
+  await call(`/admin/groups/${group.id}`, { autoApprove: true }, T.h, "PATCH");
+  const S = [];
+  for (let i = 0; i < 4; i++) {
+    const u = await mk("ss_st" + i);
+    assert.equal((await call(`/invite/${group.invite_code}/join`, { phone: "+99890555000" + i, name: "O'quvchi " + i, agreement: await agreement() }, u.h)).status, 200);
+    S.push(u);
+  }
+  await pool.query(
+    "INSERT INTO cls_submissions(task_id,group_id,user_id,status) VALUES($1,$3,$4,'graded'),($2,$3,$4,'submitted'),($1,$3,$5,'submitted'),($1,$3,$6,'returned')",
+    [t1.id, t2.id, group.id, S[0].id, S[1].id, S[2].id],
+  );
+  const r = await call(`/admin/submission-stats?groupId=${group.id}&position=1`, undefined as any, T.h, "GET");
+  const d = await r.json();
+  assert.equal(r.status, 200, JSON.stringify(d));
+  const g = d.groups[0];
+  const st = Object.fromEntries(g.rows.map((x: any) => [x.name, [x.status, x.done, x.total]]));
+  assert.deepEqual(st, { "O'quvchi 0": ["full", 2, 2], "O'quvchi 1": ["partial", 1, 2], "O'quvchi 2": ["tried", 0, 2], "O'quvchi 3": ["none", 0, 2] });
+  assert.equal(g.lesson.position, 1);
+  const all = await (await call(`/admin/submission-stats?groupId=all&position=1`, undefined as any, T.h, "GET")).json();
+  assert.ok(all.groups.some((x: any) => x.id === group.id));
+  assert.ok(all.allGroups.length >= 1);
+});

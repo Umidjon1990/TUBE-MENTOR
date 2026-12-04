@@ -3427,3 +3427,34 @@ test("topshirish statistikasi: to'liq / chala / urinib ko'rgan / topshirmagan, g
   assert.ok(all.groups.some((x: any) => x.id === group.id));
   assert.ok(all.allGroups.length >= 1);
 });
+
+test("og'zaki vazifa universal qabul: yuz nazorati ishlamagan / video yozilmagan telefon — ovoz qabul qilinadi", async () => {
+  const { hashPassword } = await import("../server/auth");
+  const mk = async (username: string, role = "student") => {
+    const pass = randomBytes(24).toString("hex");
+    await pool.query("INSERT INTO users(full_name,username,password_hash,email_verified,role) VALUES($1,$1,$2,true,$3)", [username, hashPassword(pass), role]);
+    const login = await (await post("/api/platform/auth/password", { username, password: pass })).json();
+    return { h: { "x-platform-session": login.token }, id: (await pool.query("SELECT id FROM users WHERE username=$1", [username])).rows[0].id };
+  };
+  const call = (path: string, body: unknown, extra: Record<string, string>, method = "POST") =>
+    fetch(base + "/api/platform/class" + path, { method, headers: { ...headers, ...extra }, body: JSON.stringify(body) });
+  const T = await mk("uv_admin", "admin"), S = await mk("uv_st"), S2 = await mk("uv_st2");
+  const course = (await (await call("/admin/courses", { title: "Universal kurs" }, T.h)).json()).course;
+  const lesson = (await (await call(`/admin/courses/${course.id}/lessons`, { title: "1-dars" }, T.h)).json()).lesson;
+  const task = (await (await call(`/admin/lessons/${lesson.id}/tasks`, { title: "Video yodlash", textAr: "بسم الله", maxSeconds: 60, maxScore: 10, video: true, proctor: "required" }, T.h)).json()).task;
+  const group = (await (await call("/admin/groups", { courseId: course.id, name: "Universal guruh" }, T.h)).json()).group;
+  await call(`/admin/groups/${group.id}`, { autoApprove: true }, T.h, "PATCH");
+  for (const [u, ph] of [[S, "+998907771101"], [S2, "+998907771102"]] as const)
+    assert.equal((await call(`/invite/${group.invite_code}/join`, { phone: ph, name: "Bek", agreement: await agreement() }, u.h)).status, 200);
+  await pool.query("UPDATE users SET is_test=true WHERE id = ANY($1::varchar[])", [[S.id, S2.id]]);
+  const webm = Buffer.concat([Buffer.from([0x1a, 0x45, 0xdf, 0xa3]), randomBytes(400)]).toString("base64");
+  const failed = { enabled: false, supported: false, duration: 10, awaySeconds: 0, noFaceSeconds: 0, multiSeconds: 0, events: [] };
+  // Yuz nazorati ishlamadi va video yozilmadi — ovoz qabul qilinadi.
+  const r1 = await call(`/groups/${group.id}/tasks/${task.id}/submit`, { audio: webm, mime: "audio/webm", seconds: 10, proctor: failed }, S.h);
+  assert.equal(r1.status, 200, await r1.text());
+  // Video tanilmadi (buzilgan) — tashlab yuboriladi, ovoz qabul qilinadi.
+  const r2 = await call(`/groups/${group.id}/tasks/${task.id}/submit`, { audio: webm, mime: "audio/webm", seconds: 10, proctor: failed, video: randomBytes(500).toString("base64") }, S2.h);
+  assert.equal(r2.status, 200, await r2.text());
+  const rows = (await pool.query("SELECT status, video_key FROM cls_submissions WHERE task_id=$1 ORDER BY created_at", [task.id])).rows;
+  assert.deepEqual(rows.map((r: any) => [r.status, r.video_key]), [["submitted", null], ["submitted", null]]);
+});

@@ -506,7 +506,7 @@ export function registerClassStaff(app: Express) {
     const rows = (
       await pool.query(
         `SELECT s.id, s.group_id, g.name AS group_name, s.user_id, COALESCE(NULLIF(m.display_name,''),u.full_name) AS name, s.audio_seconds, s.ai_percent, s.ai_judge,
-                s.final_percent, s.suggested_score, s.pauses, s.proctor, s.score, s.comment, s.status, s.late, s.created_at, s.graded_at, s.flagged, (s.sampled IS NOT NULL) AS sampled,
+                s.final_percent, s.suggested_score, s.pauses, s.proctor, s.score, s.comment, s.status, s.late, s.created_at, s.graded_at, s.flagged, (s.sampled IS NOT NULL) AS sampled, s.source,
                 (s.video_key IS NOT NULL AND s.video_deleted_at IS NULL) AS video, (s.video_deleted_at IS NOT NULL) AS video_expired,
                 t.id AS task_id, t.title, t.text_ar, t.prompt_ar, t.mode, t.max_score, t.pass_percent, l.id AS lesson_id, l.title AS lesson_title, l.position AS lesson_position
            FROM cls_submissions s JOIN cls_tasks t ON t.id=s.task_id JOIN cls_lessons l ON l.id=t.lesson_id JOIN cls_groups g ON g.id=s.group_id
@@ -536,6 +536,33 @@ export function registerClassStaff(app: Express) {
   }));
 
   /** Bir nechta yozuvni birdaniga tasdiqlash: har biriga ball (berilmasa — taklif), ixtiyoriy izoh. */
+  /* ---------- Qo'lda baholash: og'zaki vazifa sayt orqali emas (masalan, Telegram'da) qabul qilinganda ---------- */
+  app.get(P + "/staff/manual-grade", requireStaff, route(async (req) => {
+    const q = z.object({ groupId: uuid, userId: z.string().min(1).max(64), lessonId: uuid.optional() }).parse(req.query);
+    const { group } = await needGroup(q.groupId, userOf(req), "view");
+    const m = (await pool.query("SELECT COALESCE(NULLIF(m.display_name,''),u.full_name) AS name FROM cls_members m JOIN users u ON u.id=m.user_id WHERE m.group_id=$1 AND m.user_id=$2", [q.groupId, q.userId])).rows[0] || fail(404, "O‘quvchi bu guruhda emas");
+    const tasks = (
+      await pool.query(
+        `SELECT t.id, t.title, t.max_score, l.id AS lesson_id, l.position, l.title AS lesson_title,
+                s.id AS submission_id, s.status, s.score, s.source, s.comment
+           FROM cls_tasks t JOIN cls_lessons l ON l.id=t.lesson_id
+           LEFT JOIN LATERAL (SELECT * FROM cls_submissions s WHERE s.task_id=t.id AND s.group_id=$1 AND s.user_id=$2 AND s.status IN ('submitted','graded','returned')
+                               ORDER BY (s.status='graded') DESC, s.created_at DESC LIMIT 1) s ON true
+          WHERE l.course_id=$3 AND ($4::uuid IS NULL OR l.id=$4) ORDER BY l.position, t.created_at`,
+        [q.groupId, q.userId, group.course_id, q.lessonId || null],
+      )
+    ).rows;
+    return { name: m.name, tasks };
+  }));
+  app.post(P + "/staff/manual-grade", requireStaff, route(async (req) => {
+    const b = z.object({
+      groupId: uuid,
+      userId: z.string().min(1).max(64),
+      items: z.array(z.object({ taskId: uuid, score: z.number().int().min(0).max(100), comment: z.string().trim().max(500).optional() })).min(1).max(100),
+    }).parse(req.body);
+    return manualGrade(userOf(req), b.groupId, b.userId, b.items);
+  }));
+
   app.post(P + "/staff/submissions/approve", requireStaff, route(async (req) => {
     const b = z.object({
       items: z.array(z.object({ id: uuid, score: z.number().int().min(0).max(100).optional(), comment: z.string().trim().max(1000).optional() })).min(1).max(200),
@@ -639,4 +666,50 @@ export async function returnSubmission(me: string, id: string, comment: string) 
   const who = (await pool.query("SELECT full_name FROM users WHERE id=$1", [me])).rows[0]?.full_name || "";
   const { markBotCards } = await import("./class-bot");
   await markBotCards("or", id, `↩️ Qaytarildi — ${who}: ${comment.slice(0, 120)}`).catch(() => undefined);
+}
+
+/**
+ * Qo'lda baho: o'qituvchi og'zaki vazifani boshqa yo'l bilan (Telegram va h.k.) qabul qilib, saytda baholaydi.
+ * Yozuv bo'lsa (yuborilgan/qaytarilgan/baholangan) — shu yozuvga baho qo'yiladi; bo'lmasa — «qo'lda» yozuv yaratiladi.
+ */
+export async function manualGrade(me: string, groupId: string, userId: string, items: { taskId: string; score: number; comment?: string }[]) {
+  const role = await groupRole(groupId, me);
+  if (!role || role === "assistant") fail(403, "Faqat o‘qituvchi baholaydi");
+  if (!(await pool.query("SELECT 1 FROM cls_members WHERE group_id=$1 AND user_id=$2", [groupId, userId])).rowCount) fail(404, "O‘quvchi bu guruhda emas");
+  const g = (await pool.query("SELECT course_id FROM cls_groups WHERE id=$1", [groupId])).rows[0];
+  const who = (await pool.query("SELECT full_name FROM users WHERE id=$1", [me])).rows[0]?.full_name || "";
+  const done: { taskId: string; score: number; max: number; title: string }[] = [];
+  for (const it of items) {
+    const t = (await pool.query("SELECT t.id, t.title, t.max_score FROM cls_tasks t JOIN cls_lessons l ON l.id=t.lesson_id WHERE t.id=$1 AND l.course_id=$2", [it.taskId, g.course_id])).rows[0];
+    if (!t) fail(404, "Vazifa bu guruh kursida emas");
+    const score = Math.min(t.max_score, it.score);
+    const percent = Math.round((score * 100) / Math.max(1, t.max_score));
+    const existing = (await pool.query(
+      "SELECT id FROM cls_submissions WHERE task_id=$1 AND group_id=$2 AND user_id=$3 AND status IN ('submitted','graded','returned') ORDER BY (status='graded') DESC, created_at DESC LIMIT 1",
+      [t.id, groupId, userId],
+    )).rows[0];
+    if (existing) {
+      await pool.query(
+        "UPDATE cls_submissions SET status='graded', score=$2, final_percent=$3, comment=COALESCE($4, comment), auto=false, flagged=false, approved_by=$5, graded_at=now() WHERE id=$1",
+        [existing.id, score, percent, it.comment ?? null, me],
+      );
+      const { markBotCards } = await import("./class-bot");
+      await markBotCards("or", existing.id, `✅ Baholandi: ${score}/${t.max_score} — ${who}`).catch(() => undefined);
+    } else {
+      await pool.query(
+        `INSERT INTO cls_submissions(task_id,group_id,user_id,source,status,score,final_percent,comment,auto,approved_by,graded_at)
+         VALUES($1,$2,$3,'manual','graded',$4,$5,$6,false,$7,now())`,
+        [t.id, groupId, userId, score, percent, it.comment || "O‘qituvchi qabul qildi (sayt orqali emas)", me],
+      );
+    }
+    done.push({ taskId: t.id, score, max: t.max_score, title: t.title });
+  }
+  if (done.length)
+    await notifyUsers([userId], groupId, {
+      title: "Vazifangiz baholandi",
+      body: done.map((d) => `${d.title}: ${d.score}/${d.max}`).join("; ").slice(0, 180),
+      path: "natijalar",
+      ref: `manual-${userId}-${Date.now()}`,
+    });
+  return { graded: done.length, items: done };
 }

@@ -3458,3 +3458,33 @@ test("og'zaki vazifa universal qabul: yuz nazorati ishlamagan / video yozilmagan
   const rows = (await pool.query("SELECT status, video_key FROM cls_submissions WHERE task_id=$1 ORDER BY created_at", [task.id])).rows;
   assert.deepEqual(rows.map((r: any) => [r.status, r.video_key]), [["submitted", null], ["submitted", null]]);
 });
+
+test("qo'lda baho: Telegram orqali qabul qilingan og'zaki vazifani o'qituvchi saytda baholaydi", async () => {
+  const { hashPassword } = await import("../server/auth");
+  const mk = async (username: string, role = "student") => {
+    const pass = randomBytes(24).toString("hex");
+    await pool.query("INSERT INTO users(full_name,username,password_hash,email_verified,role) VALUES($1,$1,$2,true,$3)", [username, hashPassword(pass), role]);
+    const login = await (await post("/api/platform/auth/password", { username, password: pass })).json();
+    return { h: { "x-platform-session": login.token }, id: (await pool.query("SELECT id FROM users WHERE username=$1", [username])).rows[0].id };
+  };
+  const call = (path: string, body: unknown, extra: Record<string, string>, method = "POST") =>
+    fetch(base + "/api/platform/class" + path, { method, headers: { ...headers, ...extra }, ...(method === "GET" ? {} : { body: JSON.stringify(body) }) });
+  const T = await mk("mg_admin", "admin"), S = await mk("mg_st");
+  const course = (await (await call("/admin/courses", { title: "Qo'lda kurs" }, T.h)).json()).course;
+  const lesson = (await (await call(`/admin/courses/${course.id}/lessons`, { title: "1-dars" }, T.h)).json()).lesson;
+  const t1 = (await (await call(`/admin/lessons/${lesson.id}/tasks`, { title: "Yodlash 1", textAr: "بسم الله", maxSeconds: 60, maxScore: 10 }, T.h)).json()).task;
+  const t2 = (await (await call(`/admin/lessons/${lesson.id}/tasks`, { title: "Yodlash 2", textAr: "الحمد لله", maxSeconds: 60, maxScore: 10 }, T.h)).json()).task;
+  const group = (await (await call("/admin/groups", { courseId: course.id, name: "Qo'lda guruh" }, T.h)).json()).group;
+  await call(`/admin/groups/${group.id}`, { autoApprove: true }, T.h, "PATCH");
+  assert.equal((await call(`/invite/${group.invite_code}/join`, { phone: "+998907772201", name: "Bek", agreement: await agreement() }, S.h)).status, 200);
+  await pool.query("INSERT INTO cls_submissions(task_id,group_id,user_id,status,suggested_score) VALUES($1,$2,$3,'returned',4)", [t2.id, group.id, S.id]);
+  const list = await (await call(`/staff/manual-grade?groupId=${group.id}&userId=${S.id}&lessonId=${lesson.id}`, null, T.h, "GET")).json();
+  assert.deepEqual(list.tasks.map((x: any) => [x.title, x.status]), [["Yodlash 1", null], ["Yodlash 2", "returned"]]);
+  assert.equal((await call("/staff/manual-grade", { groupId: group.id, userId: S.id, items: [{ taskId: t1.id, score: 9 }] }, S.h)).status, 403, "o'quvchi baholay olmaydi");
+  const r = await call("/staff/manual-grade", { groupId: group.id, userId: S.id, items: [{ taskId: t1.id, score: 9 }, { taskId: t2.id, score: 15 }] }, T.h);
+  assert.equal(r.status, 200, await r.text());
+  const rows = (await pool.query("SELECT task_id, status, score, source FROM cls_submissions WHERE group_id=$1 AND user_id=$2 ORDER BY task_id=$3 DESC", [group.id, S.id, t1.id])).rows;
+  assert.deepEqual(rows.map((x: any) => [x.status, x.score, x.source]), [["graded", 9, "manual"], ["graded", 10, "web"]]);
+  const stats = await (await call(`/admin/submission-stats?groupId=${group.id}&position=1`, null, T.h, "GET")).json();
+  assert.deepEqual([stats.groups[0].rows[0].tasks, stats.groups[0].rows[0].oralScore], [{ total: 2, done: 2 }, 95]);
+});

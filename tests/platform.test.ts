@@ -2801,6 +2801,30 @@ test("sinfxona to'lovi: sinov haftasi, chek, tasdiqlash, nasiya, darslarni yopis
   assert.equal((await get(`/groups/${group.id}/lessons`, S2.h)).status, 403);
   await call(`/admin/groups/${group.id}/members/${S2.id}/billing`, { exempt: true }, T.h, "PUT");
   assert.equal((await get(`/groups/${group.id}/lessons`, S2.h)).status, 200);
+
+  // Qo'lda to'lov: chek yo'q, darhol tasdiqlangan; kam summa — «qisman».
+  await call(`/admin/groups/${group.id}/members/${S2.id}/billing`, { exempt: false }, T.h, "PUT");
+  assert.equal((await get(`/groups/${group.id}/lessons`, S2.h)).status, 403);
+  const until = new Date(Date.now() + 5 * 3600e3 + 14 * 86400e3).toISOString().slice(0, 10);
+  assert.equal((await call(`/admin/groups/${group.id}/members/${S2.id}/payments`, { amount: 150000, paidOn: today, paidUntil: until, method: "cash" }, S1.h)).status, 403);
+  assert.equal((await call(`/admin/groups/${group.id}/members/${S2.id}/payments`, { amount: 150000, paidOn: today, paidUntil: "2020-01-01" }, T.h)).status, 400);
+  const man = await (await call(`/admin/groups/${group.id}/members/${S2.id}/payments`, { amount: 150000, paidOn: today, paidUntil: until, method: "cash", note: "naqd" }, T.h)).json();
+  assert.equal(man.partial, true);
+  assert.equal((await get(`/groups/${group.id}/lessons`, S2.h)).status, 200, "to'lov kiritilgach ochiladi");
+  fin = await (await get(`/staff/finance?group=${group.id}`, T.h)).json();
+  const v = fin.members.find((m: any) => m.userId === S2.id);
+  assert.deepEqual([v.state, v.partial, v.lastPayment.amount, v.lastPayment.source], ["paid", true, 150000, "manual"]);
+  assert.equal(fin.counts.partial, 1);
+  const hist = await (await get(`/admin/groups/${group.id}/members/${S2.id}/payments`, T.h)).json();
+  assert.deepEqual([hist.payments[0].source, hist.payments[0].has_file, hist.perLesson], ["manual", false, 25000]);
+
+  // O'qituvchi bloki: to'langan bo'lsa ham yopiladi; ochish — faqat o'qituvchi (nasiya sanasi bilan).
+  assert.equal((await call(`/admin/groups/${group.id}/members/${S2.id}/billing`, { blocked: true }, T.h, "PUT")).status, 200);
+  const blk = await get(`/groups/${group.id}/lessons`, S2.h);
+  assert.equal(blk.status, 403);
+  assert.equal((await (await get(`/groups/${group.id}/billing`, S2.h)).json()).info.state, "blocked");
+  assert.equal((await call(`/admin/groups/${group.id}/members/${S2.id}/billing`, { blocked: false, promiseUntil: later }, T.h, "PUT")).status, 200);
+  assert.equal((await get(`/groups/${group.id}/lessons`, S2.h)).status, 200);
 });
 
 test("yodlash videosi: o'qituvchi videoni ko'radi, AI faqat bo'laklarni tekshiradi, shubhalilari oldinda, muddat o'tsa video o'chadi", async () => {

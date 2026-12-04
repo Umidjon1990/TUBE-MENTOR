@@ -3586,3 +3586,44 @@ test("tayyor izohlar: hamma o'qituvchilar uchun umumiy, o'zgartirish — admin y
   assert.equal((await call(`/staff/comment-presets/${mine.id}`, { category: "Talaffuz", body: "«ث» — tishlar orasidan", mode: "recite" }, T1.h, "PUT")).status, 200);
   assert.equal((await call(`/staff/comment-presets/${mine.id}`, {}, A.h, "DELETE")).status, 200);
 });
+
+test("profil: rasm va ko'rinish sozlamalari — ballar va reytingga ta'sir qilmaydi", async () => {
+  const { hashPassword } = await import("../server/auth");
+  const mk = async (username: string, role = "student") => {
+    const pass = randomBytes(24).toString("hex");
+    await pool.query("INSERT INTO users(full_name,username,password_hash,email_verified,role) VALUES($1,$1,$2,true,$3)", [username, hashPassword(pass), role]);
+    const login = await (await post("/api/platform/auth/password", { username, password: pass })).json();
+    return { h: { "x-platform-session": login.token }, id: (await pool.query("SELECT id FROM users WHERE username=$1", [username])).rows[0].id };
+  };
+  const call = (path: string, body: unknown, h: Record<string, string>, method = "POST") =>
+    fetch(base + "/api/platform/class" + path, { method, headers: { ...headers, ...h }, ...(method === "GET" ? {} : { body: JSON.stringify(body) }) });
+  const T = await mk("pf_admin", "admin"), A = await mk("pf_a"), B = await mk("pf_b"), O = await mk("pf_out");
+  const course = (await (await call("/admin/courses", { title: "Profil kursi" }, T.h)).json()).course;
+  const group = (await (await call("/admin/groups", { courseId: course.id, name: "Profil guruhi" }, T.h)).json()).group;
+  await call(`/admin/groups/${group.id}`, { autoApprove: true, offerRequired: false }, T.h, "PATCH");
+  for (const [u, n] of [[A, "Aziz"], [B, "Bobur"]] as const) await call(`/invite/${group.invite_code}/join`, { phone: "+99890" + String(Math.random()).slice(2, 9), name: n }, u.h);
+  // Sozlamalar: standart, saqlash, noto'g'ri qiymat rad etiladi.
+  assert.deepEqual((await (await call("/me/profile", null, A.h, "GET")).json()).prefs, { bg: "white", accent: "violet", font: "normal", arabic: "normal", contrast: false });
+  assert.equal((await call("/me/prefs", { bg: "mint", accent: "teal", font: "large", arabic: "xl", contrast: false }, A.h, "PUT")).status, 200);
+  assert.equal((await call("/me/prefs", { bg: "neon" }, A.h, "PUT")).status, 400);
+  assert.equal((await (await call("/me/profile", null, A.h, "GET")).json()).prefs.bg, "mint");
+  // Rasm: faqat rasm fayli; guruhdoshlar ko'radi, begona guruh xaritasini ololmaydi.
+  const jpg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(300, 7)]);
+  assert.equal((await call("/me/avatar", { data: Buffer.from("%PDF-1.4 salom").toString("base64"), mime: "application/pdf" }, A.h)).status, 415);
+  const up = await (await call("/me/avatar", { data: jpg.toString("base64"), mime: "image/jpeg" }, A.h)).json();
+  assert.ok(up.avatar);
+  const map = await (await call(`/groups/${group.id}/avatars`, null, B.h, "GET")).json();
+  assert.equal(map.avatars[A.id], up.avatar);
+  assert.equal(map.avatars[B.id], undefined);
+  assert.equal((await call(`/groups/${group.id}/avatars`, null, O.h, "GET")).status, 403);
+  const img = await call(`/avatar/${A.id}?v=${up.avatar}`, null, B.h, "GET");
+  assert.equal(img.headers.get("content-type"), "image/jpeg");
+  assert.equal(Buffer.from(await img.arrayBuffer()).length, jpg.length);
+  assert.equal((await (await call("/staff/avatars", null, T.h, "GET")).json()).avatars[A.id], up.avatar);
+  // O'qituvchi olib tashlaydi; o'quvchi o'zi ham.
+  assert.equal((await call(`/staff/avatar/${A.id}`, {}, T.h, "DELETE")).status, 200);
+  assert.equal((await call(`/avatar/${A.id}`, null, B.h, "GET")).status, 404);
+  await call("/me/avatar", { data: jpg.toString("base64"), mime: "image/jpeg" }, B.h);
+  assert.equal((await call("/me/avatar", {}, B.h, "DELETE")).status, 200);
+  assert.equal((await (await call("/me/profile", null, B.h, "GET")).json()).avatar, null);
+});

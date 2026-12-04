@@ -39,6 +39,7 @@ import { registerMiniTests } from "./mini-tests";
 import { registerClassroom } from "./classroom";
 import { registerClassroomEnroll } from "./classroom-enroll";
 import { registerClassBilling } from "./classroom-billing";
+import { registerClassProfile } from "./classroom-profile";
 import { registerClassroomFlow } from "./classroom-flow";
 import { registerClassroomA1 } from "./classroom-a1";
 import { registerClassChat } from "./classroom-chat";
@@ -164,6 +165,7 @@ export async function createApplication(
   registerMarketplace(app, httpServer);
   registerMiniTests(app);
   registerClassBilling(app);
+  registerClassProfile(app);
   registerClassDemo(app);
   registerClassJoin(app);
   registerClassroomEnroll(app);

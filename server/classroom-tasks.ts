@@ -257,7 +257,8 @@ async function sniffMime(data: Buffer, declared: string) {
 
 /** Topshiriqni qabul qilish, kamera hisobotini tekshirish, AI bilan avtomatik baholash. */
 export type SampleInfo = { total: number; clips: [number, number][] };
-const MAX_VIDEO = 15 * 1024 * 1024;
+// Ba'zi telefonlar bitreyt cheklovini e'tiborsiz qoldiradi — video kattaroq chiqadi; shuning uchun zaxira bilan.
+const MAX_VIDEO = 40 * 1024 * 1024;
 function videoMime(data: Buffer) {
   const head = data.subarray(0, 12).toString("latin1");
   if (data[0] === 0x1a && data[1] === 0x45 && data[2] === 0xdf && data[3] === 0xa3) return "video/webm";
@@ -270,14 +271,18 @@ export async function submitRecitation(input: { groupId: string; taskId: string;
   const state = (await lessonStates(input.groupId, input.userId, teacher)).find((s) => s.id === task.lesson_id) || fail(404, "Vazifa bu guruhga tegishli emas");
   if (!state.unlocked) fail(403, "Bu dars hali ochilmagan");
   if (!input.audio.length || input.audio.length > MAX_AUDIO) fail(413, "Audio hajmi juda katta");
-  const mime = (await sniffMime(input.audio, input.mime)) || fail(415, "Audio formati tanilmadi");
+  // Sarlavhasi tanilmaydigan formatlar (AAC/3GPP/AMR — ba'zi eski telefonlar) brauzer aytgan turi bilan qabul qilinadi.
+  const mime = (await sniffMime(input.audio, input.mime)) || (/^audio\/(aac|3gpp|amr|x-m4a)\b/i.test(input.mime) ? input.mime.split(";")[0].toLowerCase() : null) || fail(415, "Audio formati tanilmadi");
   if (input.seconds > task.max_seconds + 10) fail(400, `Yozuv ${task.max_seconds} soniyadan oshmasin`);
   if (task.min_seconds && input.seconds < task.min_seconds - 2) fail(400, `Kamida ${task.min_seconds} soniya gapiring`);
-  if (task.proctor === "required" && !input.proctor?.enabled) fail(400, "Bu vazifa old kamera yoqilgan holda yoziladi");
-  const video = task.video ? input.video || null : null;
-  if (task.video && !video) fail(400, "Bu vazifa video bilan topshiriladi. Brauzeringizni yangilang");
+  // Universal qabul: telefonda yuz nazorati ishlamasa ham (model/GPU xatosi), kamera yoqilgan bo'lsa — qabul; video yozilmagan
+  // yoki tanilmagan bo'lsa — ovozning o'zi qabul qilinadi (o'qituvchi tinglab baholaydi). Faqat kamera umuman yoqilmagani rad etiladi.
+  if (task.proctor === "required" && !input.proctor && !input.video) fail(400, "Bu vazifa old kamera yoqilgan holda yoziladi");
+  if (task.video && !input.video && !input.proctor) fail(400, "Bu vazifa video bilan topshiriladi. Kamerani yoqib, qayta yozing");
+  let video = task.video ? input.video || null : null;
   if (video && video.length > MAX_VIDEO) fail(413, "Video hajmi juda katta. Qisqaroq yozing");
-  const vMime = video ? videoMime(video) || fail(415, "Video formati tanilmadi") : null;
+  const vMime = video ? videoMime(video) : null;
+  if (video && !vMime) video = null;
   const sampled = input.sampled && input.sampled.clips.length ? input.sampled : null;
   const test = !!(await pool.query("SELECT is_test FROM users WHERE id=$1", [input.userId])).rows[0]?.is_test;
   // Har vazifaga bitta yozuv: o'quvchi telefonida bir necha marta yozib, eng yaxshisini tanlab yuboradi. Yuborilgani o'qituvchida;
@@ -447,7 +452,7 @@ export function registerClassTasks(app: Express) {
         seconds: z.number().min(0.5).max(400),
         proctor: proctorSchema.nullable().optional(),
         snapshots: z.array(z.string().max(200_000)).max(4).optional().default([]),
-        video: z.string().max(21_000_000).nullable().optional(),
+        video: z.string().max(56_000_000).nullable().optional(),
         sampled: z.object({ total: z.number().min(0).max(400), clips: z.array(z.tuple([z.number().min(0).max(400), z.number().min(0).max(400)])).max(4) }).nullable().optional(),
       })
       .parse(req.body);

@@ -322,6 +322,47 @@ export function registerClassStaff(app: Express) {
     await pool.query("DELETE FROM cls_quick_replies WHERE id=$1 AND user_id=$2", [uuid.parse(req.params.id), userOf(req)]);
   }));
 
+  /* ================= Og'zaki vazifa uchun tayyor izohlar (hamma o'qituvchilar uchun umumiy) ================= */
+  const presetBody = z.object({
+    category: z.string().trim().min(1).max(40),
+    body: z.string().trim().min(3, "Izoh matnini yozing").max(500),
+    mode: z.enum(["all", "recite", "speak"]).default("all"),
+    auto: z.string().trim().max(30).nullable().optional(),
+  });
+  const PRESET = "SELECT p.id, p.category, p.body, p.mode, p.auto, p.position, p.created_by, u.full_name AS author FROM cls_comment_presets p LEFT JOIN users u ON u.id=p.created_by";
+  app.get(P + "/staff/comment-presets", requireStaff, route(async (req, res) => ({
+    presets: (await pool.query(`${PRESET} ORDER BY p.position, p.id`)).rows,
+    me: userOf(req),
+    admin: res.locals.staffRole === "admin",
+  })));
+  app.post(P + "/staff/comment-presets", requireStaff, route(async (req) => {
+    const b = presetBody.parse(req.body);
+    const n = (await pool.query("SELECT count(*)::int AS n, COALESCE(max(position),0)+1 AS next FROM cls_comment_presets")).rows[0];
+    if (n.n >= 300) fail(400, "Tayyor izohlar 300 tadan oshmasin");
+    const dup = (await pool.query("SELECT id FROM cls_comment_presets WHERE lower(body)=lower($1)", [b.body])).rows[0];
+    if (dup) fail(409, "Bunday izoh ro‘yxatda bor");
+    const id = (await pool.query("INSERT INTO cls_comment_presets(category,body,mode,auto,position,created_by) VALUES($1,$2,$3,$4,$5,$6) RETURNING id", [b.category, b.body, b.mode, b.auto || null, n.next, userOf(req)])).rows[0].id;
+    return { preset: (await pool.query(`${PRESET} WHERE p.id=$1`, [id])).rows[0] };
+  }));
+  /** Tahrirlash/o'chirish: admin — hammasini, o'qituvchi — faqat o'zi qo'shganini. */
+  const ownPreset = async (req: Request, res: any) => {
+    const id = z.coerce.number().int().positive().parse(req.params.id);
+    const row = (await pool.query("SELECT created_by FROM cls_comment_presets WHERE id=$1", [id])).rows[0];
+    if (!row) fail(404, "Izoh topilmadi");
+    if (res.locals.staffRole !== "admin" && row.created_by !== userOf(req)) fail(403, "Bu izohni faqat admin yoki uni qo‘shgan o‘qituvchi o‘zgartira oladi");
+    return id;
+  };
+  app.put(P + "/staff/comment-presets/:id", requireStaff, route(async (req, res) => {
+    const id = await ownPreset(req, res);
+    const b = presetBody.parse(req.body);
+    await pool.query("UPDATE cls_comment_presets SET category=$2, body=$3, mode=$4, auto=$5 WHERE id=$1", [id, b.category, b.body, b.mode, b.auto || null]);
+    return { preset: (await pool.query(`${PRESET} WHERE p.id=$1`, [id])).rows[0] };
+  }));
+  app.delete(P + "/staff/comment-presets/:id", requireStaff, route(async (req, res) => {
+    await pool.query("DELETE FROM cls_comment_presets WHERE id=$1", [await ownPreset(req, res)]);
+    return { ok: true };
+  }));
+
   /* ================= O'quvchilar ================= */
   /** Ro'yxatdan o'tgan o'quvchini telefon raqami bo'yicha topib, guruhga darhol qo'shish. */
   app.post(P + "/admin/groups/:id/add-member", requireStaff, route(async (req) => {

@@ -681,6 +681,12 @@ export function registerClassroomFlow(app: Express) {
          UNION SELECT s.user_id FROM cls_submissions s JOIN cls_tasks t ON t.id=s.task_id WHERE s.group_id=$1 AND t.lesson_id=$2`,
         [g.id, lesson.id],
       )).rows.map((r: any) => r.user_id));
+      // Og'zaki vazifalar: o'qituvchi tasdiqlagan baholar o'rtachasi (%).
+      const oralScore = new Map<string, number>((await pool.query(
+        `SELECT s.user_id, round(avg(s.final_percent))::int AS p FROM cls_submissions s JOIN cls_tasks t ON t.id=s.task_id
+          WHERE s.group_id=$1 AND t.lesson_id=$2 AND s.status='graded' AND s.final_percent IS NOT NULL GROUP BY s.user_id`,
+        [g.id, lesson.id],
+      )).rows.map((r: any) => [r.user_id, r.p]));
       const rows = [];
       for (const m of members) {
         const flow = await lessonFlow(g.id, m.user_id, false);
@@ -698,6 +704,7 @@ export function registerClassroomFlow(app: Express) {
           quick: quick ? quick.percent : undefined, test: hasQuiz ? main?.best ?? null : undefined,
           parts: parts.total ? parts : undefined, tasks: tasks.total ? tasks : undefined,
           score: scores.length ? Math.round(scores.reduce((a, b) => a + b, 0) / scores.length) : null,
+          oralScore: oralScore.get(m.user_id) ?? null,
           overdue: (l.steps as any[]).some((x) => x.state === "overdue"),
         });
       }

@@ -2855,6 +2855,10 @@ test("yodlash videosi: o'qituvchi videoni ko'radi, AI faqat bo'laklarni tekshira
   const file = await get(`/submissions/${weak.id}/video-file`, T.h);
   assert.equal(file.headers.get("content-type"), "video/webm");
   assert.equal(Buffer.from(await file.arrayBuffer()).length, webmVideo.length);
+  const part = await get(`/submissions/${weak.id}/video-file`, { ...T.h, Range: "bytes=10-19" });
+  assert.equal(part.status, 206);
+  assert.equal(part.headers.get("content-range"), `bytes 10-19/${webmVideo.length}`);
+  assert.deepEqual(Buffer.from(await part.arrayBuffer()), Buffer.from(webmVideo).subarray(10, 20));
   assert.equal((await get(`/submissions/${weak.id}/video`, X.h)).status, 200, "o'quvchi o'z videosini ko'radi");
   assert.equal((await get(`/submissions/${weak.id}/video`, O.h)).status, 404, "boshqa o'quvchi ko'rmaydi");
   // Qo'lda baholash — belgi olinadi.

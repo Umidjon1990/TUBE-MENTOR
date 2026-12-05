@@ -209,6 +209,13 @@ export async function isGuest(userId: string) {
 export async function isTestUser(userId: string) {
   return !!(await pool.query("SELECT is_test FROM users WHERE id=$1", [userId])).rows[0]?.is_test;
 }
+/** 3 hisobli urinishda o'tish baliga yetmadi — 1 jarima balli (sinov haftasida faqat ogohlantirish). */
+export async function chainPenalty(groupId: string, userId: string, lessonId: string, ref: string, what: string) {
+  if (await isTestUser(userId)) return;
+  const title = (await pool.query("SELECT title FROM cls_lessons WHERE id=$1", [lessonId])).rows[0]?.title || "";
+  const { addPenalty } = await import("./classroom-flow");
+  await addPenalty(groupId, userId, "failed", ref, `${what}: 3 urinishda o‘tish baliga yetmadi${title ? ` (${title})` : ""}`);
+}
 export async function lessonStates(groupId: string, userId: string, teacher = false, now = new Date()): Promise<LessonState[]> {
   if (!teacher && (await isTestUser(userId))) teacher = true;
   const demo = await demoOf(groupId);
@@ -231,7 +238,7 @@ export async function lessonStates(groupId: string, userId: string, teacher = fa
   const best = new Map<string, { best: number; attempts: number }>(
     (
       await pool.query(
-        `SELECT lesson_id, max(effective_percent)::int AS best, count(*)::int AS attempts
+        `SELECT lesson_id, max(effective_percent)::int AS best, count(*) FILTER (WHERE NOT practice)::int AS attempts
            FROM cls_attempts WHERE group_id=$1 AND user_id=$2 AND submitted_at IS NOT NULL GROUP BY lesson_id`,
         [groupId, userId],
       )
@@ -797,7 +804,13 @@ export function registerClassroom(app: Express) {
         [lessonId, id, uid],
       )
     ).rows;
+    const chainMod = await import("./classroom-chain");
+    tasks.sort(chainMod.taskOrder);
+    const chain = await chainMod.lessonChain(id, lessonId, uid, await chainMod.chainBypass(id, uid, teacher));
     return {
+      // Topshiriqlar zanjiri: har qadam ochiqmi, bajarilganmi, nechta hisobli urinish ishlatilgan.
+      chain: Object.fromEntries(chain.map((c) => [c.key, { open: c.open, done: c.done, passed: c.passed, exhausted: c.exhausted, counted: c.counted, max: c.max, best: c.best, pass: c.pass, title: c.title }])),
+      chainOrder: chain.map((c) => c.key),
       parts: await (await import("./classroom-a1")).partsFor(lessonId, id, uid), // aylanma importdan qochish
       lesson: { ...l, dueAt: state.due_at },
       quiz: q ? { questions: q.n, timeLimitMinutes: q.time_limit_minutes, maxAttempts: q.max_attempts, attempts: state.attempts, best: state.best, passed: state.passed } : null,
@@ -823,25 +836,27 @@ export function registerClassroom(app: Express) {
       if (!gate.ok) fail(403, gate.reason === "live" ? "Asosiy topshiriq jonli darsdan keyin ochiladi" : "Avval dars yozuvini ko‘ring (yoki tezkor topshiriqdan 85% oling)");
     }
     const quiz = (await pool.query("SELECT * FROM cls_quizzes WHERE lesson_id=$1", [lessonId])).rows[0] || fail(404, "Bu darsda test yo‘q");
+    const chain = await import("./classroom-chain");
+    const blocked = await chain.chainGate(id, lessonId, uid, "main", teacher);
+    if (blocked) fail(403, blocked);
+    const max = Math.min(chain.COUNTED, quiz.max_attempts || chain.COUNTED);
+    const counted = (await pool.query("SELECT count(*)::int AS n FROM cls_attempts WHERE group_id=$1 AND lesson_id=$2 AND user_id=$3 AND submitted_at IS NOT NULL AND NOT practice", [id, lessonId, uid])).rows[0].n;
+    const info = { attemptsMax: max, counted, bestPassed: state.passed };
     const open = (await pool.query("SELECT * FROM cls_attempts WHERE group_id=$1 AND lesson_id=$2 AND user_id=$3 AND submitted_at IS NULL ORDER BY started_at DESC LIMIT 1", [id, lessonId, uid])).rows[0];
-    if (open) return { attemptId: open.id, questions: present(quiz.questions, open.layout), timeLimitMinutes: quiz.time_limit_minutes, startedAt: open.started_at };
-    // Testdan o'tgan o'quvchi mustahkamlash uchun cheklovsiz qayta ishlay oladi (eng yaxshi natija saqlanadi).
-    // Urinishlar tugagan, lekin o'qituvchi mashq uchun qayta ochgan — urinish «mashq» (baho/reytingga qo'shilmaydi).
-    let practice = false;
-    if (!teacher && !state.passed && state.attempts >= quiz.max_attempts && !(await isTestUser(uid))) {
-      if (!(await practiceOpen(id, lessonId))) fail(409, "Urinishlar soni tugadi");
-      practice = true;
-    }
+    if (open) return { attemptId: open.id, questions: present(quiz.questions, open.layout), timeLimitMinutes: quiz.time_limit_minutes, startedAt: open.started_at, practice: !!open.practice, ...info };
+    // 3 ta hisobli urinish; undan keyin — mashq (cheksiz, natija hisoblanmaydi, to'g'ri javoblar ko'rsatiladi).
+    const practice = counted >= max;
     const layout = makeLayout(quiz.questions);
     const a = (await pool.query(
       "INSERT INTO cls_attempts(group_id,lesson_id,user_id,layout,max_score,practice) VALUES($1,$2,$3,$4,$5,$6) RETURNING id,started_at",
       [id, lessonId, uid, JSON.stringify(layout), layout.length, practice],
     )).rows[0];
-    return { attemptId: a.id, questions: present(quiz.questions, layout), timeLimitMinutes: quiz.time_limit_minutes, startedAt: a.started_at, practice };
+    return { attemptId: a.id, questions: present(quiz.questions, layout), timeLimitMinutes: quiz.time_limit_minutes, startedAt: a.started_at, practice, ...info };
   }));
   app.post(P + "/attempts/:id/submit", requireAuth, route(async (req) => {
     const id = uuid.parse(req.params.id), uid = userOf(req);
     const answers = answersSchema.parse(req.body).answers;
+    let after: null | (() => Promise<void>) = null; // jarima — ulanish bo'shatilgach (pool to'lib qolmasin)
     const c = await pool.connect();
     try {
       await c.query("BEGIN");
@@ -857,18 +872,24 @@ export function registerClassroom(app: Express) {
         // Mashq: natija ko'rsatiladi, lekin hisobga olinmaydi (percent bo'sh — eng yaxshi natija va reytingga kirmaydi).
         await c.query("UPDATE cls_attempts SET answers=$2,score=$3,practice_percent=$4,late=true,submitted_at=now() WHERE id=$1", [id, JSON.stringify(answers), g.score, percent]);
         await c.query("COMMIT");
-        return { score: g.score, max: g.max, percent, effectivePercent: percent, late: false, passed: percent >= pass, passPercent: pass, review: g.review, practice: true };
+        return { score: g.score, max: g.max, percent, effectivePercent: percent, late: false, passed: percent >= pass, passPercent: pass, review: g.review, practice: true, nextOpen: true };
       }
+      const chain = await import("./classroom-chain");
+      const prev = (await c.query("SELECT count(*)::int AS n, max(effective_percent)::int AS best FROM cls_attempts WHERE group_id=$1 AND lesson_id=$2 AND user_id=$3 AND submitted_at IS NOT NULL AND NOT practice", [a.group_id, a.lesson_id, uid])).rows[0];
+      const qmax = Math.min(chain.COUNTED, (await c.query("SELECT max_attempts FROM cls_quizzes WHERE lesson_id=$1", [a.lesson_id])).rows[0]?.max_attempts || chain.COUNTED);
       await c.query("UPDATE cls_attempts SET answers=$2,score=$3,percent=$4,effective_percent=$5,late=$6,submitted_at=now() WHERE id=$1", [id, JSON.stringify(answers), g.score, percent, effective, late]);
       await c.query("COMMIT");
-      // To'g'ri javoblar faqat muddat tugagach yoki test o'tilgandan keyin ko'rsatiladi (ko'chirishga qarshi).
-      const reveal = effective >= pass || !a.due_at || new Date(a.due_at).getTime() < Date.now();
-      return { score: g.score, max: g.max, percent, effectivePercent: effective, late, passed: effective >= pass, passPercent: pass, review: reveal ? g.review : null };
+      // Hisobli urinishlarda to'g'ri javoblar ko'rsatilmaydi — faqat ball.
+      const best = Math.max(prev.best ?? -1, effective);
+      const info = chain.attemptInfo(prev.n + 1, best, pass, qmax, chain.stepState(prev.n, prev.best, pass, qmax).done);
+      if (info.penalty) after = () => chainPenalty(a.group_id, uid, a.lesson_id, `main-${a.lesson_id}`, "Asosiy test");
+      return { score: g.score, max: g.max, percent, effectivePercent: effective, late, passed: effective >= pass, passPercent: pass, review: null, ...info };
     } catch (e) {
       await c.query("ROLLBACK").catch(() => undefined);
       throw e;
     } finally {
       c.release();
+      if (after) await after();
     }
   }));
   app.get(P + "/groups/:id/results", requireAuth, route(async (req) => {

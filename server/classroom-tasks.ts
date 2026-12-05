@@ -270,6 +270,9 @@ export async function submitRecitation(input: { groupId: string; taskId: string;
   const { teacher } = await membership(input.groupId, input.userId);
   const state = (await lessonStates(input.groupId, input.userId, teacher)).find((s) => s.id === task.lesson_id) || fail(404, "Vazifa bu guruhga tegishli emas");
   if (!state.unlocked) fail(403, "Bu dars hali ochilmagan");
+  // Topshiriqlar zanjiri: oldingi topshiriqlar bajarilmaguncha video qabul qilinmaydi.
+  const blocked = await (await import("./classroom-chain")).chainGate(input.groupId, task.lesson_id, input.userId, `task:${task.id}`, teacher);
+  if (blocked) fail(403, blocked);
   if (!input.audio.length || input.audio.length > MAX_AUDIO) fail(413, "Audio hajmi juda katta");
   // Sarlavhasi tanilmaydigan formatlar (AAC/3GPP/AMR — ba'zi eski telefonlar) brauzer aytgan turi bilan qabul qilinadi.
   const mime = (await sniffMime(input.audio, input.mime)) || (/^audio\/(aac|3gpp|amr|x-m4a)\b/i.test(input.mime) ? input.mime.split(";")[0].toLowerCase() : null) || fail(415, "Audio formati tanilmadi");

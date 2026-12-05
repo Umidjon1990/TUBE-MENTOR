@@ -12,7 +12,8 @@ import type { Express, Request } from "express";
 import { z } from "zod";
 import { pool } from "./db";
 import { requireAuth } from "./auth";
-import { ClassError, PREVIEW_OK, SECTIONS, answersSchema, courseSections, demoOf, grade, groupStaff, isTestUser, leaderboard, lessonStates, makeLayout, membership, needGroup, notifyUsers, present, questionSchema, requireStaff, route, uuid } from "./classroom";
+import { COUNTED, QUICK_PASS, attemptInfo, stepState } from "./classroom-chain";
+import { ClassError, PREVIEW_OK, chainPenalty, SECTIONS, answersSchema, courseSections, demoOf, grade, groupStaff, isTestUser, leaderboard, lessonStates, makeLayout, membership, needGroup, notifyUsers, present, questionSchema, requireStaff, route, uuid } from "./classroom";
 
 const P = "/api/platform/class";
 const userOf = (req: Request) => String(req.session.userId);
@@ -23,7 +24,7 @@ const TZ = 5 * 3600e3;
 export const monthKey = (d = new Date()) => new Date(d.getTime() + TZ).toISOString().slice(0, 7);
 const H = 3600e3;
 
-export const POINTS = { absent: 3, late: 1, quick: 1, main: 1, incomplete: 1, conduct: 3 } as const;
+export const POINTS = { absent: 3, late: 1, quick: 1, main: 1, incomplete: 1, failed: 1, conduct: 3 } as const;
 /** Sinov haftasi: shu vaqtgacha jarima ballari yozilmaydi, o'quvchi faqat ogohlantiriladi. */
 const GRACE_DEFAULT = Date.parse("2026-12-10T00:00:00+05:00");
 export const graceUntil = () => Number(process.env.CLASS_PENALTY_GRACE_UNTIL ?? GRACE_DEFAULT);
@@ -39,6 +40,7 @@ const PREVIEW: Record<string, string> = {
   quick: "Tezkor topshiriq o‘z vaqtida bajarilmadi",
   main: "Asosiy topshiriq o‘z vaqtida topshirilmadi",
   incomplete: "Dars topshiriqlari to‘liq bajarilmadi",
+  failed: "Topshiriqdan 3 urinishda o‘tish baliga yetmadingiz",
   conduct: "O‘qituvchi odob qoidasi buzilganini belgiladi",
 };
 
@@ -308,8 +310,9 @@ export async function penalizeOverdue(now = Date.now()) {
           `SELECT m.user_id FROM cls_members m WHERE m.group_id=$1 AND m.status='active' AND NOT EXISTS(${excused})
              AND m.joined_at <= $3::timestamptz - interval '48 hours'
              AND EXISTS(SELECT 1 FROM cls_attempts a WHERE a.group_id=$1 AND a.lesson_id=$2 AND a.user_id=m.user_id AND a.submitted_at <= $3)
-             AND EXISTS(SELECT 1 FROM cls_parts p WHERE p.lesson_id=$2 AND NOT (
-                   COALESCE((SELECT max(pa.percent) FROM cls_part_attempts pa WHERE pa.part_id=p.id AND pa.group_id=$1 AND pa.user_id=m.user_id AND pa.submitted_at <= $3), -1) >= p.pass_percent))`,
+             AND EXISTS(SELECT 1 FROM cls_parts p WHERE p.lesson_id=$2 AND NOT COALESCE((p.data->>'previewOnly')::boolean,false) AND NOT (
+                   COALESCE((SELECT max(pa.percent) FROM cls_part_attempts pa WHERE pa.part_id=p.id AND pa.group_id=$1 AND pa.user_id=m.user_id AND pa.submitted_at <= $3), -1) >= p.pass_percent)
+                 AND (SELECT count(*) FROM cls_part_attempts pa WHERE pa.part_id=p.id AND pa.group_id=$1 AND pa.user_id=m.user_id AND pa.submitted_at <= $3 AND NOT pa.practice) < LEAST(p.max_attempts, 3))`,
           [g.id, lessonId, new Date(x.mainDue), x.sessionId],
         )).rows;
         for (const r of partial) await addPenalty(g.id, r.user_id, "incomplete", lessonId, "Dars topshiriqlari muddatgacha to‘liq bajarilmadi", now);
@@ -480,14 +483,15 @@ export function registerClassroomFlow(app: Express) {
     if (!teacher && !test && (!state.unlocked || !t?.quickOpens || t.quickOpens > Date.now())) fail(403, "Tezkor topshiriq dars tugagach ochiladi");
     const ab = await absentInfo(t?.sessionId || null, uid);
     if (!teacher && !test && ab.absent && ab.watched < 90) fail(403, "Darsga kirmagansiz: avval dars yozuvini oxirigacha ko‘ring, so‘ng tezkor topshiriq ochiladi");
-    const done = (await pool.query("SELECT id FROM cls_quick_attempts WHERE group_id=$1 AND lesson_id=$2 AND user_id=$3 AND submitted_at IS NOT NULL LIMIT 1", [id, lessonId, uid])).rowCount;
-    // Bajarilgan bo'lsa ham qayta ishlash mumkin (mustahkamlash); eng yaxshi natija hisoblanadi.
-    void done;
+    // 3 ta hisobli urinish (eng yaxshisi hisoblanadi), keyin — mashq: natija hisoblanmaydi, to'g'ri javoblar ko'rsatiladi.
+    const st = (await pool.query("SELECT count(*) FILTER (WHERE NOT practice)::int AS n, max(percent)::int AS best FROM cls_quick_attempts WHERE group_id=$1 AND lesson_id=$2 AND user_id=$3 AND submitted_at IS NOT NULL", [id, lessonId, uid])).rows[0];
+    const info = { attemptsMax: COUNTED, counted: st.n, bestPassed: (st.best ?? -1) >= QUICK_PASS };
     const open = (await pool.query("SELECT * FROM cls_quick_attempts WHERE group_id=$1 AND lesson_id=$2 AND user_id=$3 AND submitted_at IS NULL ORDER BY started_at DESC LIMIT 1", [id, lessonId, uid])).rows[0];
-    if (open) return { attemptId: open.id, questions: present(quiz.questions, open.layout), dueAt: t?.quickDue };
+    if (open) return { attemptId: open.id, questions: present(quiz.questions, open.layout), dueAt: t?.quickDue, practice: !!open.practice, ...info };
+    const practice = st.n >= COUNTED;
     const layout = makeLayout(quiz.questions);
-    const a = (await pool.query("INSERT INTO cls_quick_attempts(group_id,lesson_id,user_id,layout,max_score) VALUES($1,$2,$3,$4,$5) RETURNING id", [id, lessonId, uid, JSON.stringify(layout), layout.length])).rows[0];
-    return { attemptId: a.id, questions: present(quiz.questions, layout), dueAt: t?.quickDue };
+    const a = (await pool.query("INSERT INTO cls_quick_attempts(group_id,lesson_id,user_id,layout,max_score,practice) VALUES($1,$2,$3,$4,$5,$6) RETURNING id", [id, lessonId, uid, JSON.stringify(layout), layout.length, practice])).rows[0];
+    return { attemptId: a.id, questions: present(quiz.questions, layout), dueAt: t?.quickDue, practice, ...info };
   }));
   app.post(P + "/quick-attempts/:id/submit", requireAuth, route(async (req) => {
     const id = uuid.parse(req.params.id), uid = userOf(req);
@@ -497,9 +501,19 @@ export function registerClassroomFlow(app: Express) {
     const quiz = (await pool.query("SELECT questions FROM cls_quick_quizzes WHERE lesson_id=$1", [a.lesson_id])).rows[0] || fail(404, "Topshiriq topilmadi");
     const g = grade(quiz.questions, a.layout, a.layout.map((_: unknown, i: number) => answers[i] ?? null));
     const percent = Math.round((g.score / Math.max(1, g.max)) * 100);
+    if (a.practice) {
+      const r = await pool.query("UPDATE cls_quick_attempts SET answers=$2,score=$3,practice_percent=$4,submitted_at=now() WHERE id=$1 AND submitted_at IS NULL", [id, JSON.stringify(answers), g.score, percent]);
+      if (!r.rowCount) fail(409, "Allaqachon yuborilgan");
+      return { score: g.score, max: g.max, percent, passPercent: QUICK_PASS, passed: percent >= QUICK_PASS, skip: false, review: g.review, practice: true, nextOpen: true };
+    }
+    const prev = (await pool.query("SELECT count(*)::int AS n, max(percent)::int AS best FROM cls_quick_attempts WHERE group_id=$1 AND lesson_id=$2 AND user_id=$3 AND submitted_at IS NOT NULL AND NOT practice", [a.group_id, a.lesson_id, uid])).rows[0];
     const r = await pool.query("UPDATE cls_quick_attempts SET answers=$2,score=$3,percent=$4,submitted_at=now() WHERE id=$1 AND submitted_at IS NULL", [id, JSON.stringify(answers), g.score, percent]);
     if (!r.rowCount) fail(409, "Allaqachon yuborilgan");
-    return { score: g.score, max: g.max, percent, skip: percent >= 85, review: g.review };
+    const best = Math.max(prev.best ?? -1, percent);
+    const info = attemptInfo(prev.n + 1, best, QUICK_PASS, COUNTED, stepState(prev.n, prev.best, QUICK_PASS).done);
+    if (info.penalty) await chainPenalty(a.group_id, uid, a.lesson_id, `quick-${a.lesson_id}`, "Tezkor topshiriq");
+    // Hisobli urinishda to'g'ri javoblar ko'rsatilmaydi.
+    return { score: g.score, max: g.max, percent, passPercent: QUICK_PASS, passed: percent >= QUICK_PASS, skip: best >= 85, review: null, ...info };
   }));
 
   /* ---------- O'qituvchi ---------- */
@@ -781,7 +795,7 @@ export function registerClassroomFlow(app: Express) {
         WHERE a.group_id=$1 AND a.submitted_at IS NOT NULL AND NOT a.practice
        UNION ALL
        SELECT a.lesson_id, a.layout, a.answers, q.questions, l.title FROM cls_quick_attempts a JOIN cls_quick_quizzes q ON q.lesson_id=a.lesson_id JOIN cls_lessons l ON l.id=a.lesson_id
-        WHERE a.group_id=$1 AND a.submitted_at IS NOT NULL`,
+        WHERE a.group_id=$1 AND a.submitted_at IS NOT NULL AND NOT a.practice`,
       [id],
     )).rows;
     const stat = new Map<string, { topic: string; lesson: string; wrong: number; total: number }>();

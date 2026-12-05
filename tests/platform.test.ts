@@ -1715,7 +1715,8 @@ test("classroom: invite, approval, scheduled unlock, shuffled quiz with hidden a
   const layout2 = (await pool.query("SELECT layout FROM cls_attempts WHERE id=$1", [a2.attemptId])).rows[0].layout;
   const right = layout2.map((l: any) => l.o.indexOf(questions[l.q].correct));
   const r2 = await (await call(`/attempts/${a2.attemptId}/submit`, { answers: right }, S)).json();
-  assert.deepEqual([r2.percent, r2.passed, r2.review.length], [100, true, 2]);
+  // Hisobli urinishda javoblar ko'rsatilmaydi; tabrik va keyingi topshiriq ochildi.
+  assert.deepEqual([r2.percent, r2.passed, r2.review, r2.passedNow, r2.nextOpen, r2.counted, r2.left], [100, true, null, true, true, 2, r2.attemptsMax - 2]);
   assert.equal((await call(`/groups/${group.id}/lessons/${l1.id}/attempts`, {}, S)).status, 200, "o‘tgandan keyin mashq uchun qayta ishlash mumkin");
   lessons = (await (await get(`/groups/${group.id}/lessons`, S)).json()).lessons;
   assert.deepEqual(lessons.map((l: any) => l.unlocked), [true, true]);
@@ -2298,6 +2299,14 @@ test("class flow: zoom attendance 70%, late/absent points, excuses, recording ac
   // B yozuvni 90% ko'radi → asosiy ochiladi.
   for (let t = 0; t < 3600; t += 30) await call(`/live/${s.id}/watch`, { from: t, to: t + 30, duration: 3600 }, B.h);
   assert.equal((await pool.query("SELECT percent FROM cls_watch WHERE session_id=$1 AND user_id=$2", [s.id, B.id])).rows[0].percent, 100);
+  // Zanjir: tezkor topshiriq bajarilmaguncha asosiy test yopiq (yozuv ko'rilgan bo'lsa ham).
+  const lockedB = await call(`/groups/${group.id}/lessons/${l1.id}/attempts`, {}, B.h);
+  assert.equal(lockedB.status, 403);
+  assert.match((await lockedB.json()).message, /Tezkor topshiriq/);
+  const qb = await (await call(`/groups/${group.id}/lessons/${l1.id}/quick`, {}, B.h)).json();
+  assert.equal(qb.counted, 0); assert.equal(qb.attemptsMax, 3);
+  const qbr = await (await call(`/quick-attempts/${qb.attemptId}/submit`, { answers: qb.questions.map((q: any) => q.options.indexOf(q.q === "س" ? "a" : "b")) }, B.h)).json();
+  assert.deepEqual([qbr.percent, qbr.review, qbr.passedNow], [100, null, true]);
   assert.equal((await call(`/groups/${group.id}/lessons/${l1.id}/attempts`, {}, B.h)).status, 200);
   // Oqim: A uchun 3 yulduz, bosqichlar bajarilgan.
   const fa = await get(`/groups/${group.id}/flow`, A.h);
@@ -2969,6 +2978,8 @@ test("B1: matnli qism, bo'limlar, iboralar vaqti, erkin gapirish videosi va B1 s
   await pool.query("INSERT INTO cls_group_lessons(group_id,lesson_id,opens_at) VALUES($1,$2,now()-interval '1 hour') ON CONFLICT (group_id,lesson_id) DO UPDATE SET opens_at=EXCLUDED.opens_at", [group.id, lessonId]);
   const l = await (await get(`/groups/${group.id}/lessons/${lessonId}`, S.h)).json();
   assert.deepEqual(l.parts.map((p: any) => [p.section, p.hasText, p.seconds]), [["text", true, null], ["iboralar", false, 20]]);
+  // Zanjir (navbat bilan ochilish) alohida testda — bu yerda qismlarning mazmuni tekshiriladi.
+  await pool.query("UPDATE users SET is_test=true WHERE id=$1", [S.id]);
   const ta = await (await call(`/groups/${group.id}/parts/${l.parts[0].id}/attempts`, {}, S.h)).json();
   assert.deepEqual([ta.text, ta.textTitle, ta.intro], [text, "خَمْسُ نَصَائِحَ", "Matnni o‘qing"]);
   const tts = await call(`/groups/${group.id}/tts`, { source: "text", id: l.parts[0].id, index: 1 }, S.h);
@@ -3559,20 +3570,43 @@ test("mashq uchun qayta ochish: urinishlari tugaganlar qayta ishlaydi, natija hi
     const ans = a.questions.map((q: any) => (right ? q.options.findIndex((o: string) => o === "أحمد" || o === "هناك") : q.options.findIndex((o: string) => o === "كتاب" || o === "أمس")));
     return (await call(`/attempts/${attemptId || a.attemptId}/submit`, { answers: ans }, S.h)).json();
   };
+  // Zanjir: qo'shimcha qism asosiy test bajarilmaguncha yopiq.
+  const partId = (await pool.query(
+    "INSERT INTO cls_parts(lesson_id,kind,position,title,data,pass_percent,max_attempts) VALUES($1,'quiz',1,'Mustahkamlash',$2,80,3) RETURNING id",
+    [l1.id, JSON.stringify({ questions })],
+  )).rows[0].id;
+  const lockedPart = await call(`/groups/${group.id}/parts/${partId}/attempts`, {}, S.h);
+  assert.equal(lockedPart.status, 403);
+  const detail0 = await (await call(`/groups/${group.id}/lessons/${l1.id}`, undefined, S.h, "GET")).json();
+  assert.deepEqual(detail0.chainOrder, ["main", `part:${partId}`]);
+  assert.deepEqual([detail0.chain.main.open, detail0.chain[`part:${partId}`].open], [true, false]);
   const r1 = await answer("", false);
-  assert.equal(r1.percent, 0);
-  assert.equal((await call(`/groups/${group.id}/lessons/${l1.id}/attempts`, {}, S.h)).status, 409, "urinish tugadi");
-  // O'qituvchi mashq uchun ochadi.
-  const until = new Date(Date.now() + 86400e3).toISOString();
-  assert.equal((await call(`/admin/groups/${group.id}/lessons/${l1.id}/practice`, { until }, S.h, "PUT")).status, 403);
-  assert.equal((await call(`/admin/groups/${group.id}/lessons/${l1.id}/practice`, { until }, T.h, "PUT")).status, 200);
+  assert.deepEqual([r1.percent, r1.exhausted, r1.penalty, r1.nextOpen, r1.review], [0, true, true, true, null], "yagona hisobli urinish: o'tmadi → jarima, keyingi ochildi, javoblar yashirin");
+  assert.equal((await pool.query("SELECT count(*)::int AS n FROM cls_penalties WHERE group_id=$1 AND user_id=$2 AND kind='failed' AND NOT cancelled", [group.id, S.id])).rows[0].n, 1);
+  // Hisobli urinishlar tugagach — avtomatik mashq: natija hisoblanmaydi, to'g'ri javoblar ko'rsatiladi.
   const r2 = await answer("", true);
-  assert.deepEqual([r2.percent, r2.practice], [100, true]);
+  assert.deepEqual([r2.percent, r2.practice, Array.isArray(r2.review)], [100, true, true]);
   const lesson = (await (await call(`/groups/${group.id}/lessons`, undefined, S.h, "GET")).json()).lessons[0];
-  assert.deepEqual([lesson.best, lesson.passed], [0, false], "mashq natijasi hisobga olinmadi");
-  // Yopilgach — yana tugagan.
-  await call(`/admin/groups/${group.id}/lessons/${l1.id}/practice`, { until: null }, T.h, "PUT");
-  assert.equal((await call(`/groups/${group.id}/lessons/${l1.id}/attempts`, {}, S.h)).status, 409);
+  assert.deepEqual([lesson.best, lesson.passed, lesson.attempts], [0, false, 1], "mashq natijasi hisobga olinmadi");
+  const r3 = await answer("", false);
+  assert.equal(r3.practice, true);
+  assert.equal((await pool.query("SELECT count(*)::int AS n FROM cls_penalties WHERE group_id=$1 AND user_id=$2 AND kind='failed' AND NOT cancelled", [group.id, S.id])).rows[0].n, 1, "jarima bir marta");
+  // Asosiy test tugadi → qism ochildi; 3 hisobli urinish (2 tasida ogohlantirish), 3-sida jarima, keyin mashq.
+  const partTry = async () => {
+    const a = await (await call(`/groups/${group.id}/parts/${partId}/attempts`, {}, S.h)).json();
+    const ans = a.questions.map((q: any) => q.options.findIndex((o: string) => o === "كتاب" || o === "أمس"));
+    return { start: a, res: await (await call(`/part-attempts/${a.attemptId}/submit`, { answers: ans }, S.h)).json() };
+  };
+  const p1 = await partTry();
+  assert.deepEqual([p1.start.counted, p1.start.attemptsMax, p1.res.left, p1.res.review, p1.res.nextOpen], [0, 3, 2, null, false]);
+  const p2 = await partTry();
+  assert.equal(p2.res.left, 1);
+  const p3 = await partTry();
+  assert.equal(p3.start.counted, 2, "3-urinish oldidan ogohlantirish uchun");
+  assert.deepEqual([p3.res.exhausted, p3.res.penalty, p3.res.nextOpen], [true, true, true]);
+  const p4 = await partTry();
+  assert.deepEqual([p4.start.practice, p4.res.practice, Array.isArray(p4.res.review)], [true, true, true]);
+  assert.equal((await pool.query("SELECT count(*)::int AS n FROM cls_penalties WHERE group_id=$1 AND user_id=$2 AND kind='failed' AND NOT cancelled", [group.id, S.id])).rows[0].n, 2);
 });
 
 test("tayyor izohlar: hamma o'qituvchilar uchun umumiy, o'zgartirish — admin yoki muallif", async () => {

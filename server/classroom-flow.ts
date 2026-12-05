@@ -4,7 +4,8 @@
 // • Dars boshlanib 10 daqiqa o'tsa kirmaganlarga eslatma; kelmaganlarga 3 ball, kechikkanga 1 ball.
 // • Uzr: darsdan oldin (o'quvchi so'raydi yoki o'qituvchi belgilaydi) yoki keyin.
 // • Darsga kirmagan o'quvchi: jarima balli yoziladi; dars yozuvini ko'radi (≥90%) → tezkor va qolgan topshiriqlar ochiladi (muddat — 1 kun).
-// • Jarima ballari oyiga: 6 → 1-ogohlantirish, 10 → 2-ogohlantirish, 12 → chetlatish to'g'risida o'qituvchiga xabar.
+// • Jarima ballari oyiga: 6 → 1-ogohlantirish, 10 → 2-ogohlantirish, 12 → darslar avtomatik vaqtincha bloklanadi
+//   (o'qituvchi ochadi). 10-dekabrgacha sinov haftasi: ball yozilmaydi, faqat "ehtimoliy jarima" ogohlantirishi.
 // • Dars bosqichlari: oldindan → jonli dars → tezkor topshiriq (24 soat) → yozuvni ko'rish (≥90%) → asosiy topshiriq.
 //   Tezkor topshiriqdan ≥85% olgan o'quvchi yozuvni ko'rmasdan asosiy topshiriqqa o'tadi.
 import type { Express, Request } from "express";
@@ -22,12 +23,24 @@ const TZ = 5 * 3600e3;
 export const monthKey = (d = new Date()) => new Date(d.getTime() + TZ).toISOString().slice(0, 7);
 const H = 3600e3;
 
-export const POINTS = { absent: 3, late: 1, quick: 1, main: 2, conduct: 3 } as const;
+export const POINTS = { absent: 3, late: 1, quick: 1, main: 1, incomplete: 1, conduct: 3 } as const;
+/** Sinov haftasi: shu vaqtgacha jarima ballari yozilmaydi, o'quvchi faqat ogohlantiriladi. */
+const GRACE_DEFAULT = Date.parse("2026-12-10T00:00:00+05:00");
+export const graceUntil = () => Number(process.env.CLASS_PENALTY_GRACE_UNTIL ?? GRACE_DEFAULT);
+export const BLOCK_AT = 12;
 const LEVELS = [
   { level: 6, student: "1-ogohlantirish: bu oy 6 jarima balli", staff: "6 ball: 1-ogohlantirish, o‘quvchi bilan suhbatlashing" },
   { level: 10, student: "2-ogohlantirish: bu oy 10 jarima balli", staff: "10 ball: 2-ogohlantirish" },
-  { level: 12, student: "12 jarima balli: kursdan chetlatish masalasi ko‘riladi", staff: "12 ball: oferta bo‘yicha chetlatish to‘g‘risida qaror qiling" },
+  { level: BLOCK_AT, student: "12 jarima balli: darslar vaqtincha bloklandi", staff: "12 ball: o‘quvchi darslari avtomatik bloklandi" },
 ];
+const PREVIEW: Record<string, string> = {
+  absent: "Darsga kirmadingiz",
+  late: "Darsga kechikib kirdingiz",
+  quick: "Tezkor topshiriq o‘z vaqtida bajarilmadi",
+  main: "Asosiy topshiriq o‘z vaqtida topshirilmadi",
+  incomplete: "Dars topshiriqlari to‘liq bajarilmadi",
+  conduct: "O‘qituvchi odob qoidasi buzilganini belgiladi",
+};
 
 /* ---------------- Jarima ballari ---------------- */
 export async function monthPoints(groupId: string, userId: string, month = monthKey()) {
@@ -38,9 +51,21 @@ export async function monthPoints(groupId: string, userId: string, month = month
     )).rows[0].n,
   );
 }
-export async function addPenalty(groupId: string, userId: string, kind: keyof typeof POINTS, ref: string, note = "") {
+export async function addPenalty(groupId: string, userId: string, kind: keyof typeof POINTS, ref: string, note = "", now = Date.now()): Promise<boolean | "preview"> {
   const g = (await pool.query("SELECT discipline,name FROM cls_groups WHERE id=$1", [groupId])).rows[0];
   if (!g?.discipline || (await isTestUser(userId))) return false;
+  if (now < graceUntil()) {
+    // Sinov haftasi: ball yozilmaydi — o'quvchiga bir martalik "ehtimoliy jarima" ogohlantirishi.
+    const fresh = await pool.query("INSERT INTO cls_penalty_previews(group_id,user_id,kind,ref) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING", [groupId, userId, kind, ref]);
+    if (fresh.rowCount)
+      await notifyUsers([userId], groupId, {
+        title: "Ogohlantirish (jarima yozilmadi)",
+        body: `${PREVIEW[kind]}${note && kind !== "conduct" ? ` (${note})` : ""}. 10-dekabrdan boshlab bunday holat uchun ${POINTS[kind]} ball jarima yoziladi.`,
+        path: "intizom",
+        ref: `preview-${groupId}-${userId}-${kind}-${ref}`,
+      });
+    return "preview";
+  }
   const r = await pool.query(
     "INSERT INTO cls_penalties(group_id,user_id,points,kind,ref,note) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(group_id,user_id,kind,ref) DO NOTHING RETURNING id",
     [groupId, userId, POINTS[kind], kind, ref, note],
@@ -56,9 +81,10 @@ async function checkThresholds(groupId: string, userId: string, groupName: strin
     const fresh = await pool.query("INSERT INTO cls_warnings(group_id,user_id,month,level) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING", [groupId, userId, month, L.level]);
     if (!fresh.rowCount) continue;
     const name = (await pool.query("SELECT COALESCE(NULLIF(m.display_name,''),u.full_name) AS n FROM cls_members m JOIN users u ON u.id=m.user_id WHERE m.group_id=$1 AND m.user_id=$2", [groupId, userId])).rows[0]?.n || "O‘quvchi";
-    await notifyUsers([userId], groupId, { title: L.student, body: `${groupName}: darslarga qatnashing va topshiriqlarni o‘z vaqtida bajaring.`, path: "intizom", ref: `warn-${groupId}-${userId}-${month}-${L.level}`, urgent: true });
+    await notifyUsers([userId], groupId, { title: L.student, body: L.level === BLOCK_AT ? `${groupName}: jarima ballari 12 ga yetdi. Darslar vaqtincha yopildi — blokdan ochish uchun o‘qituvchingizga yozing.` : `${groupName}: darslarga qatnashing va topshiriqlarni o‘z vaqtida bajaring. 12 ballda darslar vaqtincha bloklanadi.`, path: "intizom", ref: `warn-${groupId}-${userId}-${month}-${L.level}`, urgent: true });
+    if (L.level === BLOCK_AT) await pool.query("UPDATE cls_members SET discipline_blocked=true WHERE group_id=$1 AND user_id=$2", [groupId, userId]);
     const staff = (await groupStaff(groupId)).map((s: any) => s.user_id);
-    if (staff.length) await notifyUsers(staff, groupId, { title: L.staff, body: `${name} — ${groupName}`, path: "", ref: `warn-staff-${groupId}-${userId}-${month}-${L.level}` });
+    if (staff.length) await notifyUsers(staff, groupId, { title: L.staff, body: `${name} — ${groupName}${L.level === BLOCK_AT ? ". Blokni «Intizom» bo‘limida ochishingiz mumkin." : ""}`, path: "", ref: `warn-staff-${groupId}-${userId}-${month}-${L.level}` });
   }
 }
 
@@ -110,7 +136,7 @@ async function setMark(s: any, userId: string, status: string, seconds: number, 
   await pool.query("UPDATE cls_penalties SET cancelled=true WHERE group_id=$1 AND user_id=$2 AND kind IN ('absent','late') AND ref=$3", [s.group_id, userId, s.id]);
   if (status === "absent" || status === "late") {
     // Bekor qilingan ballni qayta tiklash yoki yangisini yozish.
-    const back = await pool.query("UPDATE cls_penalties SET cancelled=false WHERE group_id=$1 AND user_id=$2 AND kind=$3 AND ref=$4 RETURNING id", [s.group_id, userId, status, s.id]);
+    const back = Date.now() < graceUntil() ? { rowCount: 0 } : await pool.query("UPDATE cls_penalties SET cancelled=false WHERE group_id=$1 AND user_id=$2 AND kind=$3 AND ref=$4 AND created_at >= $5 RETURNING id", [s.group_id, userId, status, s.id, new Date(graceUntil())]);
     if (!back.rowCount) await addPenalty(s.group_id, userId, status, s.id, s.title);
   }
 }
@@ -267,7 +293,7 @@ export async function penalizeOverdue(now = Date.now()) {
              AND NOT EXISTS(SELECT 1 FROM cls_quick_attempts a WHERE a.group_id=$1 AND a.lesson_id=$2 AND a.user_id=m.user_id AND a.submitted_at <= $3)`,
           [g.id, lessonId, new Date(x.quickDue), x.sessionId],
         )).rows;
-        for (const r of late) await addPenalty(g.id, r.user_id, "quick", lessonId, "Tezkor topshiriq muddatida (dars tugagach 1 soatda) bajarilmadi");
+        for (const r of late) await addPenalty(g.id, r.user_id, "quick", lessonId, "Tezkor topshiriq muddatida (dars tugagach 1 soatda) bajarilmadi", now);
       }
       if (main.has(lessonId) && x.mainDue && x.mainDue < now && x.mainDue > now - 48 * H) {
         const late = (await pool.query(
@@ -276,7 +302,17 @@ export async function penalizeOverdue(now = Date.now()) {
              AND NOT EXISTS(SELECT 1 FROM cls_attempts a WHERE a.group_id=$1 AND a.lesson_id=$2 AND a.user_id=m.user_id AND a.submitted_at <= $3)`,
           [g.id, lessonId, new Date(x.mainDue), x.sessionId],
         )).rows;
-        for (const r of late) await addPenalty(g.id, r.user_id, "main", lessonId, "Asosiy topshiriq muddatida topshirilmadi");
+        for (const r of late) await addPenalty(g.id, r.user_id, "main", lessonId, "Asosiy topshiriq muddatida topshirilmadi", now);
+        // Asosiy topshiriq topshirilgan, lekin qo'shimcha qismlari (tarjima, so'zlar, og'zaki…) muddatgacha to'liq bajarilmagan.
+        const partial = (await pool.query(
+          `SELECT m.user_id FROM cls_members m WHERE m.group_id=$1 AND m.status='active' AND NOT EXISTS(${excused})
+             AND m.joined_at <= $3::timestamptz - interval '48 hours'
+             AND EXISTS(SELECT 1 FROM cls_attempts a WHERE a.group_id=$1 AND a.lesson_id=$2 AND a.user_id=m.user_id AND a.submitted_at <= $3)
+             AND EXISTS(SELECT 1 FROM cls_parts p WHERE p.lesson_id=$2 AND NOT (
+                   COALESCE((SELECT max(pa.percent) FROM cls_part_attempts pa WHERE pa.part_id=p.id AND pa.group_id=$1 AND pa.user_id=m.user_id AND pa.submitted_at <= $3), -1) >= p.pass_percent))`,
+          [g.id, lessonId, new Date(x.mainDue), x.sessionId],
+        )).rows;
+        for (const r of partial) await addPenalty(g.id, r.user_id, "incomplete", lessonId, "Dars topshiriqlari muddatgacha to‘liq bajarilmadi", now);
       }
     }
   }
@@ -374,8 +410,12 @@ export function registerClassroomFlow(app: Express) {
       [id, uid, monthKey()],
     )).rows;
     const steps = lessons.flatMap((l) => l.steps as any[]);
+    const blocked = teacher ? false : !!(await pool.query("SELECT discipline_blocked FROM cls_members WHERE group_id=$1 AND user_id=$2", [id, uid])).rows[0]?.discipline_blocked;
     return {
       lessons,
+      blocked,
+      graceUntil: new Date(graceUntil()),
+      blockAt: BLOCK_AT,
       points: penalties.reduce((a: number, p: any) => a + p.points, 0),
       penalties,
       week: { done: steps.filter((s) => s.state === "done").length, overdue: steps.filter((s) => s.state === "overdue").length },
@@ -551,8 +591,10 @@ export function registerClassroomFlow(app: Express) {
     const month = monthKey();
     return {
       month,
+      graceUntil: new Date(graceUntil()),
+      blockAt: BLOCK_AT,
       students: (await pool.query(
-        `SELECT m.user_id, COALESCE(NULLIF(m.display_name,''),u.full_name) AS name,
+        `SELECT m.user_id, COALESCE(NULLIF(m.display_name,''),u.full_name) AS name, m.discipline_blocked AS blocked,
                 COALESCE((SELECT sum(points) FROM cls_penalties p WHERE p.group_id=m.group_id AND p.user_id=m.user_id AND NOT p.cancelled AND to_char(p.created_at + interval '5 hours','YYYY-MM')=$2),0)::int AS points,
                 (SELECT COALESCE(json_agg(row_to_json(x) ORDER BY x.created_at DESC),'[]') FROM (SELECT id,points,kind,note,created_at FROM cls_penalties p WHERE p.group_id=m.group_id AND p.user_id=m.user_id AND NOT p.cancelled AND to_char(p.created_at + interval '5 hours','YYYY-MM')=$2) x) AS items
            FROM cls_members m JOIN users u ON u.id=m.user_id WHERE m.group_id=$1 AND m.status='active' ORDER BY points DESC, name`,
@@ -566,6 +608,18 @@ export function registerClassroomFlow(app: Express) {
     const b = z.object({ userId: z.string().min(1).max(100), note: z.string().trim().min(3).max(300) }).parse(req.body);
     const ok = await addPenalty(id, b.userId, "conduct", `conduct-${Date.now()}`, b.note);
     if (!ok) fail(409, "Bu guruhda jarima ballari o‘chirilgan");
+    return { preview: ok === "preview" };
+  }));
+  // 12 balldan keyingi avtomatik blokni ochish (yoki qo'lda yopish).
+  app.post(P + "/admin/groups/:id/members/:userId/discipline", requireStaff, route(async (req) => {
+    const id = uuid.parse(req.params.id), userId = z.string().min(1).max(100).parse(req.params.userId);
+    const { group } = await needGroup(id, userOf(req));
+    const b = z.object({ blocked: z.boolean() }).parse(req.body);
+    const m = (await pool.query("UPDATE cls_members SET discipline_blocked=$3 WHERE group_id=$1 AND user_id=$2 AND status='active' RETURNING user_id", [id, userId, b.blocked])).rows[0] || fail(404, "O‘quvchi topilmadi");
+    await notifyUsers([m.user_id], id, b.blocked
+      ? { title: "Darslar vaqtincha yopildi", body: `${group.name}: intizom sababli darslar vaqtincha yopildi. O‘qituvchingizga yozing.`, path: "intizom", ref: `dblock-${id}-${userId}-${Date.now()}`, urgent: true }
+      : { title: "Darslar yana ochildi", body: `${group.name}: o‘qituvchi blokni ochdi. Darslarga qatnashing va topshiriqlarni o‘z vaqtida bajaring.`, path: "darslar", ref: `dunblock-${id}-${userId}-${Date.now()}` });
+    return { blocked: b.blocked };
   }));
   app.delete(P + "/admin/penalties/:id", requireStaff, route(async (req) => {
     const id = uuid.parse(req.params.id);

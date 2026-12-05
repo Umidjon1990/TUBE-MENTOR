@@ -126,9 +126,11 @@ export function vocabQuestions(words: z.infer<typeof wordSchema>[], only?: "def"
 
 /** So'z imtihoni: tayyor test bo'lsa — uning savollari va 8 ta tasodifiy ta'rif savoli; bo'lmasa har so'zga bittadan. */
 /** So'z testi vaqti: har savolga 20 soniya (moslashtirish — har juftga 8, gap tuzish — 20). So'zlarni ko'rib olishning oldini oladi. */
-export const VOCAB_SECONDS = 20;
+/** So'z/ibora testlarida bir savolga vaqt (soniya). O'quvchilar ulgurmayotgani uchun 20 → 30 (kontentdagi kichikroq qiymat ham 30 ga ko'tariladi). */
+export const VOCAB_SECONDS = 30;
+export const vocabBase = (seconds: unknown) => Math.max(VOCAB_SECONDS, Number(seconds) || 0);
 export function questionSeconds(q: any, base = VOCAB_SECONDS) {
-  return q?.type === "match" ? Math.max(20, 8 * (q.pairs?.length || 4)) : q?.type === "order" ? Math.max(20, 2 * base) : base;
+  return q?.type === "match" ? Math.max(base, 8 * (q.pairs?.length || 4)) : q?.type === "order" ? Math.max(base, 2 * base) : base;
 }
 const GRACE_MS = 30_000;
 export function vocabExam(data: { words: z.infer<typeof wordSchema>[]; exam?: any[]; section?: string }) {
@@ -160,7 +162,7 @@ export async function partsFor(lessonId: string, groupId: string, userId: string
   return rows.map((r: any) => ({
     id: r.id, kind: r.kind, title: r.title, passPercent: r.pass_percent, maxAttempts: r.max_attempts, count: r.count,
     best: r.best, attempts: r.attempts, passed: r.best !== null && r.best >= r.pass_percent, learned: r.learned, videos: r.videos,
-    section: r.section || null, hasText: !!r.has_text, seconds: r.seconds ? Number(r.seconds) : null, preview: !!r.preview_only,
+    section: r.section || null, hasText: !!r.has_text, seconds: r.kind === "vocab" ? vocabBase(r.seconds) : null, preview: !!r.preview_only,
   }));
 }
 
@@ -402,7 +404,7 @@ export function registerClassroomA1(app: Express) {
   app.get(P + "/groups/:id/parts/:partId/words", requireAuth, route(async (req) => {
     const { part } = await partContext(uuid.parse(req.params.id), uuid.parse(req.params.partId), userOf(req));
     if (part.kind !== "vocab") fail(400, "Bu so‘z topshirig‘i emas");
-    return { title: part.title, words: part.data.words, videos: part.data.videos || [], seconds: part.data.seconds || null, section: part.data.section || null };
+    return { title: part.title, words: part.data.words, videos: part.data.videos || [], seconds: vocabBase(part.data.seconds), section: part.data.section || null };
   }));
   // So'zlar yodlandi: imtihon ochiladi.
   app.post(P + "/groups/:id/parts/:partId/learned", requireAuth, route(async (req) => {
@@ -428,7 +430,7 @@ export function registerClassroomA1(app: Express) {
     }
     const open = (await pool.query("SELECT * FROM cls_part_attempts WHERE part_id=$1 AND group_id=$2 AND user_id=$3 AND submitted_at IS NULL ORDER BY started_at DESC LIMIT 1", [part.id, groupId, uid])).rows[0];
     const timing = (q: any[], l: any[]) => ({
-      ...(part.kind === "vocab" ? { perQuestion: l.map((x: any) => questionSeconds(q[x.q], part.data.seconds || VOCAB_SECONDS)) } : {}),
+      ...(part.kind === "vocab" ? { perQuestion: l.map((x: any) => questionSeconds(q[x.q], vocabBase(part.data.seconds))) } : {}),
       ...(part.data.text ? { text: part.data.text, textTitle: part.data.textTitle || "" } : {}),
       ...(part.data.intro && part.kind !== "vocab" ? { intro: part.data.intro } : {}),
       // Tinglash: savollar audio tartibida, bo'limlar bo'yicha (dialog — 1..5, monolog — 6..10).
@@ -457,7 +459,7 @@ export function registerClassroomA1(app: Express) {
     const a = (await pool.query("SELECT a.*, p.pass_percent, p.kind, p.max_attempts, p.lesson_id, p.title FROM cls_part_attempts a JOIN cls_parts p ON p.id=a.part_id WHERE a.id=$1 AND a.user_id=$2", [id, uid])).rows[0] || fail(404, "Urinish topilmadi");
     if (a.submitted_at) fail(409, "Bu urinish allaqachon yuborilgan");
     // So'z testi: umumiy vaqt (savollar vaqti yig'indisi + 30 soniya) o'tib yuborilsa — javoblar hisoblanmaydi.
-    const base = a.kind === "vocab" ? Number((await pool.query("SELECT data->>'seconds' AS s FROM cls_parts WHERE id=$1", [a.part_id])).rows[0]?.s) || VOCAB_SECONDS : VOCAB_SECONDS;
+    const base = a.kind === "vocab" ? vocabBase((await pool.query("SELECT data->>'seconds' AS s FROM cls_parts WHERE id=$1", [a.part_id])).rows[0]?.s) : VOCAB_SECONDS;
     const limit = a.kind === "vocab" ? a.layout.l.reduce((t: number, x: any) => t + questionSeconds(a.layout.q[x.q], base) * 1000, 0) + GRACE_MS : null;
     const overtime = limit !== null && Date.now() - new Date(a.started_at).getTime() > limit;
     const g = grade(a.layout.q, a.layout.l, a.layout.l.map((_: unknown, i: number) => (overtime ? null : answers[i] ?? null)));

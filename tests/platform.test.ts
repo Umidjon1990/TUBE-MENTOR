@@ -2318,6 +2318,23 @@ test("class flow: zoom attendance 70%, late/absent points, excuses, recording ac
   assert.equal(await flow.monthPoints(group.id, C.id), 12, "3 kelmadi + 9 chat (kelmagan o'quvchiga tezkor topshiriq uchun alohida ball yozilmaydi)");
   const levels = (await pool.query("SELECT level FROM cls_warnings WHERE group_id=$1 AND user_id=$2 ORDER BY level", [group.id, C.id])).rows.map((r: any) => r.level);
   assert.deepEqual(levels, [6, 10, 12]);
+  // 12 ball → darslar avtomatik bloklanadi («Intizom» sahifasi ochiq), o'qituvchi ochadi.
+  const lockedC = await fetch(base + `/api/platform/class/groups/${group.id}/lessons/${l1.id}`, { headers: { ...headers, ...C.h } });
+  assert.equal(lockedC.status, 403);
+  assert.equal((await lockedC.json()).code, "discipline_locked");
+  const fcb = await get(`/groups/${group.id}/flow`, C.h);
+  assert.equal(fcb.blocked, true);
+  assert.equal((await call(`/admin/groups/${group.id}/members/${C.id}/discipline`, { blocked: false }, T.h)).status, 200);
+  assert.equal((await get(`/groups/${group.id}/flow`, C.h)).blocked, false);
+  assert.notEqual((await fetch(base + `/api/platform/class/groups/${group.id}/lessons/${l1.id}`, { headers: { ...headers, ...C.h } })).status, 403);
+  // Sinov haftasi: ball yozilmaydi, faqat bir martalik ogohlantirish.
+  process.env.CLASS_PENALTY_GRACE_UNTIL = String(Date.now() + 86400e3);
+  const pv = await call(`/admin/groups/${group.id}/penalties`, { userId: B.id, note: "Sinov haftasida" }, T.h);
+  assert.equal(pv.status, 200);
+  assert.equal((await pv.json()).preview, true);
+  assert.equal(await flow.monthPoints(group.id, B.id), 2, "sinov haftasida ball qo'shilmaydi");
+  assert.equal((await pool.query("SELECT count(*)::int AS n FROM cls_penalty_previews WHERE group_id=$1 AND user_id=$2", [group.id, B.id])).rows[0].n, 1);
+  process.env.CLASS_PENALTY_GRACE_UNTIL = "0";
   const disc = await get(`/admin/groups/${group.id}/discipline`, T.h);
   assert.equal(disc.students[0].user_id, C.id);
   const del = await fetch(base + `/api/platform/class/admin/penalties/${disc.students[0].items[0].id}`, { method: "DELETE", headers: { ...headers, ...T.h }, body: "{}" });

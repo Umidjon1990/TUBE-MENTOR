@@ -132,8 +132,17 @@ export function registerClassBilling(app: Express) {
       const groupId = m ? m[1] : (await pool.query("SELECT group_id FROM cls_live_sessions WHERE id::text=$1", [live![1]])).rows[0]?.group_id;
       if (!groupId || (await groupRole(groupId, uid))) return next();
       const b = await memberBilling(groupId, uid);
-      if (!b || !b.locked || b.row.status !== "active" || (await isTestUser(uid))) return next();
-      res.status(403).json({ message: "To‘lov muddati o‘tgan. Darslar to‘lov tasdiqlangach yana ochiladi — «Kurs to‘lovi» bo‘limiga o‘ting.", code: "billing_locked" });
+      if (!b || b.row.status !== "active" || (await isTestUser(uid))) return next();
+      if (b.locked) {
+        res.status(403).json({ message: "To‘lov muddati o‘tgan. Darslar to‘lov tasdiqlangach yana ochiladi — «Kurs to‘lovi» bo‘limiga o‘ting.", code: "billing_locked" });
+        return;
+      }
+      // Intizom bloki (12 jarima balli): darslar yopiq, «Intizom» sahifasi (flow) ochiq qoladi.
+      if (b.row.discipline_blocked && m?.[2] !== "flow") {
+        res.status(403).json({ message: "Jarima ballari 12 ga yetgani uchun darslar vaqtincha bloklandi. Blokdan ochish uchun o‘qituvchingizga yozing.", code: "discipline_locked" });
+        return;
+      }
+      next();
     } catch (e) {
       next(e);
     }

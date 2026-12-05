@@ -126,12 +126,19 @@ export function vocabQuestions(words: z.infer<typeof wordSchema>[], only?: "def"
 
 /** So'z imtihoni: tayyor test bo'lsa — uning savollari va 8 ta tasodifiy ta'rif savoli; bo'lmasa har so'zga bittadan. */
 /** So'z testi vaqti: har savolga 20 soniya (moslashtirish — har juftga 8, gap tuzish — 20). So'zlarni ko'rib olishning oldini oladi. */
-/** So'z/ibora testlarida bir savolga vaqt (soniya). O'quvchilar ulgurmayotgani uchun 20 → 30 (kontentdagi kichikroq qiymat ham 30 ga ko'tariladi). */
-export const VOCAB_SECONDS = 30;
-export const vocabBase = (seconds: unknown) => Math.max(VOCAB_SECONDS, Number(seconds) || 0);
-export function questionSeconds(q: any, base = VOCAB_SECONDS) {
-  return q?.type === "match" ? Math.max(base, 8 * (q.pairs?.length || 4)) : q?.type === "order" ? Math.max(base, 2 * base) : base;
+/** So'z/ibora testlarida bir savolga vaqt (soniya) — savol uzunligiga qarab:
+ *  qisqa (savol + variantlar ≤ 90 harf, harakatsiz) — 20 s; o'rtacha (≤ 170) — 35 s; uzun — 45 s;
+ *  moslashtirish — juftlik boshiga 8 s (kamida 30 s); gap tuzish — 45 s. */
+export const VOCAB_SECONDS = 20;
+const plainLen = (q: any) => String(q?.q || "").concat(...((q?.options as string[]) || [])).replace(/[\u064b-\u0652\u0670\u0640]/g, "").length;
+export function questionSeconds(q: any, _base?: number) {
+  if (q?.type === "match") return Math.max(30, 8 * (q.pairs?.length || 4));
+  if (q?.type === "order") return 45;
+  const n = plainLen(q);
+  return n <= 90 ? VOCAB_SECONDS : n <= 170 ? 35 : 45;
 }
+/** Eski kontentdagi «seconds» endi ishlatilmaydi — vaqt savol uzunligidan hisoblanadi; ro'yxatda eng kami ko'rsatiladi. */
+export const vocabBase = (_seconds?: unknown) => VOCAB_SECONDS;
 const GRACE_MS = 30_000;
 export function vocabExam(data: { words: z.infer<typeof wordSchema>[]; exam?: any[]; section?: string }) {
   if (!data.exam?.length) return vocabQuestions(data.words);

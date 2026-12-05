@@ -2438,10 +2438,10 @@ test("A1 lesson import: parts, match questions, vocab learn+exam, oral judge, te
   });
   assert.equal(vAns.includes(-1), false);
   assert.equal((await (await call(`/part-attempts/${va.attemptId}/submit`, { answers: vAns }, X.h)).json()).percent, 100);
-  // So'z testi vaqtli: har savolga 30 soniya; umumiy vaqt (+30 s) o'tgach javoblar hisoblanmaydi.
-  assert.deepEqual(va.perQuestion, [30, 30, 30, 30, 30]);
+  // So'z testi vaqtli: savol uzunligiga qarab (qisqasiga 20 s); umumiy vaqt (+30 s) o'tgach javoblar hisoblanmaydi.
+  assert.deepEqual(va.perQuestion, [20, 20, 20, 20, 20], "qisqa savollar — 20 soniya");
   const vb = await (await call(`/groups/${group.id}/parts/${vocab.id}/attempts`, {}, X.h)).json();
-  await pool.query("UPDATE cls_part_attempts SET started_at=now()-interval '181 seconds' WHERE id=$1", [vb.attemptId]);
+  await pool.query("UPDATE cls_part_attempts SET started_at=now()-interval '131 seconds' WHERE id=$1", [vb.attemptId]);
   const late = await (await call(`/part-attempts/${vb.attemptId}/submit`, { answers: vAns }, X.h)).json();
   assert.deepEqual([late.percent, late.overtime], [0, true]);
   // Og'zaki: ChatGPT hakami foizni beradi, yuz suratlari saqlanmaydi.
@@ -2977,7 +2977,7 @@ test("B1: matnli qism, bo'limlar, iboralar vaqti, erkin gapirish videosi va B1 s
   const lessonId = (await pool.query("SELECT id FROM cls_lessons WHERE course_id=$1", [seed.courseId])).rows[0].id;
   await pool.query("INSERT INTO cls_group_lessons(group_id,lesson_id,opens_at) VALUES($1,$2,now()-interval '1 hour') ON CONFLICT (group_id,lesson_id) DO UPDATE SET opens_at=EXCLUDED.opens_at", [group.id, lessonId]);
   const l = await (await get(`/groups/${group.id}/lessons/${lessonId}`, S.h)).json();
-  assert.deepEqual(l.parts.map((p: any) => [p.section, p.hasText, p.seconds]), [["text", true, null], ["iboralar", false, 30]]);
+  assert.deepEqual(l.parts.map((p: any) => [p.section, p.hasText, p.seconds]), [["text", true, null], ["iboralar", false, 20]]);
   // Zanjir (navbat bilan ochilish) alohida testda — bu yerda qismlarning mazmuni tekshiriladi.
   await pool.query("UPDATE users SET is_test=true WHERE id=$1", [S.id]);
   const ta = await (await call(`/groups/${group.id}/parts/${l.parts[0].id}/attempts`, {}, S.h)).json();
@@ -2988,7 +2988,13 @@ test("B1: matnli qism, bo'limlar, iboralar vaqti, erkin gapirish videosi va B1 s
   assert.equal(itts.status, 404, "B1 iboralari ovozlanmaydi");
   await call(`/groups/${group.id}/parts/${l.parts[1].id}/learned`, {}, S.h);
   const ia = await (await call(`/groups/${group.id}/parts/${l.parts[1].id}/attempts`, {}, S.h)).json();
-  assert.deepEqual([...ia.perQuestion].sort(), [30, 60], "iboralar: har savolga 30 soniya, gap tuzish — 60");
+  assert.deepEqual([...ia.perQuestion].sort(), [20, 45], "iboralar: vaqt savol uzunligiga qarab (qisqasi 20 s), gap tuzish — 45");
+  {
+    const { questionSeconds } = await import("../server/classroom-a1");
+    const long = { q: "اِخْتَرِ الْعِبَارَةَ الْمُنَاسِبَةَ لِلسِّيَاقِ: " + "أَ".repeat(150), options: ["…ga oid", "Masalan", "Umuman olganda", "Shunga qaramay"] };
+    const mid = { q: "«فِيمَا يَتَعَلَّقُ بِـ...» iborasining ma’nosi?", options: ["…ga oid, …ga kelsak", "Umuman olganda, …", "Masalan, …", "Xulosa qilib aytganda, …"] };
+    assert.deepEqual([questionSeconds({ q: "Rasm", options: ["أب", "أم"] }), questionSeconds(mid), questionSeconds(long), questionSeconds({ type: "match", pairs: [1, 2, 3, 4, 5] })], [20, 35, 45, 40]);
+  }
   // Erkin gapirish: kamida 50 soniya; AI bo'laklarni baholaydi; AI bo'lmasa — arabcha so'zlar soni bo'yicha.
   const task = l.tasks[0];
   assert.deepEqual([task.mode, task.min_seconds], ["speak", 50]);

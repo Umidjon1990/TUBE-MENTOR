@@ -51,6 +51,8 @@ const orderSchema = z.object({
   type: z.literal("order"),
   q: z.string().trim().min(1).max(2000),
   words: z.array(z.string().trim().min(1).max(120)).min(2).max(14),
+  /** Boshqa to'g'ri tartiblar (masalan, ega fe'ldan oldin kelgan varianti) — xuddi shu so'zlardan. */
+  alts: z.array(z.array(z.string().trim().min(1).max(120)).min(2).max(14)).max(6).optional(),
   explanation: z.string().trim().max(2000).optional().default(""),
   topic: z.string().trim().max(80).optional(),
 });
@@ -308,7 +310,9 @@ export function grade(questions: any[], layout: { q: number; o: number[] }[], an
     }
     if (q.type === "order") {
       const seq = Array.isArray(chosen) ? chosen.map((d) => l.o[d]) : [];
-      const right = seq.length === q.words.length && seq.every((v, k) => v === k);
+      // So'zlar matni bo'yicha solishtiriladi: bir xil so'zlar o'rni almashsa ham, boshqa to'g'ri tartib (alts) ham qabul qilinadi.
+      const said = seq.length === q.words.length && new Set(seq).size === seq.length ? seq.map((k) => q.words[k]).join(" ") : null;
+      const right = said !== null && [q.words, ...((q.alts as string[][]) || [])].some((w) => w.join(" ") === said);
       if (right) score++;
       return { type: "order", q: q.q, words: l.o.map((j) => q.words[j]), chosen, answer: q.words.join(" "), right, explanation: q.explanation || "", topic: q.topic || null };
     }

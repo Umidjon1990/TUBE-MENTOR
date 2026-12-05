@@ -2495,7 +2495,7 @@ test("A1 lesson import: parts, match questions, vocab learn+exam, oral judge, te
   assert.deepEqual([l2.tasks[0].prompt_uz, l2.tasks[0].text_uz], ["Sen kimsan?", ["Men Ahmadman.", "Men talabaman."]]);
   await call(`/groups/${group.id}/parts/${vocab.id}/learned`, {}, X.h);
   const ex = await (await call(`/groups/${group.id}/parts/${vocab.id}/attempts`, {}, X.h)).json();
-  assert.equal(ex.questions.length, 2 + 5, "tayyor test + ta'rif savollari");
+  assert.equal(ex.questions.length, 2, "faqat tayyor test (tasodifiy ta’rif savollari qo‘shilmaydi)");
   const pic = ex.questions.find((q: any) => q.q.startsWith("Rasmga"));
   assert.equal(pic.img, wl[0].img, "rasm savoliga so'z rasmi biriktiriladi");
   assert.equal(JSON.stringify(ex).includes("correct"), false);
@@ -3683,4 +3683,20 @@ test("profil: rasm va ko'rinish sozlamalari — ballar va reytingga ta'sir qilma
   await call("/me/avatar", { data: jpg.toString("base64"), mime: "image/jpeg" }, B.h);
   assert.equal((await call("/me/avatar", {}, B.h, "DELETE")).status, 200);
   assert.equal((await (await call("/me/profile", null, B.h, "GET")).json()).avatar, null);
+});
+
+test("gap tuzish: bir xil so'zlar o'rni va boshqa to'g'ri tartib (alts) qabul qilinadi; tayyor so'z testiga tasodifiy ta'rif qo'shilmaydi", async () => {
+  const { grade } = await import("../server/classroom");
+  const { vocabExam } = await import("../server/classroom-a1");
+  const q = { type: "order", q: "Gap tuzing", words: ["قَرَأَ", "الطَّالِبُ", "الْكِتَابَ."], alts: [["الطَّالِبُ", "قَرَأَ", "الْكِتَابَ."]] };
+  const layout = [{ q: 0, o: [2, 0, 1] }]; // ko'rsatilgan: الْكِتَابَ. / قَرَأَ / الطَّالِبُ
+  assert.equal(grade([q], layout, [[1, 2, 0]]).score, 1, "asosiy tartib");
+  assert.equal(grade([q], layout, [[2, 1, 0]]).score, 1, "ega oldinda — alts");
+  assert.equal(grade([q], layout, [[0, 1, 2]]).score, 0, "noto'g'ri tartib");
+  assert.equal(grade([q], layout, [[1, 1, 0]]).score, 0, "takroriy tanlov");
+  const dup = { type: "order", q: "x", words: ["هٰذَا", "قَلَمٌ", "وَ", "هٰذَا", "كِتَابٌ."] };
+  assert.equal(grade([dup], [{ q: 0, o: [0, 1, 2, 3, 4] }], [[3, 1, 2, 0, 4]]).score, 1, "bir xil so'zlar almashsa ham to'g'ri");
+  const words = [{ ar: "شَايٌ", uz: "choy", def: "شَرَابٌ سَاخِنٌ" }, { ar: "قَهْوَةٌ", uz: "qahva", def: "شَرَابٌ سَاخِنٌ" }] as any;
+  const exam = [{ q: "a", options: ["1", "2"], correct: 0 }];
+  assert.equal(vocabExam({ words, exam }).length, 1);
 });

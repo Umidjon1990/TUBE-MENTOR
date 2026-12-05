@@ -142,12 +142,9 @@ export const vocabBase = (_seconds?: unknown) => VOCAB_SECONDS;
 const GRACE_MS = 30_000;
 export function vocabExam(data: { words: z.infer<typeof wordSchema>[]; exam?: any[]; section?: string }) {
   if (!data.exam?.length) return vocabQuestions(data.words);
-  // Iboralar: «ta’rif» o'rnida qolip yozilgan — tayyor test yetarli.
-  if (data.section === "iboralar") return [...data.exam];
-  const defs = vocabQuestions(data.words, "def");
-  const chosen: any[] = [];
-  while (chosen.length < 8 && defs.length) chosen.push(defs.splice(randomInt(defs.length), 1)[0]);
-  return [...data.exam, ...chosen];
+  // Tayyor test yetarli: tasodifiy «ta’rif» savollari qo'shilmaydi — qisqa ta'riflar bir nechta so'zga mos kelib qolardi
+  // (masalan, «شَرَابٌ سَاخِنٌ» — choy ham, qahva ham).
+  return [...data.exam];
 }
 
 /* ---------------- O'quvchi: dars qismlari ---------------- */

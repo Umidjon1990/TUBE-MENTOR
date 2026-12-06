@@ -13,7 +13,7 @@ import type { Express, Request } from "express";
 import { z } from "zod";
 import { pool } from "./db";
 import { requireAuth } from "./auth";
-import { COUNTED, QUICK_PASS, attemptInfo, stepState } from "./classroom-chain";
+import { COUNTED, QUICK_PASS, attemptInfo, lessonChain, stepState } from "./classroom-chain";
 import { ClassError, PREVIEW_OK, chainPenalty, SECTIONS, answersSchema, courseSections, demoOf, grade, groupStaff, isTestUser, leaderboard, lessonStates, makeLayout, membership, needGroup, notifyUsers, present, questionSchema, requireStaff, route, uuid } from "./classroom";
 
 const P = "/api/platform/class";
@@ -665,6 +665,19 @@ export function registerClassroomFlow(app: Express) {
     }
     rows.sort((a, b) => b.overdue - a.overdue || a.name.localeCompare(b.name));
     return { lessons, rows };
+  }));
+
+  // O'quvchi ko'zi bilan: tanlangan o'quvchining darslar oqimi va har darsdagi topshiriqlar zanjiri (faqat ko'rish).
+  // Shikoyatlarni tekshirish uchun — o'quvchi hisobiga kirmasdan, u nimani ochiq/yopiq ko'rayotganini ko'rsatadi.
+  app.get(P + "/admin/groups/:id/members/:userId/flow", requireStaff, route(async (req) => {
+    const id = uuid.parse(req.params.id), userId = z.string().min(1).max(100).parse(req.params.userId);
+    await needGroup(id, userOf(req), "view");
+    const m = (await pool.query("SELECT COALESCE(NULLIF(m.display_name,''),u.full_name) AS name FROM cls_members m JOIN users u ON u.id=m.user_id WHERE m.group_id=$1 AND m.user_id=$2", [id, userId])).rows[0];
+    if (!m) throw new ClassError(404, "O‘quvchi bu guruhda emas");
+    const flow = await lessonFlow(id, userId, false);
+    const lessons = [];
+    for (const l of flow) lessons.push({ ...l, chain: l.unlocked ? await lessonChain(id, l.id, userId) : [] });
+    return { name: m.name, lessons };
   }));
 
   // O'qituvchi hisoboti: tanlangan dars bo'yicha har o'quvchi — davomat, tezkor, asosiy test, qismlar, vazifalar, jarima; umumiy reyting.

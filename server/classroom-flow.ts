@@ -7,7 +7,8 @@
 // • Jarima ballari oyiga: 6 → 1-ogohlantirish, 10 → 2-ogohlantirish, 12 → darslar avtomatik vaqtincha bloklanadi
 //   (o'qituvchi ochadi). 10-dekabrgacha sinov haftasi: ball yozilmaydi, faqat "ehtimoliy jarima" ogohlantirishi.
 // • Dars bosqichlari: oldindan → jonli dars → tezkor topshiriq (24 soat) → yozuvni ko'rish (≥90%) → asosiy topshiriq.
-//   Tezkor topshiriqdan ≥85% olgan o'quvchi yozuvni ko'rmasdan asosiy topshiriqqa o'tadi.
+//   Darsda qatnashgan (keldi / kechikdi / sababli) o'quvchi yozuvni ko'rmasdan asosiy topshiriqqa o'tadi;
+//   davomati hali qo'yilmagan bo'lsa — tezkor topshiriqdan ≥80% (QUICK_PASS) yetarli. Tezkor: 3 hisobli urinish, o'tmasa 1 jarima.
 import type { Express, Request } from "express";
 import { z } from "zod";
 import { pool } from "./db";
@@ -255,15 +256,16 @@ export async function canWatch(session: any, userId: string, teacher: boolean) {
   return { ok: false as const, request: ex || null };
 }
 
+const ATTENDED: (string | null | undefined)[] = ["present", "late", "excused"];
 /** Darsga kirmagan (yakuniy davomatda «Kelmadi») o'quvchi: tezkor topshiriq yozuvni ≥90% ko'rgach ochiladi, muddati — asosiy topshiriq bilan bir xil. */
 async function absentInfo(sessionId: string | null, userId: string) {
-  if (!sessionId) return { absent: false, watched: 0 };
+  if (!sessionId) return { absent: false, attended: false, watched: 0 };
   const mark = (await pool.query("SELECT status FROM cls_marks WHERE session_id=$1 AND user_id=$2", [sessionId, userId])).rows[0]?.status;
   const watched = (await pool.query("SELECT percent FROM cls_watch WHERE session_id=$1 AND user_id=$2", [sessionId, userId])).rows[0]?.percent || 0;
-  return { absent: mark === "absent", watched };
+  return { absent: mark === "absent", attended: ATTENDED.includes(mark), watched };
 }
 
-/** Asosiy topshiriq ochiqmi: jonli darsi bo'lmagan dars, yozuv ≥90% ko'rilgan, tezkor ≥85%, qo'lda ochilgan yoki yozuv 24 soatda tayyor bo'lmagan. */
+/** Asosiy topshiriq ochiqmi: jonli darsi bo'lmagan dars, darsda qatnashgan, yozuv ≥90% ko'rilgan, tezkor ≥80%, qo'lda ochilgan yoki yozuv 24 soatda tayyor bo'lmagan. */
 export async function mainGate(groupId: string, lessonId: string, userId: string) {
   if (await isTestUser(userId)) return { ok: true, reason: "test" };
   if (await demoOf(groupId)) return { ok: true, reason: "demo" }; // sinov nusxasi: ochiq darsning hamma topshirig'i ochiq
@@ -272,7 +274,9 @@ export async function mainGate(groupId: string, lessonId: string, userId: string
   if ((await pool.query("SELECT 1 FROM cls_unlocks WHERE group_id=$1 AND user_id=$2 AND lesson_id=$3", [groupId, userId, lessonId])).rowCount) return { ok: true, reason: "manual" };
   const watched = (await pool.query("SELECT percent FROM cls_watch WHERE session_id=$1 AND user_id=$2", [t.sessionId, userId])).rows[0]?.percent || 0;
   if (watched >= 90) return { ok: true, reason: "watched" };
-  if (!(await absentInfo(t.sessionId, userId)).absent && ((await quickBest(groupId, userId)).get(lessonId) ?? 0) >= 85) return { ok: true, reason: "skip" };
+  const ab = await absentInfo(t.sessionId, userId);
+  if (ab.attended) return { ok: true, reason: "attended" };
+  if (!ab.absent && ((await quickBest(groupId, userId)).get(lessonId) ?? 0) >= QUICK_PASS) return { ok: true, reason: "skip" };
   if (t.ended && !t.recordingReady && t.quickOpens && Date.now() > t.quickOpens + 24 * H) return { ok: true, reason: "no-recording" };
   return { ok: false, reason: t.ended ? "watch" : "live" };
 }
@@ -376,7 +380,8 @@ async function lessonFlow(groupId: string, userId: string, teacher: boolean) {
     const quickPct = quick.get(s.id) ?? null;
     const hasQuick = (quickQ.get(s.id) || 0) > 0;
     const watched = x.sessionId ? watch.get(x.sessionId) || 0 : 0;
-    const skip = (quickPct ?? 0) >= 85 && mark !== "absent";
+    const attended = ATTENDED.includes(mark);
+    const skip = attended || ((quickPct ?? 0) >= QUICK_PASS && mark !== "absent");
     const task = tasks.get(s.id) || { total: 0, done: 0 };
     const pp = parts.get(s.id) || { total: 0, done: 0 };
     const mainHas = s.has_quiz || task.total > 0 || pp.total > 0;
@@ -389,7 +394,7 @@ async function lessonFlow(groupId: string, userId: string, teacher: boolean) {
     const quickOpen = test || (!!x.quickOpens && x.quickOpens <= now && s.unlocked && (!absent || watched >= 90));
     const quickDue = absent ? x.mainDue : x.quickDue;
     const quickItem = hasQuick ? { key: "quick", state: state(quickPct !== null, quickOpen, quickDue), percent: quickPct, opensAt: x.quickOpens, dueAt: quickDue, afterWatch: absent && watched < 90 } : null;
-    const watchItem = x.sessionId ? { key: "watch", state: state(watched >= 90 || skip, x.ended && x.recordingReady, x.mainDue), percent: watched, skipped: skip && watched < 90, ready: x.recordingReady } : null;
+    const watchItem = x.sessionId ? { key: "watch", state: state(watched >= 90 || skip, x.ended && x.recordingReady, x.mainDue), percent: watched, skipped: skip && watched < 90, attended, ready: x.recordingReady } : null;
     const mainOpen = test || s.unlocked && (!x.sessionId || watched >= 90 || skip || (x.ended && !x.recordingReady && !!x.quickOpens && now > x.quickOpens + 24 * H));
     const mainItem = mainHas ? { key: "main", state: state(mainDone, mainOpen, x.mainDue), best: s.best, passed: s.passed, dueAt: x.mainDue, tasks: task, parts: pp } : null;
     const stars = !s.unlocked ? 0 : (hasQuick ? quickPct !== null : ["present", "late", "excused"].includes(mark || "") || !x.sessionId) ? 1 + ((s.best ?? 0) >= 70 ? 1 : 0) + ((s.best ?? 0) >= 90 && late.has(s.id) ? 1 : 0) : 0;
@@ -513,7 +518,7 @@ export function registerClassroomFlow(app: Express) {
     const info = attemptInfo(prev.n + 1, best, QUICK_PASS, COUNTED, stepState(prev.n, prev.best, QUICK_PASS).done);
     if (info.penalty) await chainPenalty(a.group_id, uid, a.lesson_id, `quick-${a.lesson_id}`, "Tezkor topshiriq");
     // Hisobli urinishda to'g'ri javoblar ko'rsatilmaydi.
-    return { score: g.score, max: g.max, percent, passPercent: QUICK_PASS, passed: percent >= QUICK_PASS, skip: best >= 85, review: null, ...info };
+    return { score: g.score, max: g.max, percent, passPercent: QUICK_PASS, passed: percent >= QUICK_PASS, skip: best >= QUICK_PASS, review: null, ...info };
   }));
 
   /* ---------- O'qituvchi ---------- */

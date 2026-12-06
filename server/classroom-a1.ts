@@ -404,6 +404,13 @@ export async function warmLessonVoices(lessonId: string) {
 }
 
 export function registerClassroomA1(app: Express) {
+  // Tinglash bo'yicha ilgari yozilgan jarima ballari bekor qilinadi (bir marta, takror ishlasa ham zarari yo'q).
+  setTimeout(() => {
+    pool.query(
+      `UPDATE cls_penalties SET cancelled=true WHERE kind='failed' AND NOT cancelled
+         AND ref IN (SELECT 'part-' || p.id::text FROM cls_parts p WHERE p.kind='listening')`,
+    ).then((r) => r.rowCount && console.log(`[tinglash] ${r.rowCount} ta jarima bekor qilindi`)).catch(() => undefined);
+  }, 5000).unref?.();
   // Qism: so'zlar ro'yxati (yodlash uchun — o'quv materiali, maxfiy emas).
   app.get(P + "/groups/:id/parts/:partId/words", requireAuth, route(async (req) => {
     const { part } = await partContext(uuid.parse(req.params.id), uuid.parse(req.params.partId), userOf(req));
@@ -477,7 +484,9 @@ export function registerClassroomA1(app: Express) {
     if (a.practice) return { score: g.score, max: g.max, percent, passed: percent >= a.pass_percent, passPercent: a.pass_percent, review: g.review, overtime, practice: true, nextOpen: true };
     const max = Math.min(COUNTED, a.max_attempts || COUNTED);
     const info = attemptInfo(prev.n + 1, Math.max(prev.best ?? -1, percent), a.pass_percent, max, stepState(prev.n, prev.best, a.pass_percent, max).done);
-    if (info.penalty) await chainPenalty(a.group_id, uid, a.lesson_id, `part-${a.part_id}`, a.title);
+    // Tinglash: 3 urinish qoladi, lekin jarima balli yozilmaydi (o'quvchilar uchun og'ir).
+    if (info.penalty && a.kind !== "listening") await chainPenalty(a.group_id, uid, a.lesson_id, `part-${a.part_id}`, a.title);
+    if (a.kind === "listening") (info as any).penalty = false;
     // Hisobli urinishda to'g'ri javoblar ko'rsatilmaydi — faqat ball.
     return { score: g.score, max: g.max, percent, passed: percent >= a.pass_percent, passPercent: a.pass_percent, review: null, overtime, practice: false, ...info };
   }));

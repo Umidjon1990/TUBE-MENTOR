@@ -38,6 +38,18 @@ const fmt = (d: Date | string) => {
   return `${t.getUTCDate()}-${M[t.getUTCMonth()]}`;
 };
 
+/** Savollar uchun murojaat: Telegram kanal admini. */
+export const PAY_CONTACT = "@zamonaviytalimuz Telegram kanali adminiga";
+const WD = ["yakshanba", "dushanba", "seshanba", "chorshanba", "payshanba", "juma", "shanba"];
+const localDay = (d: Date | number) => new Date(new Date(d).getTime() + TASHKENT).toISOString().slice(0, 10);
+const hhmm = (d: Date | string) => new Date(new Date(d).getTime() + TASHKENT).toISOString().slice(11, 16);
+/** «7-dekabr (dushanba), 18:00» */
+const when = (d: Date | string) => `${fmt(d)} (${WD[new Date(new Date(d).getTime() + TASHKENT).getUTCDay()]}), ${hhmm(d)}`;
+const hoursLeft = (ms: number) => {
+  const h = Math.floor(ms / 3600e3), m = Math.max(1, Math.round((ms % 3600e3) / 60e3));
+  return h ? `${h} soat${m >= 5 ? ` ${m} daqiqa` : ""}` : `${m} daqiqa`;
+};
+
 export type BillingState = "off" | "blocked" | "exempt" | "paid" | "review" | "promise" | "trial" | "grace" | "overdue";
 type MemberRow = { trial_until: Date | null; paid_until: Date | null; promise_until: Date | null; billing_exempt: boolean; billing_blocked?: boolean; removal_due_at?: Date | null };
 type GroupRow = { billing_enabled: boolean; grace_days: number; trial_days: number; monthly_price: number | null };
@@ -134,7 +146,7 @@ export function registerClassBilling(app: Express) {
       const b = await memberBilling(groupId, uid);
       if (!b || b.row.status !== "active" || (await isTestUser(uid))) return next();
       if (b.locked) {
-        res.status(403).json({ message: "To‘lov muddati o‘tgan. Darslar to‘lov tasdiqlangach yana ochiladi — «Kurs to‘lovi» bo‘limiga o‘ting.", code: "billing_locked" });
+        res.status(403).json({ message: `To‘lov qilinmagani uchun darslar yopildi. «Kurs to‘lovi» bo‘limida to‘lov qilib chekni yuboring — tasdiqlangach darslar ochiladi. Savollar bo‘yicha ${PAY_CONTACT} yozing.`, code: "billing_locked" });
         return;
       }
       // Intizom bloki (12 jarima balli): darslar yopiq, «Intizom» sahifasi (flow) ochiq qoladi.
@@ -501,7 +513,7 @@ async function once(groupId: string, userId: string, kind: string, ref: string) 
 }
 
 let lastRun = 0;
-export async function runBilling(force = false) {
+export async function runBilling(force = false, at = Date.now()) {
   if (!force && Date.now() - lastRun < 5 * 60e3) return;
   lastRun = Date.now();
   await seedBilling();
@@ -514,7 +526,7 @@ export async function runBilling(force = false) {
         WHERE g.billing_enabled AND NOT g.archived AND m.status='active' AND NOT u.is_test`,
     )
   ).rows;
-  const now = Date.now();
+  const now = at;
   const send = (r: any, title: string, body: string, ref: string, urgent = false) =>
     notifyUsers([r.user_id], r.group_id, { title, body: `${r.group_name}: ${body}`, path: "tolov", ref, urgent, tag: "billing" });
   for (const r of rows) {
@@ -530,11 +542,27 @@ export async function runBilling(force = false) {
       continue;
     }
     if (s.state === "trial" && r.trial_until) {
+      // To'lov muddati kuni: ertalab (9:00), tushdan keyin (13:00) va tugashiga 1 soat qolganda; undan oldin — 2 kun qolganda.
       const ref = new Date(r.trial_until).toISOString();
-      if (left(r.trial_until) <= DAY && (await once(r.group_id, r.user_id, "trial-0", ref)))
-        await send(r, "Sinov darslari bugun tugaydi", "Darslar yoqqan bo‘lsa, «Kurs to‘lovi» bo‘limida to‘lov qilib chekni yuboring.", `trial0-${r.group_id}-${r.user_id}-${ref}`);
-      else if (left(r.trial_until) <= 2 * DAY && (await once(r.group_id, r.user_id, "trial-2", ref)))
-        await send(r, "Sinov darslari tugashiga 2 kun qoldi", `Sinov ${fmt(r.trial_until)}da tugaydi. Davom etish uchun kurs to‘lovini qiling.`, `trial2-${r.group_id}-${r.user_id}-${ref}`);
+      const ms = left(r.trial_until);
+      const today = localDay(now) === localDay(r.trial_until);
+      const tomorrow = localDay(now + DAY) === localDay(r.trial_until);
+      const hour = new Date(now + TASHKENT).getUTCHours();
+      const at = hhmm(r.trial_until);
+      const tail = ` To‘lanmasa, darslar yopiladi. Savollar bo‘yicha ${PAY_CONTACT} yozing.`;
+      if (ms <= 3600e3) {
+        if (await once(r.group_id, r.user_id, "trial-1h", ref))
+          await send(r, `Darslar ${hoursLeft(ms)}dan keyin yopiladi`, `To‘lov muddati bugun soat ${at}da tugaydi. «Kurs to‘lovi» bo‘limida to‘lov qilib chekni yuboring.${tail}`, `trial1h-${r.group_id}-${r.user_id}-${ref}`, true);
+      } else if (today && hour >= 13) {
+        if (await once(r.group_id, r.user_id, "trial-noon", ref))
+          await send(r, `To‘lov muddati bugun ${at}da tugaydi`, `${hoursLeft(ms)} qoldi. «Kurs to‘lovi» bo‘limida to‘lov qilib chekni yuboring.${tail}`, `trialnoon-${r.group_id}-${r.user_id}-${ref}`, true);
+      } else if (today && hour >= 9) {
+        if (await once(r.group_id, r.user_id, "trial-am", ref))
+          await send(r, "Bugun — kurs to‘lovi kuni", `To‘lovni bugun soat ${at}gacha qiling va chekni «Kurs to‘lovi» bo‘limiga yuboring.${tail}`, `trialam-${r.group_id}-${r.user_id}-${ref}`, true);
+      } else if (ms <= 2 * DAY && !today) {
+        if (await once(r.group_id, r.user_id, "trial-2", ref))
+          await send(r, tomorrow ? `To‘lov muddati — ertaga ${at}gacha` : `To‘lov muddati — ${when(r.trial_until)}`, `Kurs to‘lovini ${when(r.trial_until)}gacha qiling va chekni «Kurs to‘lovi» bo‘limiga yuboring.${tail}`, `trial2-${r.group_id}-${r.user_id}-${ref}`);
+      }
     }
     if (s.state === "paid" && r.paid_until) {
       const ref = new Date(r.paid_until).toISOString();
@@ -556,7 +584,7 @@ export async function runBilling(force = false) {
     if (s.state === "grace" && s.dueAt && (await once(r.group_id, r.user_id, "grace", s.dueAt.toISOString())))
       await send(r, "To‘lov muddati o‘tdi", `Darslar ${fmt(s.lockAt!)}da yopiladi. To‘lov qilib chekni yuboring.`, `grace-${r.group_id}-${r.user_id}-${s.dueAt.toISOString()}`, true);
     if (s.state === "overdue" && s.dueAt && (await once(r.group_id, r.user_id, "locked", s.dueAt.toISOString())))
-      await send(r, "Darslar yopildi", "To‘lov qilinmagani uchun darslar vaqtincha yopildi. Chekni yuborsangiz, tasdiqlangach yana ochiladi.", `locked-${r.group_id}-${r.user_id}-${s.dueAt.toISOString()}`, true);
+      await send(r, "Darslar yopildi", `To‘lov qilinmagani uchun darslar vaqtincha yopildi. «Kurs to‘lovi» bo‘limida chekni yuborsangiz, tasdiqlangach yana ochiladi. Savollar bo‘yicha ${PAY_CONTACT} yozing.`, `locked-${r.group_id}-${r.user_id}-${s.dueAt.toISOString()}`, true);
   }
 }
 

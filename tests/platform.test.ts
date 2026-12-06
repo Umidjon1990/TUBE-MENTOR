@@ -2851,6 +2851,31 @@ test("sinfxona to'lovi: sinov haftasi, chek, tasdiqlash, nasiya, darslarni yopis
   assert.equal((await (await get(`/groups/${group.id}/billing`, S2.h)).json()).info.state, "blocked");
   assert.equal((await call(`/admin/groups/${group.id}/members/${S2.id}/billing`, { blocked: false, promiseUntil: later }, T.h, "PUT")).status, 200);
   assert.equal((await get(`/groups/${group.id}/lessons`, S2.h)).status, 200);
+
+  // To'lov muddati kuni eslatmalari: kechasi — «ertaga», ertalab 9:00, tushdan keyin 13:00, tugashiga 1 soat qolganda; keyin — yopiladi.
+  const due = Date.parse("2030-01-07T18:00:00+05:00");
+  await pool.query("DELETE FROM cls_payments WHERE group_id=$1 AND user_id=$2 AND status='pending'", [group.id, S1.id]);
+  await pool.query("UPDATE cls_groups SET grace_days=0 WHERE id=$1", [group.id]);
+  await pool.query("UPDATE cls_members SET paid_until=NULL, promise_until=NULL, billing_exempt=false, trial_until=$3 WHERE group_id=$1 AND user_id=$2", [group.id, S1.id, new Date(due)]);
+  const kinds = async () => (await pool.query("SELECT kind FROM cls_billing_notices WHERE group_id=$1 AND user_id=$2 AND kind LIKE 'trial%' AND ref=$3 ORDER BY kind", [group.id, S1.id, new Date(due).toISOString()])).rows.map((r: any) => r.kind);
+  const { setClassNotifier } = await import("../server/classroom");
+  const notes: any[] = [];
+  setClassNotifier(async (_u, _g, n) => void notes.push(n));
+  const at = (h: number, m = 0, dayBefore = false) => Date.parse(`2030-01-0${dayBefore ? 6 : 7}T${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:00+05:00`);
+  await runBilling(true, at(10, 0, true));
+  await runBilling(true, at(8, 0));
+  assert.deepEqual(await kinds(), ["trial-2"]);
+  await runBilling(true, at(9, 5));
+  await runBilling(true, at(13, 5));
+  await runBilling(true, at(13, 30));
+  await runBilling(true, at(17, 5));
+  assert.deepEqual(await kinds(), ["trial-1h", "trial-2", "trial-am", "trial-noon"]);
+  const msg = notes.find((n) => n.ref?.startsWith("trial2-"))!;
+  assert.match(msg.title, /ertaga 18:00gacha/);
+  assert.match(msg.body, /7-yanvar \(dushanba\), 18:00gacha.*@zamonaviytalimuz/);
+  await runBilling(true, at(18, 1));
+  assert.equal((await pool.query("SELECT count(*)::int AS n FROM cls_billing_notices WHERE group_id=$1 AND user_id=$2 AND kind='locked'", [group.id, S1.id])).rows[0].n, 1);
+  setClassNotifier((await import("../server/classroom-notify")).enqueueClassNotice);
 });
 
 test("yodlash videosi: o'qituvchi videoni ko'radi, AI faqat bo'laklarni tekshiradi, shubhalilari oldinda, muddat o'tsa video o'chadi", async () => {

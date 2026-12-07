@@ -318,8 +318,8 @@ export async function submitRecitation(input: { groupId: string; taskId: string;
   if (video) await store.put(videoKey!, video, vMime!);
   // Yuz suratlari serverga saqlanmaydi (biometrik ma'lumot): faqat raqamli kamera hisoboti qoladi.
   const snaps: Buffer[] = [];
-  const due = (await pool.query("SELECT due_at FROM cls_group_lessons WHERE group_id=$1 AND lesson_id=$2", [input.groupId, task.lesson_id])).rows[0]?.due_at;
-  const late = !!due && new Date(due).getTime() < Date.now();
+  const dueMs = await (await import("./classroom-flow")).mainDueFor(input.groupId, task.lesson_id, input.userId);
+  const late = dueMs != null && dueMs < Date.now();
   await pool.query(
     `UPDATE cls_submissions SET status='replaced' WHERE task_id=$1 AND group_id=$2 AND user_id=$3 AND status IN ('submitted','returned'${test ? ",'graded'" : ""})`,
     [task.id, input.groupId, input.userId],

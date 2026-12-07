@@ -223,11 +223,26 @@ async function timings(groupId: string) {
     const ended = !!s && (s.status === "ended" || !!s.finalized_at);
     const quickOpens = s ? (ended ? new Date(s.ended_at || s.starts_at).getTime() + (s.ended_at ? 0 : s.duration_minutes * 60000) : null) : r.opens_at ? new Date(r.opens_at).getTime() : null;
     const next = rows.slice(i + 1).find((x: any) => x.opens_at);
-    // Jonli darsdan keyin: tezkor topshiriq — 1 soat, qolgan vazifalar — guruh muddati (standart 24 soat).
+    // Jonli darsdan keyin: tezkor topshiriq ham, qolgan vazifalar ham — guruh muddati (task_hours, standart 48 soat).
     const mainDue = s && quickOpens ? quickOpens + (r.task_hours || 48) * H : next ? new Date(next.opens_at).getTime() : r.due_at ? new Date(r.due_at).getTime() : quickOpens ? quickOpens + 7 * 24 * H : null;
-    map.set(r.id, { sessionId: s?.id || null, finalized: !!s?.finalized_at, recordingReady: s?.recording_state === "ready", quickOpens, quickDue: quickOpens ? quickOpens + (s ? 1 : 24) * H : null, mainDue, ended });
+    map.set(r.id, { sessionId: s?.id || null, finalized: !!s?.finalized_at, recordingReady: s?.recording_state === "ready", quickOpens, quickDue: quickOpens ? quickOpens + (r.task_hours || 48) * H : null, mainDue, ended });
   });
   return map;
+}
+/**
+ * Asosiy topshiriq muddati — o'quvchi ekranida ko'rsatiladigan muddat bilan AYNAN bir xil:
+ * jonli dars tugagan paytdan + guruh muddati (task_hours); guruhga kech qo'shilgan o'quvchi uchun qo'shilgandan 48 soat.
+ * Kechikish jarimasi shu muddatga qarab hisoblanadi (eski cls_group_lessons.due_at emas).
+ * Sinov nusxasi va test foydalanuvchida muddat yo'q (null).
+ */
+export async function mainDueFor(groupId: string, lessonId: string, userId: string): Promise<number | null> {
+  if (await isTestUser(userId)) return null;
+  if (await demoOf(groupId)) return null;
+  const x = (await timings(groupId)).get(lessonId);
+  if (!x) return null;
+  const joined = (await pool.query("SELECT joined_at FROM cls_members WHERE group_id=$1 AND user_id=$2", [groupId, userId])).rows[0]?.joined_at;
+  if (joined && x.quickOpens && x.quickOpens < new Date(joined).getTime()) return Math.max(x.mainDue ?? 0, new Date(joined).getTime() + 48 * H);
+  return x.mainDue;
 }
 async function quickBest(groupId: string, userId: string) {
   return new Map<string, number>((await pool.query(
@@ -299,7 +314,7 @@ export async function penalizeOverdue(now = Date.now()) {
              AND NOT EXISTS(SELECT 1 FROM cls_quick_attempts a WHERE a.group_id=$1 AND a.lesson_id=$2 AND a.user_id=m.user_id AND a.submitted_at <= $3)`,
           [g.id, lessonId, new Date(x.quickDue), x.sessionId],
         )).rows;
-        for (const r of late) await addPenalty(g.id, r.user_id, "quick", lessonId, "Tezkor topshiriq muddatida (dars tugagach 1 soatda) bajarilmadi", now);
+        for (const r of late) await addPenalty(g.id, r.user_id, "quick", lessonId, "Tezkor topshiriq muddatida (dars tugagach 48 soat ichida) bajarilmadi", now);
       }
       if (main.has(lessonId) && x.mainDue && x.mainDue < now && x.mainDue > now - 48 * H) {
         const late = (await pool.query(

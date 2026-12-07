@@ -7,7 +7,7 @@ import { z } from "zod";
 import { pool } from "./db";
 import { requireAuth } from "./auth";
 import { currentOffer, isPreapproved, recordAgreement } from "./classroom-enroll";
-import { mainGate } from "./classroom-flow";
+import { mainDueFor, mainGate } from "./classroom-flow";
 import { OFFER_CONSENTS } from "./offer-draft";
 
 export class ClassError extends Error {
@@ -88,7 +88,7 @@ const groupSettings = z.object({
   archived: z.boolean().optional(),
   offerRequired: z.boolean().optional(),
   discipline: z.boolean().optional(),
-  /** Darsdan keyingi vazifalar muddati, soat (tezkor topshiriq doim 1 soat). */
+  /** Darsdan keyingi vazifalar muddati, soat (tezkor topshiriq ham shu muddatda). */
   taskHours: z.number().int().min(2).max(168).optional(),
   freeRecording: z.boolean().optional(),
   /** Kamera nazorati qat'iy: qoidabuzarlikda yozuv qabul qilinmaydi (false — faqat ogohlantirish). */
@@ -861,6 +861,9 @@ export function registerClassroom(app: Express) {
     const id = uuid.parse(req.params.id), uid = userOf(req);
     const answers = answersSchema.parse(req.body).answers;
     let after: null | (() => Promise<void>) = null; // jarima — ulanish bo'shatilgach (pool to'lib qolmasin)
+    // Muddat ekrandagi bilan bir xil hisoblanadi (ulanish olinishidan oldin — pool band bo'lmasin).
+    const pre = (await pool.query("SELECT group_id, lesson_id FROM cls_attempts WHERE id=$1 AND user_id=$2", [id, uid])).rows[0];
+    const dueMs = pre ? await mainDueFor(pre.group_id, pre.lesson_id, uid) : null;
     const c = await pool.connect();
     try {
       await c.query("BEGIN");
@@ -869,7 +872,7 @@ export function registerClassroom(app: Express) {
       const quiz = (await c.query("SELECT questions FROM cls_quizzes WHERE lesson_id=$1", [a.lesson_id])).rows[0] || fail(404, "Test topilmadi");
       const g = grade(quiz.questions, a.layout, a.layout.map((_: unknown, i: number) => answers[i] ?? null));
       const percent = Math.round((g.score / Math.max(1, g.max)) * 100);
-      const late = !!a.due_at && new Date(a.due_at).getTime() < Date.now();
+      const late = dueMs != null && dueMs < Date.now();
       const effective = late ? Math.round(percent * (1 - a.late_penalty / 100)) : percent;
       const pass = (await c.query("SELECT pass_percent FROM cls_lessons WHERE id=$1", [a.lesson_id])).rows[0].pass_percent;
       if (a.practice) {

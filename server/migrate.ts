@@ -61,6 +61,7 @@ export async function migrateDatabase() {
       "0046_discipline_reset.sql",
       "0047_task_chain.sql",
       "0048_payment_deadline.sql",
+      "0049_payment_discount.sql",
     ]) {
       const exists = await client.query(
         "SELECT 1 FROM tube_migrations WHERE name=$1",

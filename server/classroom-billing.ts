@@ -301,8 +301,8 @@ export function registerClassBilling(app: Express) {
     const payments = billed.length
       ? (
           await pool.query(
-            `SELECT p.id,p.group_id,p.user_id,p.amount,p.paid_on,p.note,p.status,p.reason,p.created_at,p.file_mime,p.period_to,p.decided_at,p.source,p.method,p.full_amount,
-                    COALESCE(NULLIF(m.display_name,''),u.full_name) AS name, g.name AS group_name, m.paid_until, m.joined_at, d.full_name AS decided_by_name
+            `SELECT p.id,p.group_id,p.user_id,p.amount,p.paid_on,p.note,p.status,p.reason,p.created_at,p.file_mime,p.period_to,p.decided_at,p.source,p.method,p.full_amount,p.discount,
+                    COALESCE(NULLIF(m.display_name,''),u.full_name) AS name, g.name AS group_name, g.monthly_price, m.paid_until, m.joined_at, d.full_name AS decided_by_name
                FROM cls_payments p JOIN users u ON u.id=p.user_id JOIN cls_groups g ON g.id=p.group_id
                LEFT JOIN cls_members m ON m.group_id=p.group_id AND m.user_id=p.user_id
                LEFT JOIN users d ON d.id=p.decided_by
@@ -313,7 +313,8 @@ export function registerClassBilling(app: Express) {
         ).rows
       : [];
     for (const p of payments as any[]) {
-      p.suggestedUntil = nextPeriod(p).to;
+      p.suggestedUntil = p.monthUntil = nextPeriod(p).to;
+      p.expectedAmount = p.monthly_price ? Number(p.monthly_price) : null;
       // Kech qo'shilganning birinchi to'lovi: guruh davri oxirigacha va kutilgan summa (qolgan darslar).
       if (!p.paid_until && p.joined_at) {
         const cyc = await cyclePricing(p.group_id, new Date(p.joined_at));
@@ -335,6 +336,7 @@ export function registerClassBilling(app: Express) {
       action: z.enum(["approve", "reject"]),
       reason: z.string().trim().max(300).optional(),
       paidUntil: ymd.optional(),
+      discount: z.boolean().optional(),
     }).parse(req.body);
     await decidePayment(pid, me, b);
     return { ok: true };
@@ -377,13 +379,13 @@ export function registerClassBilling(app: Express) {
     if (!m) fail(404, "O‘quvchi topilmadi");
     const payments = (
       await pool.query(
-        `SELECT p.id,p.amount,p.paid_on,p.note,p.status,p.reason,p.source,p.method,p.full_amount,p.period_from,p.period_to,p.created_at,p.decided_at,
+        `SELECT p.id,p.amount,p.paid_on,p.note,p.status,p.reason,p.source,p.method,p.full_amount,p.discount,p.period_from,p.period_to,p.created_at,p.decided_at,
                 (p.file_key IS NOT NULL) AS has_file, d.full_name AS decided_by_name
            FROM cls_payments p LEFT JOIN users d ON d.id=p.decided_by WHERE p.group_id=$1 AND p.user_id=$2 ORDER BY p.created_at DESC LIMIT 50`,
         [id, userId],
       )
     ).rows;
-    return { payments, price: group.monthly_price, perLesson: group.monthly_price ? Math.round(group.monthly_price / LESSONS_PER_MONTH) : null, lessonsPerMonth: LESSONS_PER_MONTH, expected: await expectedAmount(id, m) };
+    return { payments, price: group.monthly_price, perLesson: group.monthly_price ? Math.round(group.monthly_price / LESSONS_PER_MONTH) : null, lessonsPerMonth: LESSONS_PER_MONTH, expected: await expectedAmount(id, m), monthUntil: nextPeriod(m).to };
   }));
 
   /** Qo'lda to'lov kiritish: o'quvchi chekni saytga yubora olmagan (naqd, karta, boshqa). Darhol tasdiqlangan. */
@@ -398,12 +400,13 @@ export function registerClassBilling(app: Express) {
       paidUntil: ymd,
       method: z.enum(["cash", "card", "other"]).default("card"),
       note: z.string().trim().max(300).optional(),
+      discount: z.boolean().optional(),
     }).parse(req.body);
     const to = endOfDay(b.paidUntil);
     if (to.getTime() <= Date.now()) fail(400, "«Qaysi sanagacha» bugundan keyin bo‘lishi kerak");
     const m = (await pool.query("SELECT * FROM cls_members WHERE group_id=$1 AND user_id=$2 AND status='active'", [id, userId])).rows[0];
     if (!m) fail(404, "O‘quvchi topilmadi");
-    const full = await expectedAmount(id, m);
+    const full = b.discount ? b.amount : await expectedAmount(id, m);
     const from = m.paid_until && new Date(m.paid_until).getTime() > Date.now() ? new Date(m.paid_until) : new Date();
     const c = await pool.connect();
     let pid = 0;
@@ -411,9 +414,9 @@ export function registerClassBilling(app: Express) {
       await c.query("BEGIN");
       pid = (
         await c.query(
-          `INSERT INTO cls_payments(group_id,user_id,amount,paid_on,note,status,source,method,full_amount,period_from,period_to,decided_by,decided_at)
-           VALUES($1,$2,$3,$4,$5,'approved','manual',$6,$7,$8,$9,$10,now()) RETURNING id`,
-          [id, userId, b.amount, b.paidOn, b.note || null, b.method, full, from, to, me],
+          `INSERT INTO cls_payments(group_id,user_id,amount,paid_on,note,status,source,method,full_amount,period_from,period_to,decided_by,decided_at,discount)
+           VALUES($1,$2,$3,$4,$5,'approved','manual',$6,$7,$8,$9,$10,now(),$11) RETURNING id`,
+          [id, userId, b.amount, b.paidOn, b.note || null, b.method, full, from, to, me, !!b.discount],
         )
       ).rows[0].id;
       await c.query("UPDATE cls_members SET paid_until=$3, promise_until=NULL, removal_due_at=NULL, billing_blocked=false WHERE group_id=$1 AND user_id=$2", [id, userId, to]);
@@ -591,7 +594,7 @@ export async function runBilling(force = false, at = Date.now()) {
 /**
  * Chek bo'yicha qaror (sayt va Telegram bot shu funksiyani chaqiradi). Qaror qilingach botdagi kartochkalar yangilanadi.
  */
-export async function decidePayment(pid: number, me: string, b: { action: "approve" | "reject"; reason?: string; paidUntil?: string }) {
+export async function decidePayment(pid: number, me: string, b: { action: "approve" | "reject"; reason?: string; paidUntil?: string; discount?: boolean }) {
   let until: Date | null = null;
   const head = (await pool.query("SELECT group_id FROM cls_payments WHERE id=$1", [pid])).rows[0];
   if (!head) fail(404, "Chek topilmadi");
@@ -614,12 +617,13 @@ export async function decidePayment(pid: number, me: string, b: { action: "appro
     } else {
       let period = nextPeriod({ paid_until: m?.paid_until, joined_at: m?.joined_at });
       // Davr o'rtasida qo'shilgan: birinchi to'lov guruh davri oxirigacha (keyin hamma bilan birga to'laydi).
-      if (m && !m.paid_until && cyc && cyc.held > 0 && cyc.cycleEnd.getTime() > Date.now()) period = { from: new Date(m.joined_at), to: cyc.cycleEnd };
+      // Chegirmali to'lov: summadan qat'i nazar to'liq bir oy.
+      if (!b.discount && m && !m.paid_until && cyc && cyc.held > 0 && cyc.cycleEnd.getTime() > Date.now()) period = { from: new Date(m.joined_at), to: cyc.cycleEnd };
       const to = b.paidUntil ? endOfDay(b.paidUntil) : period.to;
       if (to.getTime() <= Date.now()) fail(400, "To‘lov sanasi bugundan keyin bo‘lishi kerak");
-      await c.query("UPDATE cls_payments SET status='approved', period_from=$2, period_to=$3, decided_by=$4, decided_at=now(), full_amount=$5 WHERE id=$1", [pid, period.from, to, me, full]);
+      await c.query("UPDATE cls_payments SET status='approved', period_from=$2, period_to=$3, decided_by=$4, decided_at=now(), full_amount=$5, discount=$6 WHERE id=$1", [pid, period.from, to, me, b.discount ? p.amount : full, !!b.discount]);
       if (m) await c.query("UPDATE cls_members SET paid_until=$3, promise_until=NULL, removal_due_at=NULL, billing_blocked=false WHERE group_id=$1 AND user_id=$2", [p.group_id, p.user_id, to]);
-      notice = { user: p.user_id, group: p.group_id, title: "To‘lov tasdiqlandi", body: `Rahmat! Kurs ${fmt(to)}gacha to‘langan.` };
+      notice = { user: p.user_id, group: p.group_id, title: "To‘lov tasdiqlandi", body: `Rahmat! ${b.discount ? "Chegirmali to‘lov qabul qilindi. " : ""}Kurs ${fmt(to)}gacha to‘langan.` };
       until = to;
     }
     await c.query("COMMIT");
@@ -666,6 +670,6 @@ export async function paymentPreview(pid: number) {
   }
   return {
     name: p.name as string, phone: p.phone as string | null, groupName: p.group_name as string, amount: Number(p.amount), paidOn: p.paid_on, createdAt: p.created_at, note: p.note as string | null,
-    paidUntil: p.paid_until, trialUntil: p.trial_until, suggestedUntil, expectedAmount, remainingLessons, fileKey: p.file_key as string, fileMime: p.file_mime as string, status: p.status as string,
+    paidUntil: p.paid_until, trialUntil: p.trial_until, suggestedUntil, monthUntil: nextPeriod(p).to, expectedAmount, remainingLessons, fileKey: p.file_key as string, fileMime: p.file_mime as string, status: p.status as string,
   };
 }

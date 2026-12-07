@@ -195,6 +195,7 @@ async function paymentCard(chatId: string, userId: string, pid: number) {
     `Yuborildi: ${when(p.createdAt)}`,
     `Hozir: ${p.paidUntil ? `${day(p.paidUntil)}gacha to‘langan` : p.trialUntil ? `sinov ${day(p.trialUntil)}gacha` : "to‘lanmagan"}`,
     `Tasdiqlansa: ${day(p.suggestedUntil)}gacha`,
+    `Chegirmali tasdiqlansa: ${day(p.monthUntil)}gacha (to‘liq oy)`,
     ...(p.note ? [`Izoh: ${p.note}`] : []),
   ];
   const file = await readFile(p.fileKey, p.fileMime, `chek-${pid}`);
@@ -203,6 +204,7 @@ async function paymentCard(chatId: string, userId: string, pid: number) {
       { text: "✅ Tasdiqlash", callback_data: `cp:ok:${pid}` },
       { text: "❌ Rad etish", callback_data: `cp:no:${pid}` },
     ],
+    [{ text: "🏷 Chegirmali — to‘liq oy", callback_data: `cp:dc:${pid}` }],
     [{ text: "🌐 Saytda ochish", url: await siteLink(userId, "/ustoz/moliya") }],
   ]);
 }
@@ -357,7 +359,7 @@ export async function handleStaffUpdate(update: Update, telegramId: string, chat
   const data = update.callback_query?.data || "";
   const text = (update.message?.text || "").trim();
   const replyTo = update.message?.reply_to_message?.message_id;
-  const cb = /^(cp|jr|or):(ok|no|sc|rt):([0-9a-f-]{1,36})$/i.exec(data);
+  const cb = /^(cp|jr|or):(ok|no|sc|rt|dc):([0-9a-f-]{1,36})$/i.exec(data);
   const menu = /^(\/menu|\/start|menyu)$/i.test(text) || /^(💳|🆕|🎤|ℹ️)/.test(text);
   if (!cb && !menu && !(replyTo && text)) return false;
   const st = await staffOf(telegramId, chatId);
@@ -375,6 +377,12 @@ export async function handleStaffUpdate(update: Update, telegramId: string, chat
     }
     if (kind === "or" && !UUID.test(ref)) return true;
     try {
+      if (act === "dc" && kind === "cp") {
+        const { decidePayment } = await import("./classroom-billing");
+        const r = await decidePayment(Number(ref), st.id, { action: "approve", discount: true });
+        await say(chatId, `✅ ${r.name}: chegirmali to‘lov tasdiqlandi${r.until ? `, ${day(r.until)}gacha` : ""}.`, { reply_markup: await menuMarkup(st) });
+        return true;
+      }
       if (act === "ok") {
         if (kind === "cp") {
           const { decidePayment } = await import("./classroom-billing");

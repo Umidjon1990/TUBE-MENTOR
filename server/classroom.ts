@@ -873,7 +873,8 @@ export function registerClassroom(app: Express) {
       const g = grade(quiz.questions, a.layout, a.layout.map((_: unknown, i: number) => answers[i] ?? null));
       const percent = Math.round((g.score / Math.max(1, g.max)) * 100);
       const late = dueMs != null && dueMs < Date.now();
-      const effective = late ? Math.round(percent * (1 - a.late_penalty / 100)) : percent;
+      // Kechikkan ish uchun ball KAMAYTIRILMAYDI: natija haqiqiy foiz. Jarima — faqat jarima ballari (muddatda topshirilmasa yoki 3 urinishda 80% ga yetmasa).
+      const effective = percent;
       const pass = (await c.query("SELECT pass_percent FROM cls_lessons WHERE id=$1", [a.lesson_id])).rows[0].pass_percent;
       if (a.practice) {
         // Mashq: natija ko'rsatiladi, lekin hisobga olinmaydi (percent bo'sh — eng yaxshi natija va reytingga kirmaydi).

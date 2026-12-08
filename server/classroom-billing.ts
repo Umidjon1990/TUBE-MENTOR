@@ -111,6 +111,8 @@ async function memberBilling(groupId: string, userId: string) {
 
 /** O'quvchiga ko'rsatiladigan to'lov holati (guruh bosh sahifasi va «Kurs to'lovi» uchun). */
 export async function billingInfo(groupId: string, userId: string) {
+  // Sinov hisobi («o'quvchi sifatida kirish»): to'lov qulfi va ogohlantirishlar ko'rsatilmaydi.
+  if (await isTestUser(userId)) return null;
   const b = await memberBilling(groupId, userId);
   if (!b || b.state === "off") return null;
   const r = b.row;

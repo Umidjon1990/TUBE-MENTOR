@@ -27,6 +27,8 @@ const fail = (status: number, message: string): never => {
 const segSchema = z.object({
   /** Matn. */
   t: z.string().trim().min(1).max(1500),
+  /** Ovoz uchun matn (agar ekrandagi matndan farq qilsa: tatvil, harakat belgilari o'qib yuborilmasligi uchun). */
+  s: z.string().trim().min(1).max(1500).optional(),
   /** Til: ar — arabcha, uz — o'zbekcha. */
   l: z.enum(["ar", "uz"]),
   /** Shu bo'lak o'qilayotganda ajratib ko'rsatiladigan joy (scene.focus indeksi). */
@@ -117,7 +119,7 @@ function pump() {
 }
 function segsOf(d: Stored) {
   const seen = new Map<string, { text: string; lang: "ar" | "uz" }>();
-  for (const s of d.sections) for (const sc of s.scenes) for (const g of sc.segs) seen.set(ttsHashOf(g.t, g.l), { text: g.t, lang: g.l });
+  for (const s of d.sections) for (const sc of s.scenes) for (const g of sc.segs) seen.set(ttsHashOf(g.s || g.t, g.l), { text: g.s || g.t, lang: g.l });
   return seen;
 }
 async function cachedHashes(hashes: string[]) {
@@ -231,7 +233,7 @@ export function registerClassVideo(app: Express) {
         page: sc.page,
         focus: sc.focus,
         segs: sc.segs.map((g) => {
-          const h = ttsHashOf(g.t, g.l);
+          const h = ttsHashOf(g.s || g.t, g.l);
           return { t: g.t, l: g.l, f: g.f, a: have.has(h) ? `${P}/tts-file/${h}` : null };
         }),
       })),

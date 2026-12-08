@@ -194,13 +194,19 @@ async function getWithRetry(key: string) {
     }
   }
 }
-async function ttsUrl(text: string, lang: "ar" | "uz" = "ar", cacheOnly = false) {
+/** Ovoz xeshi (kesh kaliti): ovoz, model, til va matn. Video darslar ovozi tayyor-yo'qligini shu orqali bilib oladi. */
+export function ttsHashOf(text: string, lang: "ar" | "uz" = "ar") {
+  const voice = process.env.ELEVENLABS_VOICE_ID, model = process.env.CLASS_TTS_MODEL || "eleven_v4";
+  if (lang === "uz") text = speakUz(text);
+  return createHash("sha256").update(`${voice}|${model}|${lang}|${text}`).digest("hex").slice(0, 40);
+}
+export async function ttsUrl(text: string, lang: "ar" | "uz" = "ar", cacheOnly = false) {
   const key = process.env.ELEVENLABS_API_KEY, voice = process.env.ELEVENLABS_VOICE_ID;
   // Eng sifatli model — Eleven v4 (arabcha ham, o'zbekcha ham). Til kodi aniq beriladi: o'zbekcha so'z arabcha
   // talaffuzda o'qilmaydi. Model va til xeshga kiradi — almashsa, ovozlar qayta yaratiladi.
   const model = process.env.CLASS_TTS_MODEL || "eleven_v4";
+  const hash = ttsHashOf(text, lang);
   if (lang === "uz") text = speakUz(text);
-  const hash = createHash("sha256").update(`${voice}|${model}|${lang}|${text}`).digest("hex").slice(0, 40);
   const cached = (await pool.query("SELECT hash FROM cls_tts WHERE hash=$1", [hash])).rows[0];
   if (cached) return `${P}/tts-file/${hash}`;
   // Sinov havolasi mehmonlari faqat tayyor ovozlarni eshitadi — yangi ovoz (ElevenLabs krediti) yaratilmaydi.

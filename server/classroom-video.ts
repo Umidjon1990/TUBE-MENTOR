@@ -287,9 +287,12 @@ export function registerClassVideo(app: Express) {
   // Server qayta ishga tushganda tugamagan ovoz yaratishni davom ettiradi.
   setTimeout(async () => {
     try {
-      for (const r of (await pool.query("SELECT data FROM cls_video_lessons")).rows) await ensureAudio(r.data as Stored);
-    } catch {
-      /* jadval hali yo'q bo'lishi mumkin */
+      for (const r of (await pool.query("SELECT source_key,data FROM cls_video_lessons")).rows) {
+        const a = await ensureAudio(r.data as Stored);
+        console.log(`[video] ${r.source_key}: ovoz tayyor ${a.ready}/${a.total}, navbatda ${queue.length}`);
+      }
+    } catch (e: any) {
+      console.warn("[video] boshlang'ich tekshiruv:", String(e?.message || e).slice(0, 200));
     }
   }, 45_000).unref?.();
 }

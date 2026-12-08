@@ -217,6 +217,7 @@ export async function ttsUrl(text: string, lang: "ar" | "uz" = "ar", cacheOnly =
     headers: { "xi-api-key": key!, "content-type": "application/json", accept: "audio/mpeg" },
     // Barqaror, toza ovoz va klonga yuqori o'xshashlik (v4'da faqat shu ikki sozlama bor).
     body: JSON.stringify({ text, model_id: model, language_code: lang, voice_settings: { stability: 0.7, similarity_boost: 0.9 } }),
+    signal: AbortSignal.timeout(90_000),
   }).catch((e) => (console.warn("[tts] ElevenLabs ulanmadi:", String(e?.message || e).slice(0, 200)), null));
   if (r && !r.ok) {
     // Sabab loglarda: holat kodi va xato matni (kalit yozilmaydi) — masalan quota_exceeded, voice_not_found.

@@ -96,6 +96,7 @@ function pump() {
   while (running < MAX_PARALLEL && queue.length) {
     const job = queue.shift()!;
     running++;
+    if (!doneCount && !queued.has("started")) (queued.add("started"), console.log(`[video-tts] boshlandi, navbatda ${queue.length + 1}`));
     ttsUrl(job.text, job.lang)
       .then(() => {
         failed.delete(ttsHashOf(job.text, job.lang));

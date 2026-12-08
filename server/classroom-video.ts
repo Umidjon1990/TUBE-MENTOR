@@ -89,6 +89,7 @@ async function storeImage(b64: string) {
 const queued = new Set<string>();
 const queue: { text: string; lang: "ar" | "uz"; tries: number }[] = [];
 let running = 0;
+let doneCount = 0;
 const MAX_PARALLEL = 3;
 const failed = new Map<string, string>();
 function pump() {
@@ -96,10 +97,14 @@ function pump() {
     const job = queue.shift()!;
     running++;
     ttsUrl(job.text, job.lang)
-      .then(() => failed.delete(ttsHashOf(job.text, job.lang)))
+      .then(() => {
+        failed.delete(ttsHashOf(job.text, job.lang));
+        if (++doneCount % 25 === 0) console.log(`[video-tts] tayyor ${doneCount}, navbatda ${queue.length}`);
+      })
       .catch((e) => {
         const h = ttsHashOf(job.text, job.lang);
         failed.set(h, String(e?.message || e).slice(0, 120));
+        console.warn("[video-tts] xato:", failed.get(h), `(urinish ${job.tries + 1})`);
         if (job.tries < 4) setTimeout(() => (queue.push({ ...job, tries: job.tries + 1 }), pump()), 15_000 * (job.tries + 1)).unref?.();
       })
       .finally(() => {

@@ -13,7 +13,7 @@ import { pool } from "./db";
 import { requireAuth } from "./auth";
 import { platformKeyMatches } from "./platform-bridge";
 import { classStore } from "./class-storage";
-import { ClassError, lessonStates, membership, route, uuid } from "./classroom";
+import { ClassError, lessonStates, membership, notifyGroup, route, uuid } from "./classroom";
 import { ttsHashOf, ttsUrl } from "./classroom-a1";
 
 const P = "/api/platform/class";
@@ -224,6 +224,26 @@ export function registerClassVideo(app: Express) {
         [key, storageKey, data.length, sha],
       );
       res.json({ ok: true, key, size: data.length, sha });
+    } catch (e) {
+      next(e);
+    }
+  });
+  // Sayt serveri: guruhlarga bir martalik e'lon (bir xil matn takror yozilmaydi).
+  app.post(P + "/service/announce-once", async (req, res, next) => {
+    try {
+      if (!platformKeyMatches(req.get("x-platform-key"))) return res.status(403).json({ message: "Xizmat ruxsati yo‘q" });
+      const b = z.object({ groups: z.array(z.string().min(1).max(60)).min(1).max(5), body: z.string().trim().min(1).max(2000) }).parse(req.body);
+      const out: Record<string, string> = {};
+      for (const key of b.groups) {
+        const g = (await pool.query("SELECT id FROM cls_groups WHERE source_key=$1", [key])).rows[0];
+        if (!g) { out[key] = "guruh topilmadi"; continue; }
+        const has = (await pool.query("SELECT 1 FROM cls_announcements WHERE group_id=$1 AND body=$2", [g.id, b.body])).rowCount;
+        if (has) { out[key] = "bor"; continue; }
+        await pool.query("INSERT INTO cls_announcements(group_id,body,pinned) VALUES($1,$2,false)", [g.id, b.body]);
+        await notifyGroup(g.id, { title: "Yangi e’lon", body: b.body.slice(0, 140), path: "" });
+        out[key] = "yuborildi";
+      }
+      res.json(out);
     } catch (e) {
       next(e);
     }

@@ -75,7 +75,7 @@ async function staffOf(telegramId: string, chatId: string): Promise<Staff | null
 }
 
 /** To'lov va arizalarni boshqaradigan bot adminlari (TELEGRAM_ADMIN_IDS + sayt admini). */
-async function ownerChats() {
+export async function ownerChats() {
   const ids = [...botAdminIds()];
   if (!ids.length) return [];
   return (

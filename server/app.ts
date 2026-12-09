@@ -1,6 +1,7 @@
 import {registerExperience} from './experience';
 import { registerClassDemo } from "./classroom-demo";
 import { registerClassJoin } from "./classroom-join";
+import { registerClassLoginHelp } from "./classroom-login-help";
 import {registerPaymeWebhook,registerPaymeRoutes} from './payme';
 import { registerAdminDesk } from "./admin-desk";
 import { recoverAdministrator } from "./admin-recovery";
@@ -171,6 +172,7 @@ export async function createApplication(
   registerClassProfile(app);
   registerClassDemo(app);
   registerClassJoin(app);
+  registerClassLoginHelp(app);
   registerClassroomEnroll(app);
   registerClassroomFlow(app);
   registerClassroomA1(app);

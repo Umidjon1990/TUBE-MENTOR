@@ -338,6 +338,29 @@ export function registerClassZoom(app: Express) {
       ).rows,
     };
   }));
+  // Zoom'ning o'z ishtirokchilar ro'yxati (sayt tugmasisiz to'g'ridan-to'g'ri kirganlarni topish uchun).
+  app.get(P + "/admin/live/:id/zoom-participants", requireStaff, route(async (req) => {
+    const id = uuid.parse(req.params.id);
+    const s = (await pool.query("SELECT group_id, zoom_uuid, zoom_meeting_id FROM cls_live_sessions WHERE id=$1", [id])).rows[0] || fail(404, "Jonli dars topilmadi");
+    await needGroup(s.group_id, userOf(req), "view");
+    const ref = zoomUuidPath(s.zoom_uuid || s.zoom_meeting_id);
+    const out: any[] = [];
+    let token = "";
+    let source = "past_meetings";
+    for (let i = 0; i < 10; i++) {
+      const q = `page_size=300${token ? `&next_page_token=${encodeURIComponent(token)}` : ""}`;
+      let r: any = await api("GET", `/past_meetings/${ref}/participants?${q}`).catch((e: any) => ({ error: e?.zoomStatus || e?.message || "xato" }));
+      if (r?.error && i === 0) {
+        source = "report";
+        r = await api("GET", `/report/meetings/${ref}/participants?${q}`).catch((e: any) => ({ error: e?.zoomStatus || e?.message || "xato" }));
+      }
+      if (r?.error) return { error: String(r.error), source, participants: out };
+      for (const p of r.participants || []) out.push({ name: p.name || p.user_name || "", email: p.user_email || p.email || "", join: p.join_time || null, leave: p.leave_time || null, seconds: p.duration ?? null });
+      token = r.next_page_token || "";
+      if (!token) break;
+    }
+    return { source, participants: out };
+  }));
   app.post(P + "/admin/live/:id/recording/retry", requireStaff, route(async (req) => {
     const id = uuid.parse(req.params.id);
     const s = (await pool.query("SELECT * FROM cls_live_sessions WHERE id=$1", [id])).rows[0] || fail(404, "Jonli dars topilmadi");

@@ -837,7 +837,7 @@ export function registerClassroom(app: Express) {
     if (!state.unlocked) fail(403, "Bu dars hali ochilmagan");
     if (!teacher && !(await isTestUser(uid))) {
       const gate = await mainGate(id, lessonId, uid);
-      if (!gate.ok) fail(403, gate.reason === "live" ? "Asosiy topshiriq jonli darsdan keyin ochiladi" : "Avval dars yozuvini ko‘ring (yoki tezkor topshiriqdan 85% oling)");
+      if (!gate.ok) fail(403, gate.reason === "live" ? "Asosiy topshiriq jonli darsdan keyin ochiladi" : gate.reason === "video" ? "Avval video darsni oxirigacha ko‘ring" : "Avval dars yozuvini ko‘ring (yoki tezkor topshiriqdan 85% oling)");
     }
     const quiz = (await pool.query("SELECT * FROM cls_quizzes WHERE lesson_id=$1", [lessonId])).rows[0] || fail(404, "Bu darsda test yo‘q");
     const chain = await import("./classroom-chain");

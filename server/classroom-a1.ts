@@ -438,7 +438,7 @@ export function registerClassroomA1(app: Express) {
     const { part, teacher, test } = await partContext(groupId, uuid.parse(req.params.partId), uid);
     if ((part.kind === "quiz" || part.kind === "listening") && !teacher && !test) {
       const gate = await mainGate(groupId, part.lesson_id, uid);
-      if (!gate.ok) fail(403, "Avval dars yozuvini ko‘ring (yoki tezkor topshiriqdan 85% oling)");
+      if (!gate.ok) fail(403, gate.reason === "video" ? "Avval video darsni oxirigacha ko‘ring" : "Avval dars yozuvini ko‘ring (yoki tezkor topshiriqdan 85% oling)");
     }
     const blocked = await chainGate(groupId, part.lesson_id, uid, `part:${part.id}`, teacher);
     if (blocked) fail(403, blocked);

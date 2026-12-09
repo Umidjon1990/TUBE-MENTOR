@@ -97,6 +97,8 @@ export async function createApplication(
   app.use(/^\/api\/platform\/class\/groups\/[^/]+\/tasks\/[^/]+\/submit$/, express.json({ limit: "60mb" }));
   // Chatga ovoz, rasm yoki PDF (base64, 10 MB gacha).
   app.use(/^\/api\/platform\/class\/groups\/[^/]+\/chat$/, express.json({ limit: "15mb" }));
+  // O'qituvchi videosi (xom mp4, sayt serveridan xizmat kaliti bilan).
+  app.use(/^\/api\/platform\/class\/service\/video-file\/[^/]+$/, express.raw({ type: "*/*", limit: "120mb" }));
   app.use(express.json({ limit: "10mb" }));
   const MemoryStore = memorystore(session);
   const PgStore = connectPgSimple(session);

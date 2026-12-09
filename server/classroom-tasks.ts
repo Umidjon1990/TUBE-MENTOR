@@ -409,6 +409,7 @@ export function registerClassTasks(app: Express) {
     passPercent: z.number().int().min(10).max(100).default(80),
     shadow: z.boolean().default(false),
     video: z.boolean().default(false),
+    minSeconds: z.number().int().min(0).max(300).default(0),
   });
   app.get(P + "/admin/lessons/:id/tasks", requireStaff, route(async (req) => {
     await needLesson(uuid.parse(req.params.id), userOf(req), "view");
@@ -432,8 +433,8 @@ export function registerClassTasks(app: Express) {
     const t = (
       await pool.query(
         `UPDATE cls_tasks SET title=COALESCE($2,title), text_ar=COALESCE($3,text_ar), max_seconds=COALESCE($4,max_seconds), max_score=COALESCE($5,max_score),
-                proctor=COALESCE($6,proctor), pass_percent=COALESCE($7,pass_percent), shadow=COALESCE($8,shadow), video=COALESCE($9,video) WHERE id=$1 RETURNING *`,
-        [uuid.parse(req.params.id), b.title ?? null, b.textAr ?? null, b.maxSeconds ?? null, b.maxScore ?? null, b.proctor ?? null, b.passPercent ?? null, b.shadow ?? null, b.video ?? null],
+                proctor=COALESCE($6,proctor), pass_percent=COALESCE($7,pass_percent), shadow=COALESCE($8,shadow), video=COALESCE($9,video), min_seconds=COALESCE($10,min_seconds) WHERE id=$1 RETURNING *`,
+        [uuid.parse(req.params.id), b.title ?? null, b.textAr ?? null, b.maxSeconds ?? null, b.maxScore ?? null, b.proctor ?? null, b.passPercent ?? null, b.shadow ?? null, b.video ?? null, b.minSeconds ?? null],
       )
     ).rows[0];
     return t ? { task: t } : fail(404, "Vazifa topilmadi");

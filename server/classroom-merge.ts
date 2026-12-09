@@ -48,7 +48,7 @@ export function registerClassMerge(app: Express) {
     if ((await staffRole(String(req.session.userId))) !== "admin") fail(403, "Faqat admin uchun");
     const b = z.object({ fromId: z.string().min(1).max(100), toId: z.string().min(1).max(100), dryRun: z.boolean().default(false) }).parse(req.body || {});
     if (b.fromId === b.toId) fail(400, "Bir xil hisob");
-    const users = (await pool.query("SELECT id, role, full_name, telegram_id, google_id, phone FROM users WHERE id = ANY($1::varchar[])", [[b.fromId, b.toId]])).rows;
+    const users = (await pool.query("SELECT id, role, full_name, telegram_id, google_id, phone, password_hash FROM users WHERE id = ANY($1::varchar[])", [[b.fromId, b.toId]])).rows;
     const from = users.find((u) => u.id === b.fromId), to = users.find((u) => u.id === b.toId);
     if (!from || !to) fail(404, "Hisob topilmadi");
     if (from.role !== "student" || to.role !== "student") fail(403, "Faqat o‘quvchi hisoblarini birlashtirish mumkin");
@@ -92,9 +92,10 @@ export function registerClassMerge(app: Express) {
       if (from.telegram_id && !to.telegram_id) moveLogin.push("telegram_id");
       if (from.google_id && !to.google_id) moveLogin.push("google_id");
       if (from.phone && !to.phone) moveLogin.push("phone");
+      if (moveLogin.includes("phone") && from.password_hash && !to.password_hash) moveLogin.push("password_hash");
       if (moveLogin.length) {
         const vals = moveLogin.map((k) => from[k]);
-        await c.query(`UPDATE users SET ${moveLogin.map((k) => `${k}=NULL`).join(",")} WHERE id=$1`, [b.fromId]);
+        await c.query(`UPDATE users SET ${moveLogin.filter((k) => k !== "password_hash").map((k) => `${k}=NULL`).join(",")} WHERE id=$1`, [b.fromId]);
         await c.query(`UPDATE users SET ${moveLogin.map((k, i) => `${k}=$${i + 2}`).join(",")}, updated_at=now() WHERE id=$1`, [b.toId, ...vals]);
       }
       if (!to.telegram_id && from.telegram_id)

@@ -596,17 +596,44 @@ export function registerClassroom(app: Express) {
     const pro = (await pool.query("SELECT user_id, guide_id FROM cls_group_pro WHERE group_id=$1", [id])).rows;
     return { group, members, schedule, announcements, staff, myRole: role, guides, pro };
   }));
+  /** Arxiv: guruhdan chiqarilgan o'quvchilar (qaytarish mumkin). */
+  app.get(P + "/admin/groups/:id/archived", requireStaff, route(async (req) => {
+    const id = uuid.parse(req.params.id);
+    await needGroup(id, userOf(req), "view");
+    return {
+      members: (await pool.query(
+        `SELECT m.user_id, COALESCE(NULLIF(m.display_name,''),u.full_name) AS name, m.phone, m.joined_at, m.removed_at, m.removed_reason, m.paid_until,
+                (SELECT COALESCE(sum(p.amount),0)::int FROM cls_payments p WHERE p.group_id=m.group_id AND p.user_id=m.user_id AND p.status='approved') AS paid_total
+           FROM cls_members m JOIN users u ON u.id=m.user_id
+          WHERE m.group_id=$1 AND m.status='removed' AND u.is_active ORDER BY m.removed_at DESC NULLS LAST, name`,
+        [id],
+      )).rows,
+    };
+  }));
+  /** Bir nechtasini darhol arxivlash (masalan, to'lov qilmaganlar). */
+  app.post(P + "/admin/groups/:id/members/archive", requireStaff, route(async (req) => {
+    const id = uuid.parse(req.params.id);
+    await needGroup(id, userOf(req));
+    const b = z.object({ userIds: z.array(z.string().min(1).max(100)).min(1).max(300), reason: z.string().trim().max(200).default("To‘lov qilinmagan") }).parse(req.body);
+    const n = (await pool.query(
+      "UPDATE cls_members SET status='removed', removed_at=now(), removed_reason=$3, removed_by=$4, removal_due_at=NULL WHERE group_id=$1 AND user_id = ANY($2::varchar[]) AND status='active'",
+      [id, b.userIds, b.reason, userOf(req)],
+    )).rowCount;
+    return { archived: n };
+  }));
   app.post(P + "/admin/groups/:id/members/:userId", requireStaff, route(async (req) => {
     await needGroup(uuid.parse(req.params.id), userOf(req));
-    const b = z.object({ action: z.enum(["approve", "remove", "mute", "unmute"]), hours: z.number().int().min(1).max(720).optional() }).parse(req.body);
+    const b = z.object({ action: z.enum(["approve", "remove", "restore", "mute", "unmute"]), hours: z.number().int().min(1).max(720).optional(), reason: z.string().trim().max(200).optional() }).parse(req.body);
     const args = [uuid.parse(req.params.id), z.string().min(1).max(100).parse(req.params.userId)];
     const sql = {
       approve: "UPDATE cls_members SET status='active' WHERE group_id=$1 AND user_id=$2",
-      remove: "UPDATE cls_members SET status='removed' WHERE group_id=$1 AND user_id=$2",
+      // Chiqarish = arxivlash: baholar, to'lovlar, chat saqlanadi; o'quvchi guruhga kira olmaydi.
+      remove: "UPDATE cls_members SET status='removed', removed_at=now(), removed_reason=NULLIF($3,''), removed_by=$4, removal_due_at=NULL WHERE group_id=$1 AND user_id=$2 AND status<>'removed'",
+      restore: "UPDATE cls_members SET status='active', removed_at=NULL, removed_reason=NULL, removed_by=NULL, removal_due_at=NULL WHERE group_id=$1 AND user_id=$2 AND status='removed'",
       mute: "UPDATE cls_members SET muted_until=now()+make_interval(hours=>$3) WHERE group_id=$1 AND user_id=$2",
       unmute: "UPDATE cls_members SET muted_until=NULL WHERE group_id=$1 AND user_id=$2",
     }[b.action];
-    const r = await pool.query(sql, b.action === "mute" ? [...args, b.hours ?? 24] : args);
+    const r = await pool.query(sql, b.action === "mute" ? [...args, b.hours ?? 24] : b.action === "remove" ? [...args, b.reason || "", userOf(req)] : args);
     if (!r.rowCount) fail(404, "A’zo topilmadi");
   }));
   /** Jadval: har bir dars uchun ochilish va muddat; yoki boshlanish sanasi + hafta kunlari bilan avtomatik. */
@@ -734,7 +761,7 @@ export function registerClassroom(app: Express) {
     const m = (await pool.query(
       `INSERT INTO cls_members(group_id,user_id,status,phone,display_name) VALUES($1,$2,$3,$4,$5)
        ON CONFLICT(group_id,user_id) DO UPDATE SET phone=EXCLUDED.phone, display_name=EXCLUDED.display_name,
-         status=CASE WHEN cls_members.status='removed' THEN EXCLUDED.status ELSE cls_members.status END
+         status=CASE WHEN cls_members.status='removed' THEN 'pending' ELSE cls_members.status END
        RETURNING status`,
       [g.id, userOf(req), status, b.phone, b.name],
     )).rows[0];

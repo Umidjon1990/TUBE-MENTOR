@@ -541,7 +541,7 @@ export async function runBilling(force = false, at = Date.now()) {
     if (r.removal_due_at && new Date(r.removal_due_at).getTime() <= now) {
       if (["paid", "review", "promise", "exempt"].includes(s.state)) await pool.query("UPDATE cls_members SET removal_due_at=NULL WHERE group_id=$1 AND user_id=$2", [r.group_id, r.user_id]);
       else {
-        await pool.query("UPDATE cls_members SET status='removed', removal_due_at=NULL WHERE group_id=$1 AND user_id=$2 AND status='active'", [r.group_id, r.user_id]);
+        await pool.query("UPDATE cls_members SET status='removed', removal_due_at=NULL, removed_at=now(), removed_reason='To‘lov qilinmagan (ogohlantirishdan keyin)' WHERE group_id=$1 AND user_id=$2 AND status='active'", [r.group_id, r.user_id]);
         await notifyUsers([r.user_id], r.group_id, { title: "Guruhdan chiqarildingiz", body: `${r.group_name}: to‘lov qilinmagani uchun. Qaytish uchun o‘qituvchiga yozing.`, path: "", ref: `removed-${r.group_id}-${r.user_id}-${now}`, tag: "billing" });
       }
       continue;

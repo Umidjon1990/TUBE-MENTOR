@@ -373,9 +373,19 @@ async function importLesson(c: Db, courseId: string, b: ImportLesson) {
   // Og'zaki vazifalar sarlavha bo'yicha yangilanadi; kontentda yo'q bo'lganlari o'chiriladi.
   const keepTasks: string[] = [];
   for (const t of b.tasks) {
-    const ex = (await c.query("SELECT id FROM cls_tasks WHERE lesson_id=$1 AND title=$2", [lessonId, t.title])).rows[0];
+    // Sarlavha qavs ichidagi izohi bilan o'zgargan bo'lsa (masalan «(60 soniya)» → «(30–60 soniya)»), o'sha vazifa yangilanadi —
+    // aks holda eski vazifa o'chib, o'quvchilarning topshirgan javoblari yo'qolardi.
+    const base = t.title.replace(/\s*\([^)]*\)\s*$/, "");
+    const ex =
+      (await c.query("SELECT id FROM cls_tasks WHERE lesson_id=$1 AND title=$2", [lessonId, t.title])).rows[0] ||
+      (
+        await c.query(
+          "SELECT id FROM cls_tasks WHERE lesson_id=$1 AND mode=$2 AND regexp_replace(title, '\\s*\\([^)]*\\)\\s*$', '')=$3 AND NOT (id = ANY($4::uuid[])) ORDER BY created_at LIMIT 1",
+          [lessonId, t.mode, base, keepTasks],
+        )
+      ).rows[0];
     if (ex) {
-      await c.query("UPDATE cls_tasks SET text_ar=$2,max_seconds=$3,max_score=$4,proctor=$5,pass_percent=$6,shadow=$7,prompt_ar=$8,prompt_uz=$9,text_uz=$10,video=$11,mode=$12,min_seconds=$13 WHERE id=$1", [ex.id, t.textAr, t.maxSeconds, t.maxScore, t.proctor, t.passPercent, t.shadow, t.promptAr || null, t.promptUz || null, JSON.stringify(t.textUz), t.video, t.mode, t.minSeconds]);
+      await c.query("UPDATE cls_tasks SET title=$14,text_ar=$2,max_seconds=$3,max_score=$4,proctor=$5,pass_percent=$6,shadow=$7,prompt_ar=$8,prompt_uz=$9,text_uz=$10,video=$11,mode=$12,min_seconds=$13 WHERE id=$1", [ex.id, t.textAr, t.maxSeconds, t.maxScore, t.proctor, t.passPercent, t.shadow, t.promptAr || null, t.promptUz || null, JSON.stringify(t.textUz), t.video, t.mode, t.minSeconds, t.title]);
       keepTasks.push(ex.id);
     } else
       keepTasks.push((await c.query(

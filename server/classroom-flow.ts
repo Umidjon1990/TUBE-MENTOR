@@ -280,11 +280,21 @@ async function absentInfo(sessionId: string | null, userId: string) {
   return { absent: mark === "absent", attended: ATTENDED.includes(mark), watched };
 }
 
+export async function hasVideoFile(lessonId: string) {
+  return !!(await pool.query("SELECT 1 FROM cls_lessons l JOIN cls_video_files f ON f.source_key=l.source_key WHERE l.id=$1", [lessonId])).rowCount;
+}
+
 /** Asosiy topshiriq ochiqmi: jonli darsi bo'lmagan dars, darsda qatnashgan, yozuv ≥90% ko'rilgan, tezkor ≥80%, qo'lda ochilgan yoki yozuv 24 soatda tayyor bo'lmagan. */
 export async function mainGate(groupId: string, lessonId: string, userId: string) {
   if (await isTestUser(userId)) return { ok: true, reason: "test" };
   if (await demoOf(groupId)) return { ok: true, reason: "demo" }; // sinov nusxasi: ochiq darsning hamma topshirig'i ochiq
   const t = (await timings(groupId)).get(lessonId);
+  // Tayyor video dars: topshiriqlar videoni ≥90% ko'rgach ochiladi (o'qituvchi qo'lda ochishi mumkin).
+  if (await hasVideoFile(lessonId)) {
+    if ((await pool.query("SELECT 1 FROM cls_unlocks WHERE group_id=$1 AND user_id=$2 AND lesson_id=$3", [groupId, userId, lessonId])).rowCount) return { ok: true, reason: "manual" };
+    const w = (await pool.query("SELECT percent FROM cls_video_watch WHERE group_id=$1 AND lesson_id=$2 AND user_id=$3", [groupId, lessonId, userId])).rows[0]?.percent || 0;
+    return w >= 90 ? { ok: true, reason: "video" } : { ok: false, reason: "video" };
+  }
   if (!t?.sessionId) return { ok: true, reason: "no-live" };
   if ((await pool.query("SELECT 1 FROM cls_unlocks WHERE group_id=$1 AND user_id=$2 AND lesson_id=$3", [groupId, userId, lessonId])).rowCount) return { ok: true, reason: "manual" };
   const watched = (await pool.query("SELECT percent FROM cls_watch WHERE session_id=$1 AND user_id=$2", [t.sessionId, userId])).rows[0]?.percent || 0;
@@ -387,6 +397,8 @@ async function lessonFlow(groupId: string, userId: string, teacher: boolean) {
        FROM cls_tasks t JOIN cls_lessons l ON l.id=t.lesson_id JOIN cls_groups g ON g.course_id=l.course_id WHERE g.id=$1 GROUP BY t.lesson_id`,
     [groupId, userId],
   )).rows.map((r: any) => [r.lesson_id, { total: r.total, done: r.done }]));
+  const videoLessons = new Set<string>((await pool.query("SELECT l.id FROM cls_lessons l JOIN cls_video_files f ON f.source_key=l.source_key JOIN cls_groups g ON g.course_id=l.course_id WHERE g.id=$1", [groupId])).rows.map((r: any) => r.id));
+  const vwatch = new Map<string, number>((await pool.query("SELECT lesson_id,percent FROM cls_video_watch WHERE group_id=$1 AND user_id=$2", [groupId, userId])).rows.map((r: any) => [r.lesson_id, r.percent]));
   const now = Date.now();
   return states.map((s) => {
     // Sinov rejimida muddat yo'q (vazifalar hech qachon «muddati o'tgan» bo'lmaydi).
@@ -409,8 +421,10 @@ async function lessonFlow(groupId: string, userId: string, teacher: boolean) {
     const quickOpen = test || (!!x.quickOpens && x.quickOpens <= now && s.unlocked && (!absent || watched >= 90));
     const quickDue = absent ? x.mainDue : x.quickDue;
     const quickItem = hasQuick ? { key: "quick", state: state(quickPct !== null, quickOpen, quickDue), percent: quickPct, opensAt: x.quickOpens, dueAt: quickDue, afterWatch: absent && watched < 90 } : null;
-    const watchItem = x.sessionId ? { key: "watch", state: state(watched >= 90 || skip, x.ended && x.recordingReady, x.mainDue), percent: watched, skipped: skip && watched < 90, attended, ready: x.recordingReady } : null;
-    const mainOpen = test || s.unlocked && (!x.sessionId || watched >= 90 || skip || (x.ended && !x.recordingReady && !!x.quickOpens && now > x.quickOpens + 24 * H));
+    const isVideo = videoLessons.has(s.id);
+    const vpct = vwatch.get(s.id) || 0;
+    const watchItem = isVideo ? { key: "watch", video: true, state: state(vpct >= 90, s.unlocked, x.mainDue), percent: vpct, ready: true, attended: false, skipped: false } : x.sessionId ? { key: "watch", state: state(watched >= 90 || skip, x.ended && x.recordingReady, x.mainDue), percent: watched, skipped: skip && watched < 90, attended, ready: x.recordingReady } : null;
+    const mainOpen = test || s.unlocked && (isVideo ? vpct >= 90 : !x.sessionId || watched >= 90 || skip || (x.ended && !x.recordingReady && !!x.quickOpens && now > x.quickOpens + 24 * H));
     const mainItem = mainHas ? { key: "main", state: state(mainDone, mainOpen, x.mainDue), best: s.best, passed: s.passed, dueAt: x.mainDue, tasks: task, parts: pp } : null;
     const stars = !s.unlocked ? 0 : (hasQuick ? quickPct !== null : ["present", "late", "excused"].includes(mark || "") || !x.sessionId) ? 1 + ((s.best ?? 0) >= 70 ? 1 : 0) + ((s.best ?? 0) >= 90 && late.has(s.id) ? 1 : 0) : 0;
     return {

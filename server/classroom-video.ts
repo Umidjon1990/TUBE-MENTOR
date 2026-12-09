@@ -253,7 +253,7 @@ export function registerClassVideo(app: Express) {
   app.get(P + "/groups/:groupId/lessons/:lessonId/video", requireAuth, route(async (req) => {
     const { uid, row, file, key } = await access(req);
     const rec = file ? { url: classStore().url ? classStore().url!(file.storage_key, 3 * 3600) : `${P}/groups/${req.params.groupId}/lessons/${req.params.lessonId}/video-file`, mime: file.mime, size: Number(file.size), v: String(file.sha).slice(0, 8) } : null;
-    if (!row) return { video: null, file: rec, asks: key && rec ? await asksOf(key, uid) : undefined };
+    if (!row) return { video: null, file: rec, asks: key && rec ? await asksOf(key, uid) : undefined, watched: (await pool.query("SELECT percent FROM cls_video_watch WHERE group_id=$1 AND lesson_id=$2 AND user_id=$3", [(req.params as any).groupId, (req.params as any).lessonId, uid])).rows[0]?.percent || 0 };
     const d = row.data as Stored;
     const have = await cachedHashes([...segsOf(d).keys()]);
     const sections = d.sections.map((s) => ({
@@ -271,7 +271,7 @@ export function registerClassVideo(app: Express) {
       quiz: s.quiz,
     }));
     const pages = Object.fromEntries(Object.entries(d.pages).map(([k, v]) => [k, { src: `${P}/media/${v.img}`, w: v.w, h: v.h }]));
-    return { video: { key: row.source_key, title: row.title, version: row.version, pages, sections }, file: rec, asks: await asksOf(row.source_key, uid) };
+    return { video: { key: row.source_key, title: row.title, version: row.version, pages, sections }, file: rec, asks: await asksOf(row.source_key, uid), watched: (await pool.query("SELECT percent FROM cls_video_watch WHERE group_id=$1 AND lesson_id=$2 AND user_id=$3", [(req.params as any).groupId, (req.params as any).lessonId, uid])).rows[0]?.percent || 0 };
   }));
 
   app.get(P + "/groups/:groupId/lessons/:lessonId/video-file", requireAuth, async (req, res, next) => {
@@ -296,6 +296,17 @@ export function registerClassVideo(app: Express) {
     }
   });
 
+  app.post(P + "/groups/:groupId/lessons/:lessonId/video/progress", requireAuth, route(async (req) => {
+    const { groupId, lessonId, uid, file } = await access(req);
+    if (!file) return { percent: 0 };
+    const pct = Math.max(0, Math.min(100, Math.round(Number(req.body?.percent) || 0)));
+    const r = (await pool.query(
+      `INSERT INTO cls_video_watch(group_id,lesson_id,user_id,percent) VALUES($1,$2,$3,$4)
+       ON CONFLICT(group_id,lesson_id,user_id) DO UPDATE SET percent=GREATEST(cls_video_watch.percent,$4),updated_at=now() RETURNING percent`,
+      [groupId, lessonId, uid, pct],
+    )).rows[0];
+    return { percent: r.percent };
+  }));
   app.post(P + "/groups/:groupId/lessons/:lessonId/video/ask", requireAuth, route(async (req) => {
     const { groupId, uid, row } = await access(req);
     if (!row) fail(404, "Video dars topilmadi");

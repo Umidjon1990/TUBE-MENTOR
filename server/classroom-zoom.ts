@@ -62,6 +62,7 @@ const realApi: ZoomApi = async (method, path, body) => {
   if (!response.ok) {
     const error = new ClassError(response.status === 404 ? 404 : 502, "Zoom so‘rovi bajarilmadi");
     (error as any).zoomStatus = response.status;
+    (error as any).zoomMessage = String(data?.message || "").slice(0, 200);
     throw error;
   }
   return data;
@@ -349,10 +350,10 @@ export function registerClassZoom(app: Express) {
     let source = "past_meetings";
     for (let i = 0; i < 10; i++) {
       const q = `page_size=300${token ? `&next_page_token=${encodeURIComponent(token)}` : ""}`;
-      let r: any = await api("GET", `/past_meetings/${ref}/participants?${q}`).catch((e: any) => ({ error: e?.zoomStatus || e?.message || "xato" }));
+      let r: any = await api("GET", `/past_meetings/${ref}/participants?${q}`).catch((e: any) => ({ error: `${e?.zoomStatus || ""} ${e?.zoomMessage || e?.message || "xato"}` }));
       if (r?.error && i === 0) {
         source = "report";
-        r = await api("GET", `/report/meetings/${ref}/participants?${q}`).catch((e: any) => ({ error: e?.zoomStatus || e?.message || "xato" }));
+        r = await api("GET", `/report/meetings/${ref}/participants?${q}`).catch((e: any) => ({ error: `${e?.zoomStatus || ""} ${e?.zoomMessage || e?.message || "xato"}` }));
       }
       if (r?.error) return { error: String(r.error), source, participants: out };
       for (const p of r.participants || []) out.push({ name: p.name || p.user_name || "", email: p.user_email || p.email || "", join: p.join_time || null, leave: p.leave_time || null, seconds: p.duration ?? null });

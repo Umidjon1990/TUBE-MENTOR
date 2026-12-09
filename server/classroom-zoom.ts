@@ -401,6 +401,38 @@ export function registerClassZoom(app: Express) {
       groupId: s.group_id,
     };
   }));
+  // Yozuvni sayt domeni orqali uzatish (Range bilan): ba'zi operatorlarda fayl ombori domeni ochilmaydi yoki juda sekin.
+  app.get(P + "/live/:id/recording/stream", requireAuth, async (req, res, next) => {
+    try {
+      const id = uuid.parse(req.params.id), me = userOf(req);
+      const s = (await pool.query("SELECT * FROM cls_live_sessions WHERE id=$1", [id])).rows[0];
+      if (!s) return res.status(404).json({ message: "Jonli dars topilmadi" });
+      const guest = await (await import("./classroom-demo")).demoWatchOk(s, me);
+      const { teacher } = guest ? { teacher: false } : await membership(s.group_id, me);
+      if (s.recording_state !== "ready" || !s.recording_key) return res.status(404).json({ message: "Yozuv hali tayyor emas" });
+      const access = guest ? { ok: true as const } : await canWatch(s, me, teacher);
+      if (!access.ok) return res.status(403).json({ message: "Yozuvni ko‘rish uchun o‘qituvchidan ruxsat so‘rang" });
+      const store = classStore();
+      if (!store.url) return res.status(503).json({ message: "Yozuvlar ombori sozlanmagan" });
+      const range = typeof req.headers.range === "string" && /^bytes=\d*-\d*$/.test(req.headers.range) ? req.headers.range : undefined;
+      const ac = new AbortController();
+      res.on("close", () => ac.abort());
+      const up = await fetch(store.url(s.recording_key, 3600), { headers: range ? { Range: range } : {}, signal: ac.signal });
+      if (!up.ok && up.status !== 206) return res.status(502).json({ message: "Yozuvni yuklab bo‘lmadi" });
+      res.status(up.status);
+      for (const h of ["content-type", "content-length", "content-range", "accept-ranges", "etag", "last-modified"]) {
+        const v = up.headers.get(h);
+        if (v) res.setHeader(h, v);
+      }
+      res.setHeader("Cache-Control", "private, max-age=3600");
+      if (!up.body) return res.end();
+      Readable.fromWeb(up.body as any).on("error", () => res.destroy()).pipe(res);
+    } catch (e: any) {
+      if (e?.name === "AbortError") return;
+      if (e instanceof ClassError) return res.status(e.status).json({ message: e.message });
+      next(e);
+    }
+  });
   app.get(P + "/live/:id/recording", requireAuth, route(async (req) => {
     const id = uuid.parse(req.params.id), me = userOf(req);
     const s = (await pool.query("SELECT * FROM cls_live_sessions WHERE id=$1", [id])).rows[0] || fail(404, "Jonli dars topilmadi");
@@ -412,7 +444,7 @@ export function registerClassZoom(app: Express) {
     if (!access.ok) fail(403, access.request === "pending" ? "So‘rovingiz o‘qituvchida. Ruxsat berilgach yozuv ochiladi" : "Darsga sababsiz kirmagansiz. Yozuvni ko‘rish uchun o‘qituvchidan ruxsat so‘rang");
     const store = classStore();
     if (!store.url) fail(503, "Yozuvlar ombori sozlanmagan");
-    return { url: store.url!(s.recording_key, 4 * 3600), title: s.title, startsAt: s.starts_at };
+    return { url: store.url!(s.recording_key, 4 * 3600), proxyUrl: `/api/platform/core/platform/class/live/${id}/recording/stream`, title: s.title, startsAt: s.starts_at };
   }));
 
   /* ---------- Zoom webhook (Zoom serveridan) ---------- */

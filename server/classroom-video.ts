@@ -166,7 +166,8 @@ async function access(req: Request) {
   if (!state.unlocked) fail(403, "Bu dars hali ochilmagan");
   const key = (await pool.query("SELECT source_key FROM cls_lessons WHERE id=$1", [lessonId])).rows[0]?.source_key as string | undefined;
   const row = key ? (await pool.query("SELECT source_key,title,version,data FROM cls_video_lessons WHERE source_key=$1", [key])).rows[0] : null;
-  return { groupId, lessonId, uid, row };
+  const file = key ? (await pool.query("SELECT storage_key,mime,size,sha FROM cls_video_files WHERE source_key=$1", [key])).rows[0] : null;
+  return { groupId, lessonId, uid, row, file, key };
 }
 async function asksOf(key: string, uid: string) {
   const rows = (await pool.query("SELECT id,question,answer,on_topic,section,created_at FROM cls_video_questions WHERE source_key=$1 AND user_id=$2 ORDER BY created_at", [key, uid])).rows;
@@ -207,6 +208,35 @@ export function registerClassVideo(app: Express) {
       next(e);
     }
   });
+  app.put(P + "/service/video-file/:key", async (req, res, next) => {
+    try {
+      if (!platformKeyMatches(req.get("x-platform-key"))) return res.status(403).json({ message: "Xizmat ruxsati yo‘q" });
+      const key = z.string().regex(/^[a-z0-9][a-z0-9-]{1,38}$/).parse(req.params.key);
+      const data = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      if (data.length < 1000 || data.length > 110_000_000) fail(400, "Video hajmi noto‘g‘ri");
+      if (data.subarray(4, 8).toString("latin1") !== "ftyp") fail(400, "Bu mp4 fayl emas");
+      const sha = createHash("sha256").update(data).digest("hex");
+      const storageKey = `class/video/${key}-${sha.slice(0, 16)}.mp4`;
+      await classStore().put(storageKey, data, "video/mp4");
+      await pool.query(
+        `INSERT INTO cls_video_files(source_key,storage_key,mime,size,sha) VALUES($1,$2,'video/mp4',$3,$4)
+         ON CONFLICT(source_key) DO UPDATE SET storage_key=$2,size=$3,sha=$4,updated_at=now()`,
+        [key, storageKey, data.length, sha],
+      );
+      res.json({ ok: true, key, size: data.length, sha });
+    } catch (e) {
+      next(e);
+    }
+  });
+  app.get(P + "/service/video-file/:key", async (req, res, next) => {
+    try {
+      if (!platformKeyMatches(req.get("x-platform-key"))) return res.status(403).json({ message: "Xizmat ruxsati yo‘q" });
+      const r = (await pool.query("SELECT sha,size FROM cls_video_files WHERE source_key=$1", [String(req.params.key)])).rows[0];
+      res.json(r ? { sha: r.sha, size: Number(r.size) } : { sha: null });
+    } catch (e) {
+      next(e);
+    }
+  });
   app.post(P + "/service/video-lesson/:key/audio", async (req, res, next) => {
     try {
       if (!platformKeyMatches(req.get("x-platform-key"))) return res.status(403).json({ message: "Xizmat ruxsati yo‘q" });
@@ -221,8 +251,9 @@ export function registerClassVideo(app: Express) {
 
   /* --- O'quvchi --- */
   app.get(P + "/groups/:groupId/lessons/:lessonId/video", requireAuth, route(async (req) => {
-    const { uid, row } = await access(req);
-    if (!row) return { video: null };
+    const { uid, row, file, key } = await access(req);
+    const rec = file ? { url: classStore().url ? classStore().url!(file.storage_key, 3 * 3600) : `${P}/groups/${req.params.groupId}/lessons/${req.params.lessonId}/video-file`, mime: file.mime, size: Number(file.size), v: String(file.sha).slice(0, 8) } : null;
+    if (!row) return { video: null, file: rec, asks: key && rec ? await asksOf(key, uid) : undefined };
     const d = row.data as Stored;
     const have = await cachedHashes([...segsOf(d).keys()]);
     const sections = d.sections.map((s) => ({
@@ -240,8 +271,30 @@ export function registerClassVideo(app: Express) {
       quiz: s.quiz,
     }));
     const pages = Object.fromEntries(Object.entries(d.pages).map(([k, v]) => [k, { src: `${P}/media/${v.img}`, w: v.w, h: v.h }]));
-    return { video: { key: row.source_key, title: row.title, version: row.version, pages, sections }, asks: await asksOf(row.source_key, uid) };
+    return { video: { key: row.source_key, title: row.title, version: row.version, pages, sections }, file: rec, asks: await asksOf(row.source_key, uid) };
   }));
+
+  app.get(P + "/groups/:groupId/lessons/:lessonId/video-file", requireAuth, async (req, res, next) => {
+    try {
+      const { file } = await access(req);
+      const blob = file ? await classStore().get(file.storage_key) : null;
+      if (!blob) return res.status(404).json({ message: "Video topilmadi" });
+      res.set({ "Content-Type": file.mime, "Cache-Control": "private, max-age=3600", "Accept-Ranges": "bytes" });
+      const size = blob.data.length, m = /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range || ""));
+      if (m && (m[1] || m[2])) {
+        const start = m[1] ? Number(m[1]) : Math.max(0, size - Number(m[2]));
+        const end = m[1] && m[2] ? Math.min(Number(m[2]), size - 1) : size - 1;
+        if (start >= size || start > end) return res.status(416).set("Content-Range", `bytes */${size}`).end();
+        res.status(206).set({ "Content-Range": `bytes ${start}-${end}/${size}`, "Content-Length": String(end - start + 1) });
+        return res.end(blob.data.subarray(start, end + 1));
+      }
+      res.set("Content-Length", String(size));
+      res.end(blob.data);
+    } catch (e) {
+      if (e instanceof ClassError) return res.status(e.status).json({ message: e.message });
+      next(e);
+    }
+  });
 
   app.post(P + "/groups/:groupId/lessons/:lessonId/video/ask", requireAuth, route(async (req) => {
     const { groupId, uid, row } = await access(req);

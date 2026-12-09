@@ -8,7 +8,7 @@ import type { Express, Request } from "express";
 import { z } from "zod";
 import { pool } from "./db";
 import { requireAuth } from "./auth";
-import { ClassError, demoOf, groupStaff, isGuest, needGroup, notifyUsers, requireStaff, route, uuid } from "./classroom";
+import { ClassError, assertNoDuplicatePhone, demoOf, groupStaff, isGuest, needGroup, notifyUsers, requireStaff, route, uuid } from "./classroom";
 import { checkAttachment } from "./classroom-chat";
 import { classStore } from "./class-storage";
 import { cyclePricing } from "./classroom-billing";
@@ -59,6 +59,7 @@ export async function decideJoinRequest(id: number, actorId: string, action: "ap
     if (action === "reject") {
       await c.query("UPDATE cls_join_requests SET status='rejected', reason=$2, decided_by=$3, decided_at=now() WHERE id=$1", [id, reason!.trim().slice(0, 300), actorId]);
     } else {
+      await assertNoDuplicatePhone(r.group_id, r.user_id, r.phone);
       // To'lov guruh oyi oxirigacha (ariza paytidagi). Sinov muddati yo'q — to'lagan.
       const until = new Date(r.cycle_end);
       await c.query(
@@ -140,6 +141,7 @@ export function registerClassJoin(app: Express) {
     if ((await pool.query("SELECT 1 FROM cls_members WHERE group_id=$1 AND user_id=$2 AND status='active'", [real, uid])).rowCount) fail(409, "Siz allaqachon guruh a’zosisiz");
     if ((await pool.query("SELECT 1 FROM cls_join_requests WHERE group_id=$1 AND user_id=$2 AND status='pending'", [real, uid])).rowCount)
       fail(409, "Arizangiz allaqachon yuborilgan — o‘qituvchi tekshirmoqda");
+    await assertNoDuplicatePhone(real, uid, b.phone);
     const price = await cyclePricing(real);
     if (!price?.price || !price.amount) fail(409, "Kurs narxi hali belgilanmagan. O‘qituvchiga murojaat qiling");
     const file = checkAttachment(Buffer.from(b.file.data, "base64"), b.file.mime, b.file.name);

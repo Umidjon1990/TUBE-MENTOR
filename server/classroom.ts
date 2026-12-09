@@ -104,6 +104,26 @@ export async function isAdmin(userId: string) {
 }
 export type StaffRole = "admin" | "teacher" | "assistant";
 /** Platformadagi o'qituvchilik roli (guruhdan qat'i nazar). */
+/** Shu guruhda shu telefon raqamli BOSHQA hisob bormi — takroriy hisob ochilishining oldini olish. */
+export async function assertNoDuplicatePhone(groupId: string, userId: string, phone: string) {
+  const key = String(phone || "").replace(/\D/g, "").slice(-9);
+  if (key.length < 9) return;
+  const other = (
+    await pool.query(
+      `SELECT COALESCE(NULLIF(m.display_name,''),u.full_name) AS name FROM cls_members m JOIN users u ON u.id=m.user_id
+        WHERE m.group_id=$1 AND m.user_id<>$2 AND m.status<>'removed' AND u.is_active
+          AND (right(regexp_replace(COALESCE(m.phone,''),'\\D','','g'),9)=$3 OR right(regexp_replace(COALESCE(u.phone,''),'\\D','','g'),9)=$3)
+        LIMIT 1`,
+      [groupId, userId, key],
+    )
+  ).rows[0];
+  if (other)
+    throw new ClassError(
+      409,
+      `Bu telefon raqami bilan guruhda boshqa hisob bor («${other.name}»). Yangi hisob ochmang — avval qaysi usul bilan kirgan bo‘lsangiz (Telegram, Google yoki telefon + kod), o‘sha bilan kiring. Kira olmasangiz, kirish sahifasidagi «Kira olmayapman» tugmasini bosing yoki o‘qituvchingizga yozing.`,
+    );
+}
+
 export async function staffRole(userId: string): Promise<StaffRole | null> {
   const r = (await pool.query("SELECT u.role, s.role AS staff, s.active FROM users u LEFT JOIN cls_staff s ON s.user_id=u.id WHERE u.id=$1", [userId])).rows[0];
   if (!r) return null;
@@ -709,6 +729,7 @@ export function registerClassroom(app: Express) {
     // Oferta: rozilik yozilmasa qo'shilib bo'lmaydi (guruh sozlamasida o'chirilmagan bo'lsa).
     const existing = (await pool.query("SELECT status FROM cls_members WHERE group_id=$1 AND user_id=$2", [g.id, userOf(req)])).rows[0];
     const agreement = existing && existing.status !== "removed" ? null : await recordAgreement(req, g, b.name, b.phone, b.agreement);
+    await assertNoDuplicatePhone(g.id, userOf(req), b.phone);
     const status = g.auto_approve || (await isPreapproved(g.id, b.phone)) ? "active" : "pending";
     const m = (await pool.query(
       `INSERT INTO cls_members(group_id,user_id,status,phone,display_name) VALUES($1,$2,$3,$4,$5)

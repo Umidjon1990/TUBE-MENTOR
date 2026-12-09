@@ -44,6 +44,17 @@ async function moveRows(c: PoolClient, table: string, col: string, from: string,
 }
 
 export function registerClassMerge(app: Express) {
+  // Avvalgi birlashtirishda telefon ko'chib, kirish kodi ko'chmagan hisoblar uchun: kodni bloklangan hisobdan ko'chirish.
+  app.post(P + "/admin/users/merge/passcode", requireStaff, route(async (req: Request) => {
+    if ((await staffRole(String(req.session.userId))) !== "admin") fail(403, "Faqat admin uchun");
+    const b = z.object({ fromId: z.string().min(1).max(100), toId: z.string().min(1).max(100) }).parse(req.body || {});
+    const r = await pool.query(
+      `UPDATE users t SET password_hash=f.password_hash, updated_at=now() FROM users f
+        WHERE t.id=$2 AND f.id=$1 AND NOT f.is_active AND f.phone IS NULL AND t.phone IS NOT NULL AND f.password_hash IS NOT NULL AND t.role='student'`,
+      [b.fromId, b.toId],
+    );
+    return { ok: !!r.rowCount };
+  }));
   app.post(P + "/admin/users/merge", requireStaff, route(async (req: Request) => {
     if ((await staffRole(String(req.session.userId))) !== "admin") fail(403, "Faqat admin uchun");
     const b = z.object({ fromId: z.string().min(1).max(100), toId: z.string().min(1).max(100), dryRun: z.boolean().default(false) }).parse(req.body || {});
@@ -92,7 +103,8 @@ export function registerClassMerge(app: Express) {
       if (from.telegram_id && !to.telegram_id) moveLogin.push("telegram_id");
       if (from.google_id && !to.google_id) moveLogin.push("google_id");
       if (from.phone && !to.phone) moveLogin.push("phone");
-      if (moveLogin.includes("phone") && from.password_hash && !to.password_hash) moveLogin.push("password_hash");
+      // Telefon bilan kirish kodi telefon bilan birga ko'chadi (Google/Telegram hisobidagi kod ishlatilmagan tasodifiy qiymat).
+      if (moveLogin.includes("phone") && from.password_hash) moveLogin.push("password_hash");
       if (moveLogin.length) {
         const vals = moveLogin.map((k) => from[k]);
         await c.query(`UPDATE users SET ${moveLogin.filter((k) => k !== "password_hash").map((k) => `${k}=NULL`).join(",")} WHERE id=$1`, [b.fromId]);

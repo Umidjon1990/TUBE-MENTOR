@@ -107,7 +107,7 @@ export function registerTeacherClasses(app: Express) {
         [uid],
       )
     ).rows;
-    return { tier: t.tier, limits: { ...t.limits, sessions: Math.min(t.limits.sessions, 9999) }, usage: await usage(uid), classes };
+    return { tier: t.tier, aiOpen: process.env.TEACHER_AI_TESTS === "on", limits: { ...t.limits, sessions: Math.min(t.limits.sessions, 9999) }, usage: await usage(uid), classes };
   }));
 
   app.post(P + "/classes", requireAuth, route(async (req) => {
@@ -274,6 +274,8 @@ export function registerTeacherClasses(app: Express) {
         count: z.number().int().min(5).max(15).default(10),
       })
       .parse(req.body);
+    // AI bilan test tuzish vaqtincha yopiq (TEACHER_AI_TESTS=on bilan yoqiladi).
+    if (process.env.TEACHER_AI_TESTS !== "on") fail(403, "AI bilan test tuzish tez kunda ochiladi");
     if ((await usage(uid)).ai >= t.limits.ai) fail(402, `Bu oy uchun AI test chegarasi: ${t.limits.ai} ta. ${UPGRADE}`);
     const client = ai() || fail(503, "AI hozir ishlamayapti. Keyinroq urinib ko‘ring.");
     const prompt = `Arab tili o'qituvchisi uchun ${b.level} darajasidagi o'quvchilarga ${b.count} ta test savoli tuz.

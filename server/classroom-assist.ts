@@ -144,8 +144,8 @@ async function history(groupId: string, a: string, b: string | null, upTo: numbe
     await pool.query(
       b
         ? `SELECT * FROM cls_messages WHERE group_id=$1 AND id<=$4 AND deleted_at IS NULL AND ((sender_id=$2 AND recipient_id=$3) OR (sender_id=$3 AND recipient_id=$2)) ORDER BY id DESC LIMIT 10`
-        : `SELECT * FROM cls_messages WHERE group_id=$1 AND id<=$4 AND deleted_at IS NULL AND recipient_id IS NULL AND sender_id=$2 ORDER BY id DESC LIMIT 3`,
-      b ? [groupId, a, b, upTo] : [groupId, a, null, upTo],
+        : `SELECT * FROM cls_messages WHERE group_id=$1 AND id<=$3 AND deleted_at IS NULL AND recipient_id IS NULL AND sender_id=$2 ORDER BY id DESC LIMIT 3`,
+      b ? [groupId, a, b, upTo] : [groupId, a, upTo],
     )
   ).rows.reverse();
   return rows;

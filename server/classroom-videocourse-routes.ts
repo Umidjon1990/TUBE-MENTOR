@@ -27,7 +27,7 @@ export function registerVideoCourse(app: Express) {
       await pool.query(
         `INSERT INTO cls_groups(course_id,name,invite_code,invite_active,auto_approve,allow_peer_dm,leaderboard_mode,late_penalty,teacher_id,
                                discipline,audience,offer_required,task_hours,billing_enabled,trial_days,grace_days,monthly_price,free_recording,video_of)
-         SELECT course_id,$2,$3,true,false,false,leaderboard_mode,0,teacher_id,false,audience,offer_required,task_hours,true,0,grace_days,$4,true,id
+         SELECT course_id,$2,$3,true,true,false,leaderboard_mode,0,teacher_id,false,audience,false,task_hours,true,0,0,$4,true,id
            FROM cls_groups WHERE id=$1 RETURNING id,name,invite_code,monthly_price`,
         [id, b.name || `${src.name} · Video darslik`, code, b.price],
       )

@@ -239,10 +239,29 @@ export function registerPlatformBridge(app: Express) {
     } catch (error) { next(error); }
   });
   // ── Admin uchun "O'quvchi rejimi": adminga bog'langan alohida sinov o'quvchi hisobi ──
-  app.post('/api/platform/auth/student-mode', requireService, async (_req, res, next) => {
+  app.post('/api/platform/auth/student-mode', requireService, async (req, res, next) => {
     try {
       const actor = res.locals.validatedUser as User | undefined;
       if (!actor || actor.role !== 'admin' || actor.isTest) return res.status(403).json({ message: 'Faqat admin uchun' });
+      // «O'qituvchi rejimi»: alohida sinov o'qituvchi hisobi — barcha o'qituvchilar guruhlariga a'zo (Bepul tarif).
+      if (req.body?.as === 'teacher') {
+        const username = 'tteach_' + actor.id.replace(/-/g, '').slice(0, 24);
+        let t = await pool.query('SELECT id FROM users WHERE username=$1', [username]);
+        if (!t.rowCount) {
+          t = await pool.query(
+            "INSERT INTO users(full_name,username,email_verified,password_hash,role,is_test) VALUES($1,$2,false,$3,'student',true) ON CONFLICT DO NOTHING RETURNING id",
+            ['Sinov o‘qituvchi', username, hashPassword(randomBytes(32).toString('hex'))],
+          );
+          if (!t.rowCount) t = await pool.query('SELECT id FROM users WHERE username=$1', [username]);
+        }
+        const teacher = await storage.getUser(t.rows[0].id);
+        if (!teacher) return res.status(500).json({ message: 'Sinov o‘qituvchi hisobini ochib bo‘lmadi' });
+        await pool.query(
+          "INSERT INTO cls_members(group_id,user_id,status,display_name) SELECT g.id,$1,'active','Sinov o‘qituvchi' FROM cls_groups g WHERE g.audience='teachers' AND NOT g.archived ON CONFLICT (group_id,user_id) DO UPDATE SET status='active'",
+          [teacher.id],
+        );
+        return res.json(await sessionFor(teacher));
+      }
       let row = await pool.query('SELECT id FROM users WHERE test_owner_id=$1', [actor.id]);
       if (!row.rowCount) {
         row = await pool.query(

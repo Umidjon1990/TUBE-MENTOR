@@ -192,7 +192,9 @@ export function registerClassBilling(app: Express) {
     const id = uuid.parse(req.params.id), uid = userOf(req);
     const { group, teacher } = await membership(id, uid);
     if (teacher) fail(400, "O‘qituvchi chek yubormaydi");
-    if (!group.billing_enabled && group.audience !== "teachers") fail(400, "Bu guruhda to‘lov yoqilmagan");
+    // O'qituvchi tariflari: hozircha faqat Bepul; Standart tez kunda ochiladi.
+    if (group.audience === "teachers") fail(403, "Standart tarif hozircha yopiq — tez kunda ochiladi");
+    if (!group.billing_enabled) fail(400, "Bu guruhda to‘lov yoqilmagan");
     const b = z.object({
       amount: z.coerce.number().int().min(1000, "Summani so‘mda yozing").max(100_000_000),
       paidOn: ymd,

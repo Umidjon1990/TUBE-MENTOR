@@ -148,6 +148,16 @@ export function registerGuideAccess(app: Express) {
         [user],
       )
     ).rows;
+    // O'qituvchi tarifi: Standart — o'qituvchilar guruhida tasdiqlangan to'lov muddati ichida.
+    const plan = (
+      await pool.query(
+        `SELECT max(m.paid_until) AS paid_until, (array_agg(g.id ORDER BY m.joined_at))[1] AS group_id
+           FROM cls_members m JOIN cls_groups g ON g.id=m.group_id AND g.audience='teachers' AND NOT g.archived
+          WHERE m.user_id=$1 AND m.status='active'`,
+        [user],
+      )
+    ).rows[0];
+    const paidUntil = plan?.paid_until || null;
     const ids = guides.map((g) => g.guideId);
     const mats = ids.length
       ? (await pool.query(
@@ -157,6 +167,7 @@ export function registerGuideAccess(app: Express) {
       : [];
     return {
       groups,
+      plan: { tier: paidUntil && new Date(paidUntil).getTime() > Date.now() ? "standart" : "free", paidUntil, groupId: plan?.group_id || null },
       guides: guides.map((g) => ({
         ...g,
         materials: mats.filter((m) => m.guide_id === g.guideId).map((m) => ({ id: m.id, kind: m.kind, title: m.title, size: m.size, type: m.content_type })),

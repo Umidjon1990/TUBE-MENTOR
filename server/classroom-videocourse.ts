@@ -17,19 +17,19 @@ export async function videoCompleted(groupId: string, sourceId: string, userId: 
     await pool.query(
       `SELECT l.id,
               COALESCE((SELECT jsonb_array_length(q.questions) FROM cls_quick_quizzes q WHERE q.lesson_id=l.id),0) AS quick_n,
-              EXISTS(SELECT 1 FROM cls_quick_attempts a WHERE a.group_id=$1 AND a.lesson_id=l.id AND a.user_id=$3 AND a.submitted_at IS NOT NULL) AS quick_done,
+              EXISTS(SELECT 1 FROM cls_quick_attempts a WHERE a.group_id=$1::uuid AND a.lesson_id=l.id AND a.user_id=$3::text AND a.submitted_at IS NOT NULL) AS quick_done,
               EXISTS(SELECT 1 FROM cls_quizzes z WHERE z.lesson_id=l.id) AS has_quiz,
-              EXISTS(SELECT 1 FROM cls_attempts a WHERE a.group_id=$1 AND a.lesson_id=l.id AND a.user_id=$3 AND a.submitted_at IS NOT NULL) AS quiz_done,
+              EXISTS(SELECT 1 FROM cls_attempts a WHERE a.group_id=$1::uuid AND a.lesson_id=l.id AND a.user_id=$3::text AND a.submitted_at IS NOT NULL) AS quiz_done,
               (SELECT count(*) FROM cls_tasks t WHERE t.lesson_id=l.id
-                 AND NOT EXISTS(SELECT 1 FROM cls_submissions s WHERE s.task_id=t.id AND s.group_id=$1 AND s.user_id=$3 AND s.status IN ('submitted','graded')))::int AS tasks_left,
+                 AND NOT EXISTS(SELECT 1 FROM cls_submissions s WHERE s.task_id=t.id AND s.group_id=$1::uuid AND s.user_id=$3::text AND s.status IN ('submitted','graded')))::int AS tasks_left,
               (SELECT count(*) FROM cls_parts p WHERE p.lesson_id=l.id AND NOT COALESCE((p.data->>'previewOnly')::boolean,false)
-                 AND COALESCE((SELECT max(pa.percent) FROM cls_part_attempts pa WHERE pa.part_id=p.id AND pa.group_id=$1 AND pa.user_id=$3 AND pa.submitted_at IS NOT NULL),-1) < p.pass_percent)::int AS parts_left,
-              (SELECT w.percent FROM cls_live_sessions s JOIN cls_watch w ON w.session_id=s.id AND w.user_id=$3
-                 WHERE s.group_id=$2 AND s.lesson_id=l.id AND s.status<>'cancelled' ORDER BY s.starts_at DESC LIMIT 1) AS rec_pct,
-              EXISTS(SELECT 1 FROM cls_live_sessions s WHERE s.group_id=$2 AND s.lesson_id=l.id AND s.status<>'cancelled') AS has_session,
-              (SELECT v.percent FROM cls_video_watch v WHERE v.group_id=$1 AND v.lesson_id=l.id AND v.user_id=$3) AS vid_pct,
+                 AND COALESCE((SELECT max(pa.percent) FROM cls_part_attempts pa WHERE pa.part_id=p.id AND pa.group_id=$1::uuid AND pa.user_id=$3::text::text AND pa.submitted_at IS NOT NULL),-1) < p.pass_percent)::int AS parts_left,
+              (SELECT w.percent FROM cls_live_sessions s JOIN cls_watch w ON w.session_id=s.id AND w.user_id=$3::text
+                 WHERE s.group_id=$2::uuid AND s.lesson_id=l.id AND s.status<>'cancelled' ORDER BY s.starts_at DESC LIMIT 1) AS rec_pct,
+              EXISTS(SELECT 1 FROM cls_live_sessions s WHERE s.group_id=$2::uuid AND s.lesson_id=l.id AND s.status<>'cancelled') AS has_session,
+              (SELECT v.percent FROM cls_video_watch v WHERE v.group_id=$1::uuid AND v.lesson_id=l.id AND v.user_id::text=$3::text) AS vid_pct,
               EXISTS(SELECT 1 FROM cls_video_files f WHERE f.source_key=l.source_key) AS has_video
-         FROM cls_groups g JOIN cls_lessons l ON l.course_id=g.course_id WHERE g.id=$1`,
+         FROM cls_groups g JOIN cls_lessons l ON l.course_id=g.course_id WHERE g.id=$1::uuid`,
       [groupId, sourceId, userId],
     )
   ).rows;

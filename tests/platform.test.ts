@@ -1759,7 +1759,7 @@ test("classroom live: chat permissions, Zoom join and recording import, recitati
   const group = (await (await call("/admin/groups", { courseId: course.id, name: "Kechki guruh" }, T.h)).json()).group;
   await call(`/admin/groups/${group.id}`, { autoApprove: true }, T.h, "PATCH");
   await call(`/admin/groups/${group.id}/schedule`, { items: [{ lessonId: lesson.id, opensAt: new Date(Date.now() - 60000).toISOString(), dueAt: null }] }, T.h, "PUT");
-  for (const u of [S, P]) assert.equal((await (await call(`/invite/${group.invite_code}/join`, { phone: "+998901112233", name: u === S ? "Ali" : "Vali", agreement: await agreement() }, u.h)).json()).status, "active");
+  for (const u of [S, P]) assert.equal((await (await call(`/invite/${group.invite_code}/join`, { phone: u === S ? "+998901112233" : "+998901112244", name: u === S ? "Ali" : "Vali", agreement: await agreement() }, u.h)).json()).status, "active");
 
   /* ---------- Chat ---------- */
   const outbox = async () => (await pool.query("SELECT payload FROM notification_outbox WHERE kind='class_notice'")).rows.map((r: any) => r.payload);
@@ -2674,7 +2674,7 @@ test("o'qituvchilar guruhi: qo'llanma biriktirish hammaga Bepul, Pro faqat tanla
   assert.equal(inv.group.audience, "teachers");
   assert.equal(inv.offer, null);
   for (const T of [T1, T2]) {
-    assert.equal((await req(`/class/invite/${g.invite_code}/join`, T.h, "POST", { name: "Ustoz", phone: "+998901234567" })).status, 200);
+    assert.equal((await req(`/class/invite/${g.invite_code}/join`, T.h, "POST", { name: "Ustoz", phone: T === T1 ? "+998901234567" : "+998901234568" })).status, 200);
     assert.equal((await req(`/class/admin/groups/${g.id}/members/${T.id}`, A.h, "POST", { action: "approve" })).status, 200);
   }
 
@@ -2740,8 +2740,8 @@ test("sinfxona to'lovi: sinov haftasi, chek, tasdiqlash, nasiya, darslarni yopis
   const group = (await (await call("/admin/groups", { courseId: course.id, name: "Sinov guruhi" }, T.h)).json()).group;
   await call(`/admin/groups/${group.id}`, { autoApprove: true, offerRequired: false }, T.h, "PATCH");
   await call(`/admin/groups/${group.id}/schedule`, { items: [{ lessonId: lesson.id, opensAt: new Date(Date.now() - 60000).toISOString(), dueAt: null }] }, T.h, "PUT");
-  for (const [u, n] of [[S1, "Ali"], [S2, "Vali"], [S3, "Soli"]] as const)
-    assert.equal((await (await call(`/invite/${group.invite_code}/join`, { phone: "+99890111223" + n.length, name: n }, u.h)).json()).status, "active");
+  for (const [u, n, k] of [[S1, "Ali", 1], [S2, "Vali", 2], [S3, "Soli", 3]] as const)
+    assert.equal((await (await call(`/invite/${group.invite_code}/join`, { phone: "+99890111223" + k, name: n }, u.h)).json()).status, "active");
 
   // To'lov yoqilmagan guruh — hech narsa o'zgarmaydi.
   assert.equal((await (await get(`/groups/${group.id}/home`, S1.h)).json()).billing, null);
@@ -3724,4 +3724,69 @@ test("gap tuzish: bir xil so'zlar o'rni va boshqa to'g'ri tartib (alts) qabul qi
   const words = [{ ar: "شَايٌ", uz: "choy", def: "شَرَابٌ سَاخِنٌ" }, { ar: "قَهْوَةٌ", uz: "qahva", def: "شَرَابٌ سَاخِنٌ" }] as any;
   const exam = [{ q: "a", options: ["1", "2"], correct: 0 }];
   assert.equal(vocabExam({ words, exam }).length, 1);
+});
+
+test("video darslik: jonli guruh yozuvlari, ketma-ket ochilish, jonli dars/muddatsiz, faqat ochiq dars yozuvi", async () => {
+  const { hashPassword } = await import("../server/auth");
+  const mk = async (username: string, role = "student") => {
+    const pass = randomBytes(24).toString("hex");
+    await pool.query("INSERT INTO users(full_name,username,password_hash,email_verified,role) VALUES($1,$1,$2,true,$3)", [username, hashPassword(pass), role]);
+    const login = await (await post("/api/platform/auth/password", { username, password: pass })).json();
+    return { h: { "x-platform-session": login.token }, id: (await pool.query("SELECT id FROM users WHERE username=$1", [username])).rows[0].id };
+  };
+  const get = (path: string, extra: Record<string, string>) => fetch(base + "/api/platform/class" + path, { headers: { ...headers, ...extra } });
+  const call = (path: string, body: unknown, extra: Record<string, string>, method = "POST") =>
+    fetch(base + "/api/platform/class" + path, { method, headers: { ...headers, ...extra }, body: JSON.stringify(body) });
+  const T = await mk("vc_admin", "admin");
+  const course = (await (await call("/admin/courses", { title: "VC kurs" }, T.h)).json()).course;
+  const ls = [];
+  for (const t of ["1-dars", "2-dars", "3-dars"]) ls.push((await (await call(`/admin/courses/${course.id}/lessons`, { title: t }, T.h)).json()).lesson);
+  const questions = [{ q: "ما اسمك؟", options: ["أحمد", "كتاب"], correct: 0 }, { q: "أين البيت؟", options: ["هناك", "أمس"], correct: 0 }];
+  for (const l of ls) assert.equal((await call(`/admin/lessons/${l.id}/quiz`, { questions, maxAttempts: 3 }, T.h, "PUT")).status, 200);
+  const live = (await (await call("/admin/groups", { courseId: course.id, name: "Jonli A1" }, T.h)).json()).group;
+  const ago = (h: number) => new Date(Date.now() - h * 3600e3).toISOString();
+  const s1 = (await pool.query("INSERT INTO cls_live_sessions(group_id,lesson_id,title,starts_at,duration_minutes,status,started_at,ended_at,recording_state,recording_key) VALUES($1,$2,'1',$3,60,'ended',$3,$4,'ready','r1.mp4') RETURNING id", [live.id, ls[0].id, ago(50), ago(49)])).rows[0];
+  const s2 = (await pool.query("INSERT INTO cls_live_sessions(group_id,lesson_id,title,starts_at,duration_minutes,status,started_at,ended_at,recording_state,recording_key) VALUES($1,$2,'2',$3,60,'ended',$3,$4,'ready','r2.mp4') RETURNING id", [live.id, ls[1].id, ago(26), ago(25)])).rows[0];
+  await pool.query("INSERT INTO cls_live_sessions(group_id,lesson_id,title,starts_at,duration_minutes,status) VALUES($1,$2,'3',now()+interval '1 day',60,'scheduled')", [live.id, ls[2].id]);
+
+  // Admin video guruh ochadi (ikkinchi chaqiruv o'shani qaytaradi).
+  const made = await (await call(`/admin/groups/${live.id}/video-group`, { price: 300000 }, T.h)).json();
+  assert.equal(made.created, true);
+  assert.equal((await (await call(`/admin/groups/${live.id}/video-group`, {}, T.h)).json()).created, false);
+  const vg = made.group;
+  assert.equal(vg.monthly_price, 300000);
+  const row = (await pool.query("SELECT video_of, discipline, billing_enabled FROM cls_groups WHERE id=$1", [vg.id])).rows[0];
+  assert.deepEqual([row.video_of, row.discipline, row.billing_enabled], [live.id, false, true]);
+
+  const S = await mk("vc_student");
+  await pool.query("INSERT INTO cls_members(group_id,user_id,status,phone,display_name,paid_until) VALUES($1,$2,'active','+998901234567','Video O‘quvchi',now()+interval '30 days')", [vg.id, S.id]);
+  const home = await (await get(`/groups/${vg.id}/home`, S.h)).json();
+  assert.equal(home.group.videoCourse, true);
+  const flow = async () => (await (await get(`/groups/${vg.id}/flow`, S.h)).json());
+  let f = await flow();
+  assert.equal(f.videoCourse, true);
+  assert.deepEqual(f.lessons.map((l: any) => [l.unlocked, l.reason]), [[true, "open"], [false, "previous"], [false, "live"]]);
+  assert.ok(f.lessons.every((l: any) => !l.steps.some((s: any) => s.key === "live")), "jonli dars bosqichi yo'q");
+  assert.ok(f.lessons[0].steps.every((s: any) => s.state !== "overdue"), "muddat yo'q");
+  assert.equal(f.lessons[0].steps.find((s: any) => s.key === "main").state, "locked", "yozuv ko'rilmaguncha vazifa yopiq");
+
+  // Yozuv: faqat ochiq dars.
+  assert.notEqual((await get(`/live/${s1.id}/recording`, S.h)).status, 403);
+  assert.equal((await get(`/live/${s2.id}/recording`, S.h)).status, 403);
+  // Yozuvni ko'rmay test — yopiq.
+  assert.equal((await call(`/groups/${vg.id}/lessons/${ls[0].id}/attempts`, {}, S.h)).status, 403);
+  await pool.query("INSERT INTO cls_watch(session_id,user_id,buckets,duration,percent) VALUES($1,$2,'[]',3600,95)", [s1.id, S.id]);
+  f = await flow();
+  assert.equal(f.lessons[0].steps.find((s: any) => s.key === "main").state, "todo");
+  const a = await (await call(`/groups/${vg.id}/lessons/${ls[0].id}/attempts`, {}, S.h)).json();
+  assert.ok(a.attemptId, JSON.stringify(a));
+  await call(`/attempts/${a.attemptId}/submit`, { answers: a.questions.map((q: any) => q.options.findIndex((o: string) => ["أحمد", "هناك"].includes(o))) }, S.h);
+  // 1-dars to'liq topshirildi → 2-dars ochiladi; 3-dars jonli guruhda hali o'tmagan.
+  f = await flow();
+  assert.deepEqual(f.lessons.map((l: any) => [l.unlocked, l.reason]), [[true, "open"], [true, "open"], [false, "live"]]);
+  assert.notEqual((await get(`/live/${s2.id}/recording`, S.h)).status, 403);
+  // Jonli guruhga kira olmaydi; jarima yo'q; jonli guruh davomatiga tushmaydi.
+  assert.equal((await get(`/groups/${live.id}/flow`, S.h)).status, 403);
+  assert.equal(f.points, 0);
+  assert.equal((await pool.query("SELECT count(*)::int AS n FROM cls_marks WHERE user_id=$1", [S.id])).rows[0].n, 0);
 });

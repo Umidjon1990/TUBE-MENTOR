@@ -4,6 +4,7 @@ import { pool } from "./db";
 import { startMaintenance } from "./maintenance";
 import { startPaymentMaintenance } from "./payment-bot";
 import { startClassNotifications } from "./classroom-notify";
+import { startClassAssist } from "./classroom-assist";
 import { log } from "./logger";
 
 async function main() {
@@ -16,6 +17,7 @@ async function main() {
   const stopMaintenance = startMaintenance();
   const stopPaymentMaintenance = startPaymentMaintenance();
   const stopClassNotifications = startClassNotifications();
+  const stopClassAssist = startClassAssist();
   const port = Number(process.env.PORT || 5000);
   httpServer.listen({ port, host: "0.0.0.0" }, () =>
     log(`serving on port ${port} (Node ${process.versions.node})`),
@@ -25,6 +27,7 @@ async function main() {
       stopMaintenance();
       stopPaymentMaintenance();
       stopClassNotifications();
+      stopClassAssist();
       httpServer.close(() => {
         void pool.end().then(() => process.exit(0));
       });

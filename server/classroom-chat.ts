@@ -46,6 +46,7 @@ function shape(r: any, me: string) {
     senderId: r.sender_id,
     senderName: r.sender_name,
     teacher: !!r.sender_staff,
+    ai: !!r.ai,
     staffRole: r.sender_staff || null,
     kind: r.kind || "text",
     file: r.file_key && !r.deleted_at ? { name: r.file_name, mime: r.file_mime, size: r.file_size, seconds: r.audio_seconds } : null,

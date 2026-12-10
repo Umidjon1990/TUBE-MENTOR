@@ -376,7 +376,7 @@ async function partProgress(groupId: string, userId: string) {
 }
 
 /** O'quvchi uchun bitta darsning 5 bosqichi va cheklisti. */
-async function lessonFlow(groupId: string, userId: string, teacher: boolean) {
+export async function lessonFlow(groupId: string, userId: string, teacher: boolean) {
   const demo = teacher ? null : await demoOf(groupId);
   // Video darslik: jonli dars bosqichi yo'q, muddat yo'q, tezkor topshiriq va vazifalar yozuvni ko'rgach.
   const video = !!(await videoSourceOf(groupId));

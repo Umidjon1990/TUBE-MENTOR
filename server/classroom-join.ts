@@ -50,6 +50,11 @@ export async function decideJoinRequest(id: number, actorId: string, action: "ap
   if (!head) fail(404, "Ariza topilmadi");
   const { group } = await needGroup(head.group_id, actorId);
   if (action === "reject" && !(reason || "").trim()) fail(400, "Rad etish sababini yozing");
+  // Takroriy hisob: tranzaksiyadan oldin tekshiriladi (bitta ulanishni band qilmaslik uchun).
+  if (action === "approve") {
+    const pre = (await pool.query("SELECT group_id, user_id, phone, status FROM cls_join_requests WHERE id=$1", [id])).rows[0];
+    if (pre?.status === "pending") await assertNoDuplicatePhone(pre.group_id, pre.user_id, pre.phone);
+  }
   const c = await pool.connect();
   let r: any;
   try {
@@ -59,7 +64,6 @@ export async function decideJoinRequest(id: number, actorId: string, action: "ap
     if (action === "reject") {
       await c.query("UPDATE cls_join_requests SET status='rejected', reason=$2, decided_by=$3, decided_at=now() WHERE id=$1", [id, reason!.trim().slice(0, 300), actorId]);
     } else {
-      await assertNoDuplicatePhone(r.group_id, r.user_id, r.phone);
       // To'lov guruh oyi oxirigacha (ariza paytidagi). Sinov muddati yo'q — to'lagan.
       const until = new Date(r.cycle_end);
       await c.query(

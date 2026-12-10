@@ -1,0 +1,1 @@
+ALTER TABLE cls_groups ADD COLUMN IF NOT EXISTS video_of uuid REFERENCES cls_groups(id) ON DELETE SET NULL;

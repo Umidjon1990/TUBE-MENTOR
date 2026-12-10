@@ -13,6 +13,7 @@ import type { Express, Request } from "express";
 import { z } from "zod";
 import { pool } from "./db";
 import { requireAuth } from "./auth";
+import { videoSourceOf } from "./classroom-videocourse";
 import { COUNTED, QUICK_PASS, attemptInfo, lessonChain, stepState } from "./classroom-chain";
 import { ClassError, PREVIEW_OK, chainPenalty, SECTIONS, answersSchema, courseSections, demoOf, grade, groupStaff, isTestUser, leaderboard, lessonStates, makeLayout, membership, needGroup, notifyUsers, present, questionSchema, requireStaff, route, uuid } from "./classroom";
 
@@ -212,8 +213,8 @@ async function timings(groupId: string) {
   const rows = (await pool.query(
     `SELECT l.id, l.position, gl.opens_at, gl.due_at, g.task_hours,
             (SELECT row_to_json(s) FROM (SELECT id,starts_at,started_at,ended_at,duration_minutes,status,finalized_at,recording_state FROM cls_live_sessions s
-               WHERE s.group_id=$1 AND s.lesson_id=l.id AND s.status<>'cancelled' ORDER BY s.starts_at DESC LIMIT 1) s) AS session
-       FROM cls_groups g JOIN cls_lessons l ON l.course_id=g.course_id LEFT JOIN cls_group_lessons gl ON gl.group_id=g.id AND gl.lesson_id=l.id
+               WHERE s.group_id=COALESCE(g.video_of,g.id) AND s.lesson_id=l.id AND s.status<>'cancelled' ORDER BY s.starts_at DESC LIMIT 1) s) AS session
+       FROM cls_groups g JOIN cls_lessons l ON l.course_id=g.course_id LEFT JOIN cls_group_lessons gl ON gl.group_id=COALESCE(g.video_of,g.id) AND gl.lesson_id=l.id
       WHERE g.id=$1 ORDER BY l.position, l.created_at`,
     [groupId],
   )).rows;
@@ -238,6 +239,7 @@ async function timings(groupId: string) {
 export async function mainDueFor(groupId: string, lessonId: string, userId: string): Promise<number | null> {
   if (await isTestUser(userId)) return null;
   if (await demoOf(groupId)) return null;
+  if (await videoSourceOf(groupId)) return null; // video darslik: o'z sur'atida, muddat yo'q
   const x = (await timings(groupId)).get(lessonId);
   if (!x) return null;
   const joined = (await pool.query("SELECT joined_at FROM cls_members WHERE group_id=$1 AND user_id=$2", [groupId, userId])).rows[0]?.joined_at;
@@ -297,6 +299,11 @@ export async function mainGate(groupId: string, lessonId: string, userId: string
   }
   if (!t?.sessionId) return { ok: true, reason: "no-live" };
   if ((await pool.query("SELECT 1 FROM cls_unlocks WHERE group_id=$1 AND user_id=$2 AND lesson_id=$3", [groupId, userId, lessonId])).rowCount) return { ok: true, reason: "manual" };
+  // Video darslik: vazifalar faqat yozuvni ≥90% ko'rgach.
+  if (await videoSourceOf(groupId)) {
+    const w = (await pool.query("SELECT percent FROM cls_watch WHERE session_id=$1 AND user_id=$2", [t.sessionId, userId])).rows[0]?.percent || 0;
+    return w >= 90 ? { ok: true, reason: "watched" } : { ok: false, reason: "watch" };
+  }
   const watched = (await pool.query("SELECT percent FROM cls_watch WHERE session_id=$1 AND user_id=$2", [t.sessionId, userId])).rows[0]?.percent || 0;
   if (watched >= 90) return { ok: true, reason: "watched" };
   const ab = await absentInfo(t.sessionId, userId);
@@ -308,7 +315,7 @@ export async function mainGate(groupId: string, lessonId: string, userId: string
 
 /** Muddati o'tgan tezkor va asosiy topshiriqlar uchun ball (faqat yangi tizimda yakunlangan darslar, 48 soat ichida). */
 export async function penalizeOverdue(now = Date.now()) {
-  const groups = (await pool.query("SELECT id FROM cls_groups WHERE NOT archived AND discipline")).rows;
+  const groups = (await pool.query("SELECT id FROM cls_groups WHERE NOT archived AND discipline AND video_of IS NULL")).rows;
   for (const g of groups) {
     const t = await timings(g.id);
     const quick = new Set((await pool.query("SELECT q.lesson_id FROM cls_quick_quizzes q JOIN cls_lessons l ON l.id=q.lesson_id JOIN cls_groups gg ON gg.course_id=l.course_id WHERE gg.id=$1 AND jsonb_array_length(q.questions)>0", [g.id])).rows.map((r: any) => r.lesson_id));
@@ -370,13 +377,15 @@ async function partProgress(groupId: string, userId: string) {
 /** O'quvchi uchun bitta darsning 5 bosqichi va cheklisti. */
 async function lessonFlow(groupId: string, userId: string, teacher: boolean) {
   const demo = teacher ? null : await demoOf(groupId);
+  // Video darslik: jonli dars bosqichi yo'q, muddat yo'q, tezkor topshiriq va vazifalar yozuvni ko'rgach.
+  const video = !!(await videoSourceOf(groupId));
   // Sinov nusxasi: ochiq darslarning barcha bosqichlari ochiq, dars yozuvi — haqiqiy guruhdan.
   const test = !teacher && (!!demo || (await isTestUser(userId)));
   const states = await lessonStates(groupId, userId, teacher);
   const parts = await partProgress(groupId, userId);
   const t = await timings(demo ? demo.source : groupId);
   // Guruhga kech qo'shilgan o'quvchi: qo'shilishidan oldin o'tgan darslar vazifalari uchun qo'shilgan paytdan 48 soat.
-  const joined = demo || teacher ? null : (await pool.query("SELECT joined_at FROM cls_members WHERE group_id=$1 AND user_id=$2", [groupId, userId])).rows[0]?.joined_at;
+  const joined = demo || teacher || video ? null : (await pool.query("SELECT joined_at FROM cls_members WHERE group_id=$1 AND user_id=$2", [groupId, userId])).rows[0]?.joined_at;
   const lateDue = (x: Timing): Timing => {
     if (!joined || !x.quickOpens || x.quickOpens >= new Date(joined).getTime()) return x;
     const due = new Date(joined).getTime() + 48 * H;
@@ -402,29 +411,30 @@ async function lessonFlow(groupId: string, userId: string, teacher: boolean) {
   const now = Date.now();
   return states.map((s) => {
     // Sinov rejimida muddat yo'q (vazifalar hech qachon «muddati o'tgan» bo'lmaydi).
-    const x = demo ? { ...t.get(s.id)!, quickDue: null, mainDue: null } : lateDue(t.get(s.id)!);
-    const mark = x.sessionId && !demo ? marks.get(x.sessionId) || null : null;
+    const x = demo || video ? { ...t.get(s.id)!, quickDue: null, mainDue: null } : lateDue(t.get(s.id)!);
+    const mark = x.sessionId && !demo && !video ? marks.get(x.sessionId) || null : null;
     const quickPct = quick.get(s.id) ?? null;
     const hasQuick = (quickQ.get(s.id) || 0) > 0;
     const watched = x.sessionId ? watch.get(x.sessionId) || 0 : 0;
     const attended = ATTENDED.includes(mark);
-    const skip = attended || ((quickPct ?? 0) >= QUICK_PASS && mark !== "absent");
+    const skip = !video && (attended || ((quickPct ?? 0) >= QUICK_PASS && mark !== "absent"));
     const task = tasks.get(s.id) || { total: 0, done: 0 };
     const pp = parts.get(s.id) || { total: 0, done: 0 };
     const mainHas = s.has_quiz || task.total > 0 || pp.total > 0;
     const mainDone = (!s.has_quiz || s.attempts > 0) && task.done >= task.total && pp.done >= pp.total && mainHas;
     const state = (done: boolean, open: boolean, due: number | null) => (done ? "done" : !open ? "locked" : due && due < now ? "overdue" : "todo");
-    const liveItem = x.sessionId && !demo
+    const liveItem = x.sessionId && !demo && !video
       ? { key: "live", state: ["present", "late", "excused"].includes(mark || "") ? "done" : mark === "absent" ? "overdue" : mark === "pending" ? "todo" : x.ended ? "todo" : "locked", mark, excuse: excuses.get(x.sessionId) || null }
       : null;
-    const absent = mark === "absent";
+    // Video o'quvchi darsda bo'lmagan o'quvchi kabi: avval yozuv, so'ng tezkor topshiriq.
+    const absent = mark === "absent" || (video && !!x.sessionId);
     const quickOpen = test || (!!x.quickOpens && x.quickOpens <= now && s.unlocked && (!absent || watched >= 90));
     const quickDue = absent ? x.mainDue : x.quickDue;
     const quickItem = hasQuick ? { key: "quick", state: state(quickPct !== null, quickOpen, quickDue), percent: quickPct, opensAt: x.quickOpens, dueAt: quickDue, afterWatch: absent && watched < 90 } : null;
     const isVideo = videoLessons.has(s.id);
     const vpct = vwatch.get(s.id) || 0;
     const watchItem = isVideo ? { key: "watch", video: true, state: state(vpct >= 90, s.unlocked, x.mainDue), percent: vpct, ready: true, attended: false, skipped: false } : x.sessionId ? { key: "watch", state: state(watched >= 90 || skip, x.ended && x.recordingReady, x.mainDue), percent: watched, skipped: skip && watched < 90, attended, ready: x.recordingReady } : null;
-    const mainOpen = test || s.unlocked && (isVideo ? vpct >= 90 : !x.sessionId || watched >= 90 || skip || (x.ended && !x.recordingReady && !!x.quickOpens && now > x.quickOpens + 24 * H));
+    const mainOpen = test || s.unlocked && (isVideo ? vpct >= 90 : !x.sessionId || watched >= 90 || skip || (!video && x.ended && !x.recordingReady && !!x.quickOpens && now > x.quickOpens + 24 * H));
     const mainItem = mainHas ? { key: "main", state: state(mainDone, mainOpen, x.mainDue), best: s.best, passed: s.passed, dueAt: x.mainDue, tasks: task, parts: pp } : null;
     const stars = !s.unlocked ? 0 : (hasQuick ? quickPct !== null : ["present", "late", "excused"].includes(mark || "") || !x.sessionId) ? 1 + ((s.best ?? 0) >= 70 ? 1 : 0) + ((s.best ?? 0) >= 90 && late.has(s.id) ? 1 : 0) : 0;
     return {
@@ -450,6 +460,7 @@ export function registerClassroomFlow(app: Express) {
     const blocked = teacher ? false : !!(await pool.query("SELECT discipline_blocked FROM cls_members WHERE group_id=$1 AND user_id=$2", [id, uid])).rows[0]?.discipline_blocked;
     return {
       lessons,
+      videoCourse: !!(await videoSourceOf(id)),
       blocked,
       graceUntil: new Date(graceUntil()),
       blockAt: BLOCK_AT,
@@ -517,6 +528,7 @@ export function registerClassroomFlow(app: Express) {
     if (!teacher && !test && (!state.unlocked || !t?.quickOpens || t.quickOpens > Date.now())) fail(403, "Tezkor topshiriq dars tugagach ochiladi");
     const ab = await absentInfo(t?.sessionId || null, uid);
     if (!teacher && !test && ab.absent && ab.watched < 90) fail(403, "Darsga kirmagansiz: avval dars yozuvini oxirigacha ko‘ring, so‘ng tezkor topshiriq ochiladi");
+    if (!teacher && !test && t?.sessionId && ab.watched < 90 && (await videoSourceOf(id))) fail(403, "Avval dars yozuvini oxirigacha (kamida 90%) ko‘ring, so‘ng tezkor topshiriq ochiladi");
     // 3 ta hisobli urinish (eng yaxshisi hisoblanadi), keyin — mashq: natija hisoblanmaydi, to'g'ri javoblar ko'rsatiladi.
     const st = (await pool.query("SELECT count(*) FILTER (WHERE NOT practice)::int AS n, max(percent)::int AS best FROM cls_quick_attempts WHERE group_id=$1 AND lesson_id=$2 AND user_id=$3 AND submitted_at IS NOT NULL", [id, lessonId, uid])).rows[0];
     const info = { attemptsMax: COUNTED, counted: st.n, bestPassed: (st.best ?? -1) >= QUICK_PASS };

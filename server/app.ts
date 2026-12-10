@@ -3,6 +3,7 @@ import { registerClassDemo } from "./classroom-demo";
 import { registerClassJoin } from "./classroom-join";
 import { registerClassLoginHelp } from "./classroom-login-help";
 import { registerClassMerge } from "./classroom-merge";
+import { registerVideoCourse } from "./classroom-videocourse-routes";
 import {registerPaymeWebhook,registerPaymeRoutes} from './payme';
 import { registerAdminDesk } from "./admin-desk";
 import { recoverAdministrator } from "./admin-recovery";
@@ -175,6 +176,7 @@ export async function createApplication(
   registerClassJoin(app);
   registerClassLoginHelp(app);
   registerClassMerge(app);
+  registerVideoCourse(app);
   registerClassroomEnroll(app);
   registerClassroomFlow(app);
   registerClassroomA1(app);

@@ -167,12 +167,24 @@ export function registerClassBilling(app: Express) {
     const id = uuid.parse(req.params.id), uid = userOf(req);
     const { group, teacher } = await membership(id, uid);
     if (teacher) return { enabled: group.billing_enabled, info: null, payments: [] };
+    const teacherGroup = group.audience === "teachers";
     const payments = (
       await pool.query(
         "SELECT id,amount,paid_on,note,status,reason,period_to,created_at,decided_at FROM cls_payments WHERE group_id=$1 AND user_id=$2 ORDER BY created_at DESC LIMIT 20",
         [id, uid],
       )
     ).rows;
+    if (teacherGroup) {
+      // O'qituvchilar guruhi: Bepul hammaga; Standart — chek yuborib, tasdiqlangach 1 oy.
+      const m = (await pool.query("SELECT paid_until FROM cls_members WHERE group_id=$1 AND user_id=$2", [id, uid])).rows[0];
+      const paidUntil = m?.paid_until || null;
+      return {
+        enabled: true,
+        info: null,
+        payments,
+        teacherPlan: { tier: paidUntil && new Date(paidUntil).getTime() > Date.now() ? "standart" : "free", paidUntil, price: Number(group.monthly_price) || TEACHER_STANDART },
+      };
+    }
     return { enabled: group.billing_enabled, info: await billingInfo(id, uid), payments };
   }));
 
@@ -180,7 +192,7 @@ export function registerClassBilling(app: Express) {
     const id = uuid.parse(req.params.id), uid = userOf(req);
     const { group, teacher } = await membership(id, uid);
     if (teacher) fail(400, "O‘qituvchi chek yubormaydi");
-    if (!group.billing_enabled) fail(400, "Bu guruhda to‘lov yoqilmagan");
+    if (!group.billing_enabled && group.audience !== "teachers") fail(400, "Bu guruhda to‘lov yoqilmagan");
     const b = z.object({
       amount: z.coerce.number().int().min(1000, "Summani so‘mda yozing").max(100_000_000),
       paidOn: ymd,
@@ -506,6 +518,14 @@ async function expectedAmount(groupId: string, m: { paid_until?: Date | null; jo
   return price;
 }
 
+/** O'qituvchi tarifi (Standart) narxi, so'm/oy. */
+export const TEACHER_STANDART = 100_000;
+/** O'qituvchi tarifi: amaldagi muddat tugagan kundan (yoki bugundan) bir oy. */
+function teacherPeriod(paidUntil?: Date | null) {
+  const from = paidUntil && new Date(paidUntil).getTime() > Date.now() ? new Date(paidUntil) : new Date();
+  return { from, to: addMonths(from, 1) };
+}
+
 function nextPeriod(m: { paid_until?: Date | null; joined_at?: Date | null }) {
   let from = m.paid_until ? new Date(m.paid_until) : m.joined_at ? new Date(m.joined_at) : new Date();
   if (from.getTime() < Date.now() - 7 * DAY) from = new Date();
@@ -617,15 +637,18 @@ export async function decidePayment(pid: number, me: string, b: { action: "appro
       await c.query("UPDATE cls_payments SET status='rejected', reason=$2, decided_by=$3, decided_at=now() WHERE id=$1", [pid, b.reason, me]);
       notice = { user: p.user_id, group: p.group_id, title: "Chek rad etildi", body: b.reason! + " — chekni qayta yuboring." };
     } else {
-      let period = nextPeriod({ paid_until: m?.paid_until, joined_at: m?.joined_at });
+      const tg = (await c.query("SELECT audience FROM cls_groups WHERE id=$1", [p.group_id])).rows[0]?.audience === "teachers";
+      let period = tg ? teacherPeriod(m?.paid_until) : nextPeriod({ paid_until: m?.paid_until, joined_at: m?.joined_at });
       // Davr o'rtasida qo'shilgan: birinchi to'lov guruh davri oxirigacha (keyin hamma bilan birga to'laydi).
       // Chegirmali to'lov: summadan qat'i nazar to'liq bir oy.
-      if (!b.discount && m && !m.paid_until && cyc && cyc.held > 0 && cyc.cycleEnd.getTime() > Date.now()) period = { from: new Date(m.joined_at), to: cyc.cycleEnd };
+      if (!tg && !b.discount && m && !m.paid_until && cyc && cyc.held > 0 && cyc.cycleEnd.getTime() > Date.now()) period = { from: new Date(m.joined_at), to: cyc.cycleEnd };
       const to = b.paidUntil ? endOfDay(b.paidUntil) : period.to;
       if (to.getTime() <= Date.now()) fail(400, "To‘lov sanasi bugundan keyin bo‘lishi kerak");
       await c.query("UPDATE cls_payments SET status='approved', period_from=$2, period_to=$3, decided_by=$4, decided_at=now(), full_amount=$5, discount=$6 WHERE id=$1", [pid, period.from, to, me, b.discount ? p.amount : full, !!b.discount]);
       if (m) await c.query("UPDATE cls_members SET paid_until=$3, promise_until=NULL, removal_due_at=NULL, billing_blocked=false WHERE group_id=$1 AND user_id=$2", [p.group_id, p.user_id, to]);
-      notice = { user: p.user_id, group: p.group_id, title: "To‘lov tasdiqlandi", body: `Rahmat! ${b.discount ? "Chegirmali to‘lov qabul qilindi. " : ""}Kurs ${fmt(to)}gacha to‘langan.` };
+      notice = tg
+        ? { user: p.user_id, group: p.group_id, title: "Standart tarif faollashdi", body: `Rahmat! Standart tarif ${fmt(to)}gacha faol.` }
+        : { user: p.user_id, group: p.group_id, title: "To‘lov tasdiqlandi", body: `Rahmat! ${b.discount ? "Chegirmali to‘lov qabul qilindi. " : ""}Kurs ${fmt(to)}gacha to‘langan.` };
       until = to;
     }
     await c.query("COMMIT");
@@ -660,9 +683,10 @@ export async function paymentPreview(pid: number) {
     )
   ).rows[0];
   if (!p) return null;
-  let suggestedUntil = nextPeriod(p).to;
+  const tg = (await pool.query("SELECT audience FROM cls_groups WHERE id=$1", [p.group_id])).rows[0]?.audience === "teachers";
+  let suggestedUntil = tg ? teacherPeriod(p.paid_until).to : nextPeriod(p).to;
   let expectedAmount: number | null = null, remainingLessons: number | null = null;
-  if (!p.paid_until && p.joined_at) {
+  if (!tg && !p.paid_until && p.joined_at) {
     const cyc = await cyclePricing(p.group_id, new Date(p.joined_at));
     if (cyc && cyc.held > 0) {
       if (cyc.cycleEnd > new Date()) suggestedUntil = cyc.cycleEnd;

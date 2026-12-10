@@ -1816,7 +1816,7 @@ test("classroom live: chat permissions, Zoom join and recording import, recitati
   assert.deepEqual(reports.reports.map((r: any) => [r.body, r.reports]), [["Salom, Vali", 1]]);
   assert.equal((await get(`/groups/${group.id}/chat/reports`, S.h)).status, 403);
   assert.equal((await call(`/messages/${tmsg.id}`, {}, S.h, "DELETE")).status, 403);
-  assert.equal((await call(`/messages/${dm.id}`, {}, T.h, "DELETE")).status, 200);
+  assert.equal((await call(`/messages/${dm.id}`, {}, T.h, "DELETE", {})).status, 200);
   assert.equal((await (await get(`/groups/${group.id}/chat?with=${P.id}`, S.h)).json()).messages[0].deleted, true);
   await call(`/admin/groups/${group.id}/members/${S.id}`, { action: "mute", hours: 1 }, T.h);
   const muted = await call(`/groups/${group.id}/chat`, { body: "?" }, S.h);
@@ -1916,7 +1916,7 @@ test("classroom live: chat permissions, Zoom join and recording import, recitati
   assert.equal((await fetch(base + `/api/platform/class/live/${now.id}/recording`, { headers: { ...headers, ...P.h } })).status, 200);
   const rec = await (await get(`/live/${now.id}/recording`, S.h)).json();
   assert.match(rec.url, /^https:\/\/bucket\.example\/class\/recordings\//);
-  assert.equal((await call(`/admin/live/${later.id}`, {}, T.h, "DELETE")).status, 200);
+  assert.equal((await call(`/admin/live/${later.id}`, {}, T.h, "DELETE", {})).status, 200);
   assert.ok(zoomCalls.includes(`DELETE /meetings/${meetingNo - 1}`));
 
   /* ---------- Yodlash vazifasi ---------- */
@@ -2100,7 +2100,7 @@ test("ustoz: teacher and assistant roles, scoped groups, inbox, broadcast, voice
   assert.equal((await (await get(`/groups/${t2group.id}/chat`, T2.h)).json()).messages.length, 0);
   const qr = (await (await call("/staff/quick-replies", { body: "Vazifa 3-sahifada" }, T.h)).json()).reply;
   assert.deepEqual((await (await get("/staff/quick-replies", T.h)).json()).replies.map((r: any) => r.body), ["Vazifa 3-sahifada"]);
-  assert.equal((await call(`/staff/quick-replies/${qr.id}`, {}, T.h, "DELETE")).status, 200);
+  assert.equal((await call(`/staff/quick-replies/${qr.id}`, {}, T.h, "DELETE", {})).status, 200);
 
   // O'quvchi kartasi: telefon, guruhlar, eslatmalar (faqat xodimlarga).
   const card = await (await get(`/staff/students/${S2.id}`, H.h)).json();
@@ -3703,7 +3703,7 @@ test("profil: rasm va ko'rinish sozlamalari — ballar va reytingga ta'sir qilma
   assert.equal(Buffer.from(await img.arrayBuffer()).length, jpg.length);
   assert.equal((await (await call("/staff/avatars", null, T.h, "GET")).json()).avatars[A.id], up.avatar);
   // O'qituvchi olib tashlaydi; o'quvchi o'zi ham.
-  assert.equal((await call(`/staff/avatar/${A.id}`, {}, T.h, "DELETE")).status, 200);
+  assert.equal((await call(`/staff/avatar/${A.id}`, {}, T.h, "DELETE", {})).status, 200);
   assert.equal((await call(`/avatar/${A.id}`, null, B.h, "GET")).status, 404);
   await call("/me/avatar", { data: jpg.toString("base64"), mime: "image/jpeg" }, B.h);
   assert.equal((await call("/me/avatar", {}, B.h, "DELETE")).status, 200);
@@ -3796,4 +3796,73 @@ test("video darslik: jonli guruh yozuvlari, ketma-ket ochilish, jonli dars/mudda
   assert.equal((await get(`/groups/${live.id}/flow`, S.h)).status, 403);
   assert.equal(f.points, 0);
   assert.equal((await pool.query("SELECT count(*)::int AS n FROM cls_marks WHERE user_id=$1", [S.id])).rows[0].n, 0);
+});
+
+test("o'qituvchi sinfi: Bepul chegaralari (1 sinf, 10 o'quvchi, oyiga 3 test), online test, natijalar", async () => {
+  const { hashPassword } = await import("../server/auth");
+  const mk = async (username: string, role = "student") => {
+    const pass = randomBytes(24).toString("hex");
+    await pool.query("INSERT INTO users(full_name,username,password_hash,email_verified,role) VALUES($1,$1,$2,true,$3)", [username, hashPassword(pass), role]);
+    const login = await (await post("/api/platform/auth/password", { username, password: pass })).json();
+    const id = (await pool.query("SELECT id FROM users WHERE username=$1", [username])).rows[0].id;
+    return { h: { "x-platform-session": login.token }, id };
+  };
+  const req = (path: string, extra: Record<string, string>, method = "GET", body?: unknown) =>
+    fetch(base + "/api/platform" + path, { method, headers: { ...headers, ...extra }, body: body === undefined ? undefined : JSON.stringify(body) });
+  const A = await mk("tc_admin", "admin"), T = await mk("tc_teacher"), X = await mk("tc_outsider");
+  assert.equal((await req("/tclass/me", X.h)).status, 403, "o'qituvchilar guruhida bo'lmagan foydalanuvchi");
+  const g = (await (await req("/class/admin/groups", A.h, "POST", { name: "O‘qituvchilar TC", audience: "teachers" })).json()).group;
+  await req(`/class/invite/${g.invite_code}/join`, T.h, "POST", { name: "Ustoz", phone: "+998901110001" });
+  await req(`/class/admin/groups/${g.id}/members/${T.id}`, A.h, "POST", { action: "approve" });
+  // Standart to'lovi hozircha yopiq.
+  assert.equal((await req(`/class/groups/${g.id}/payments`, T.h, "POST", { amount: 100000, paidOn: new Date().toISOString().slice(0, 10), file: { data: Buffer.from("x".repeat(20)).toString("base64"), mime: "image/png", name: "c.png" } })).status, 403);
+
+  const me = await (await req("/tclass/me", T.h)).json();
+  assert.equal(me.tier, "free");
+  assert.deepEqual([me.limits.classes, me.limits.students, me.limits.sessions, me.limits.ai], [1, 10, 3, 1]);
+  const c = (await (await req("/tclass/classes", T.h, "POST", { name: "5-A sinf" })).json()).class;
+  assert.equal((await req("/tclass/classes", T.h, "POST", { name: "Ikkinchi" })).status, 402, "Bepul: 1 sinf");
+
+  // O'quvchilar havola orqali qo'shiladi; 10 tadan ortig'i qabul qilinmaydi.
+  const info = await (await req("/tclass/join/" + c.invite_code, {})).json();
+  assert.equal(info.class.name, "5-A sinf");
+  const S: { h: Record<string, string>; id: string }[] = [];
+  for (let i = 0; i < 11; i++) {
+    const s = await mk("tc_s" + i);
+    const r = await req("/tclass/join/" + c.invite_code, s.h, "POST", { name: "O‘quvchi " + i });
+    assert.equal(r.status, i < 10 ? 200 : 402, "o'quvchi " + i);
+    if (i < 10) S.push(s);
+  }
+  assert.equal((await (await req("/tclass/classes/" + c.id, T.h)).json()).members.length, 10);
+
+  // Online test: o'qituvchi savollarni yuboradi; o'quvchi javobsiz savollarni ko'radi.
+  const qs = [0, 1, 2, 3].map((i) => ({ text: "Savol " + i, opts: ["a", "b", "c"], c: i % 3 }));
+  const s1 = (await (await req("/tclass/sessions", T.h, "POST", { classId: c.id, title: "1-dars testi", sourceRef: "a1:t1", questions: qs, minutes: 10 })).json()).session;
+  assert.equal(s1.count, 4);
+  assert.equal((await req("/tclass/s/" + s1.code, X.h)).status, 403, "sinfda yo'q odam");
+  const view = await (await req("/tclass/s/" + s1.code, S[0].h)).json();
+  assert.equal(view.questions.length, 4);
+  assert.ok(view.questions.every((q: any) => q.c === undefined), "to'g'ri javob o'quvchiga yuborilmaydi");
+  const res = await (await req(`/tclass/s/${s1.code}/submit`, S[0].h, "POST", { answers: [0, 1, 0, 0] })).json();
+  assert.deepEqual(res.result, { correct: 3, total: 4 });
+  assert.equal((await req(`/tclass/s/${s1.code}/submit`, S[0].h, "POST", { answers: [0, 1, 2, 0] })).status, 409, "bir marta");
+  const live = await (await req("/tclass/sessions/" + s1.id, T.h)).json();
+  assert.equal(live.students.find((x: any) => x.userId === S[0].id).pct, 75);
+  assert.equal(live.students.filter((x: any) => x.state === "waiting").length, 9);
+  assert.equal(live.perQuestion[1].correctPct, 100);
+  assert.equal((await (await req("/tclass/my", S[1].h)).json()).classes[0].open.code, s1.code);
+
+  // Oyiga 3 ta test; Bepulda faqat oxirgi test natijasi ochiq.
+  const s2 = (await (await req("/tclass/sessions", T.h, "POST", { classId: c.id, title: "2-test", questions: qs })).json()).session;
+  await req("/tclass/sessions", T.h, "POST", { classId: c.id, title: "3-test", questions: qs });
+  assert.equal((await req("/tclass/sessions", T.h, "POST", { classId: c.id, title: "4-test", questions: qs })).status, 402);
+  assert.equal((await req("/tclass/sessions/" + s1.id, T.h)).status, 402, "eski natija — Standart'da");
+  const list = await (await req("/tclass/sessions", T.h)).json();
+  assert.deepEqual(list.sessions.map((x: any) => x.locked), [false, true, true]);
+  assert.equal((await (await req("/tclass/s/" + s2.code, S[0].h)).json()).session.status, "closed", "yangi test ochilsa eskisi yopiladi");
+
+  // O'quvchini chiqarish joyni bo'shatadi.
+  assert.equal((await req(`/tclass/classes/${c.id}/members/${S[9].id}`, T.h, "DELETE", {})).status, 200);
+  const late = await mk("tc_late");
+  assert.equal((await req("/tclass/join/" + c.invite_code, late.h, "POST", { name: "Kech" })).status, 200);
 });

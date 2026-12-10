@@ -53,6 +53,7 @@ import { registerClassPush } from "./classroom-notify";
 import { registerClassStaff } from "./classroom-staff";
 import { registerPlatformResources } from "./platform-resources";
 import { registerGuideAccess } from "./guide-access";
+import { registerTeacherClasses } from "./teacher-classes";
 
 export async function createApplication(
   options: { production?: boolean; seed?: boolean } = {},
@@ -190,6 +191,7 @@ export async function createApplication(
   registerAdminDesk(app);
   registerExperience(app);
   registerGuideAccess(app);
+  registerTeacherClasses(app);
   registerPlatformResources(app);
   await registerCommerceRoutes(app);
   registerPaymeRoutes(app);

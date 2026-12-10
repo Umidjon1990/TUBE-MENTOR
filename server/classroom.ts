@@ -5,7 +5,7 @@ import type { Express, NextFunction, Request, Response } from "express";
 import { randomBytes, randomInt } from "node:crypto";
 import { z } from "zod";
 import { pool } from "./db";
-import { videoCompleted, videoSourceOf } from "./classroom-videocourse";
+import { VIDEO_TERMS, videoCompleted, videoSourceOf } from "./classroom-videocourse";
 import { requireAuth } from "./auth";
 import { currentOffer, isPreapproved, recordAgreement } from "./classroom-enroll";
 import { mainDueFor, mainGate } from "./classroom-flow";
@@ -739,7 +739,7 @@ export function registerClassroom(app: Express) {
   app.get(P + "/invite/:code", route(async (req) => {
     const code = z.string().min(4).max(40).parse(req.params.code);
     const g = (await pool.query(
-      "SELECT g.id,g.name,g.invite_active,g.archived,g.offer_required,g.audience,c.title AS course_title,c.description FROM cls_groups g JOIN cls_courses c ON c.id=g.course_id WHERE g.invite_code=$1",
+      "SELECT g.id,g.name,g.invite_active,g.archived,g.offer_required,g.audience,g.video_of,g.monthly_price,c.title AS course_title,c.description FROM cls_groups g JOIN cls_courses c ON c.id=g.course_id WHERE g.invite_code=$1",
       [code],
     )).rows[0];
     if (!g || !g.invite_active || g.archived) fail(404, "Taklif havolasi eskirgan yoki noto‘g‘ri");
@@ -748,9 +748,10 @@ export function registerClassroom(app: Express) {
       status = (await pool.query("SELECT status FROM cls_members WHERE group_id=$1 AND user_id=$2", [g.id, req.session.userId])).rows[0]?.status || null;
     const offer = g.offer_required ? await currentOffer() : null;
     return {
-      group: { id: g.id, name: g.name, courseTitle: g.course_title, description: g.description, audience: g.audience },
+      group: { id: g.id, name: g.name, courseTitle: g.course_title, description: g.description, audience: g.audience, videoCourse: !!g.video_of, monthlyPrice: g.video_of ? g.monthly_price : undefined },
       status,
       offer: offer && { version: offer.version, body: offer.body, consents: OFFER_CONSENTS },
+      videoTerms: g.video_of ? VIDEO_TERMS : undefined,
     };
   }));
   app.post(P + "/invite/:code/join", requireAuth, route(async (req) => {
@@ -761,9 +762,11 @@ export function registerClassroom(app: Express) {
       phone: z.string().trim().transform((v) => v.replace(/[\s()-]/g, "")).pipe(z.string().regex(/^\+?\d{9,15}$/, "Telefon raqami noto‘g‘ri")),
       name: z.string().trim().min(2).max(80),
       agreement: z.unknown().optional(),
+      videoAgree: z.boolean().optional(),
     }).parse(req.body);
     const g = (await pool.query("SELECT * FROM cls_groups WHERE invite_code=$1", [code])).rows[0];
     if (!g || !g.invite_active || g.archived) fail(404, "Taklif havolasi eskirgan yoki noto‘g‘ri");
+    if (g.video_of && b.videoAgree !== true) fail(400, "Video darslik shartlariga rozilik belgisini qo‘ying");
     // Oferta: rozilik yozilmasa qo'shilib bo'lmaydi (guruh sozlamasida o'chirilmagan bo'lsa).
     const existing = (await pool.query("SELECT status FROM cls_members WHERE group_id=$1 AND user_id=$2", [g.id, userOf(req)])).rows[0];
     const agreement = existing && existing.status !== "removed" ? null : await recordAgreement(req, g, b.name, b.phone, b.agreement);

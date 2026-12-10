@@ -3755,8 +3755,15 @@ test("video darslik: jonli guruh yozuvlari, ketma-ket ochilish, jonli dars/mudda
   assert.equal((await (await call(`/admin/groups/${live.id}/video-group`, {}, T.h)).json()).created, false);
   const vg = made.group;
   assert.equal(vg.monthly_price, 300000);
-  const row = (await pool.query("SELECT video_of, discipline, billing_enabled FROM cls_groups WHERE id=$1", [vg.id])).rows[0];
-  assert.deepEqual([row.video_of, row.discipline, row.billing_enabled], [live.id, false, true]);
+  const row = (await pool.query("SELECT video_of, discipline, billing_enabled, auto_approve, offer_required, grace_days FROM cls_groups WHERE id=$1", [vg.id])).rows[0];
+  assert.deepEqual([row.video_of, row.discipline, row.billing_enabled, row.auto_approve, row.offer_required, row.grace_days], [live.id, false, true, true, false, 0]);
+  const inv = await (await fetch(base + "/api/platform/class/invite/" + vg.invite_code, { headers })).json();
+  assert.deepEqual([inv.group.videoCourse, inv.group.monthlyPrice, inv.offer, inv.videoTerms.length > 2], [true, 300000, null, true]);
+  const J = await mk("vc_joiner");
+  assert.equal((await call(`/invite/${vg.invite_code}/join`, { phone: "+998907770011", name: "Joiner" }, J.h)).status, 400, "shartlarga roziliksiz bo'lmaydi");
+  assert.equal((await (await call(`/invite/${vg.invite_code}/join`, { phone: "+998907770011", name: "Joiner", videoAgree: true }, J.h)).json()).status, "active");
+  const jb = await (await get(`/groups/${vg.id}/billing`, J.h)).json();
+  assert.ok(jb.locked || jb.status?.locked || jb.state === "overdue" || JSON.stringify(jb).includes("overdue"), "to'lovsiz darslar yopiq: " + JSON.stringify(jb).slice(0, 200));
 
   const S = await mk("vc_student");
   await pool.query("INSERT INTO cls_members(group_id,user_id,status,phone,display_name,paid_until) VALUES($1,$2,'active','+998901234567','Video O‘quvchi',now()+interval '30 days')", [vg.id, S.id]);

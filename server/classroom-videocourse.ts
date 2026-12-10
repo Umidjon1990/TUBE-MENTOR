@@ -57,3 +57,11 @@ export async function videoWatchOk(session: { group_id: string; lesson_id: strin
   return false;
 }
 
+
+/** Video darslik shartlari (taklif havolasida ko'rsatiladi; hammasiga rozilik bo'lmasa qo'shilib bo'lmaydi). */
+export const VIDEO_TERMS = [
+  "Bu video darslik: jonli darslar va Zoom yo‘q. Darslar jonli guruh darslarining yozuvlari va tayyor video darslardan iborat.",
+  "Darslar jonli guruh bilan birga navbatma-navbat qo‘shilib boradi (oyiga 12 ta dars). Har bir darsning yozuvi va barcha vazifalari topshirilgach keyingi dars ochiladi.",
+  "To‘lov oylik; to‘lov qilinmasa darslar yopiladi. To‘langan summa qaytarilmaydi.",
+  "Vazifalarni o‘qituvchi tekshiradi. Dars materiallari va yozuvlarini boshqalarga tarqatmayman, hisobimni boshqalarga bermayman.",
+];

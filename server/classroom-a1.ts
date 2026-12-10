@@ -446,15 +446,19 @@ export function registerClassroomA1(app: Express) {
   app.post(P + "/groups/:id/parts/:partId/attempts", requireAuth, route(async (req) => {
     const groupId = uuid.parse(req.params.id), uid = userOf(req);
     const { part, teacher, test } = await partContext(groupId, uuid.parse(req.params.partId), uid);
+    const why = (msg: string): never => {
+      console.log(`[part-403] ${part.kind} "${part.title}" lesson=${part.lesson_id} user=${uid}: ${msg}`);
+      return fail(403, msg);
+    };
     if ((part.kind === "quiz" || part.kind === "listening") && !teacher && !test) {
       const gate = await mainGate(groupId, part.lesson_id, uid);
-      if (!gate.ok) fail(403, gate.reason === "video" ? "Avval video darsni oxirigacha ko‘ring" : "Avval dars yozuvini ko‘ring (yoki tezkor topshiriqdan 85% oling)");
+      if (!gate.ok) why(gate.reason === "video" ? "Avval video darsni oxirigacha ko‘ring" : "Avval dars yozuvini ko‘ring (yoki tezkor topshiriqdan 85% oling)");
     }
     const blocked = await chainGate(groupId, part.lesson_id, uid, `part:${part.id}`, teacher);
-    if (blocked) fail(403, blocked);
+    if (blocked) why(blocked);
     if (part.kind === "vocab" && !teacher && !test) {
       const learned = (await pool.query("SELECT 1 FROM cls_vocab_progress WHERE part_id=$1 AND group_id=$2 AND user_id=$3", [part.id, groupId, uid])).rowCount;
-      if (!learned) fail(403, "Avval so‘zlarni yodlash bo‘limidan o‘ting");
+      if (!learned) why("Avval so‘zlarni yodlash bo‘limidan o‘ting");
     }
     const open = (await pool.query("SELECT * FROM cls_part_attempts WHERE part_id=$1 AND group_id=$2 AND user_id=$3 AND submitted_at IS NULL ORDER BY started_at DESC LIMIT 1", [part.id, groupId, uid])).rows[0];
     const timing = (q: any[], l: any[]) => ({

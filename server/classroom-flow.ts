@@ -13,6 +13,7 @@ import type { Express, Request } from "express";
 import { z } from "zod";
 import { pool } from "./db";
 import { requireAuth } from "./auth";
+import { platformKeyMatches } from "./platform-bridge";
 import { videoSourceOf } from "./classroom-videocourse";
 import { COUNTED, QUICK_PASS, attemptInfo, lessonChain, stepState } from "./classroom-chain";
 import { ClassError, PREVIEW_OK, chainPenalty, SECTIONS, answersSchema, courseSections, demoOf, grade, groupStaff, isTestUser, leaderboard, lessonStates, makeLayout, membership, needGroup, notifyUsers, present, questionSchema, requireStaff, route, uuid } from "./classroom";
@@ -447,6 +448,33 @@ async function lessonFlow(groupId: string, userId: string, teacher: boolean) {
 
 /* ---------------- Marshrutlar ---------------- */
 export function registerClassroomFlow(app: Express) {
+  // Xizmat kaliti bilan: o'quvchi bo'yicha dars holati (diagnostika; faqat o'qish).
+  app.get(P + "/service/student-diag", async (req, res, next) => {
+    try {
+      if (!platformKeyMatches(req.get("x-platform-key"))) return res.status(403).json({ message: "Xizmat ruxsati yo‘q" });
+      const key = String(req.query.group || ""), q = String(req.query.q || "").replace(/[%_]/g, "");
+      const g = (await pool.query("SELECT id FROM cls_groups WHERE source_key=$1", [key])).rows[0];
+      if (!g || q.length < 3) return res.json({ error: "group/q" });
+      const users = (await pool.query(
+        "SELECT m.user_id, u.full_name, u.phone FROM cls_members m JOIN users u ON u.id=m.user_id WHERE m.group_id=$1 AND (u.full_name ILIKE $2 OR m.display_name ILIKE $2 OR u.phone LIKE $2)",
+        [g.id, `%${q}%`],
+      )).rows;
+      const out: any[] = [];
+      for (const u of users.slice(0, 3)) {
+        const flow = (await lessonFlow(g.id, u.user_id, false)).filter((l: any) => l.position === 4 || l.position === 3);
+        const watch = (await pool.query("SELECT lesson_id,percent,updated_at FROM cls_video_watch WHERE group_id=$1 AND user_id=$2", [g.id, u.user_id])).rows;
+        const qa = (await pool.query("SELECT lesson_id,count(*)::int n,max(percent)::int best FROM cls_quick_attempts WHERE group_id=$1 AND user_id=$2 AND submitted_at IS NOT NULL GROUP BY lesson_id", [g.id, u.user_id])).rows;
+        const ma = (await pool.query("SELECT lesson_id,count(*)::int n,max(effective_percent)::int best FROM cls_attempts WHERE group_id=$1 AND user_id=$2 AND submitted_at IS NOT NULL GROUP BY lesson_id", [g.id, u.user_id])).rows;
+        const chain: any = {};
+        for (const l of flow) chain[l.id] = (await lessonChain(g.id, l.id, u.user_id)).map((c) => ({ k: c.key.slice(0, 13), t: c.title, open: c.open, done: c.done, n: c.counted, best: c.best }));
+        const mem = (await pool.query("SELECT status,discipline_blocked FROM cls_members WHERE group_id=$1 AND user_id=$2", [g.id, u.user_id])).rows[0];
+        out.push({ name: u.full_name, phone: u.phone, mem, flow, watch, qa, ma, chain });
+      }
+      res.json({ users: out });
+    } catch (e) {
+      next(e);
+    }
+  });
   // O'quvchi: oylik xarita + har dars bosqichlari + bu oygi jarima ballari.
   app.get(P + "/groups/:id/flow", requireAuth, route(async (req) => {
     const id = uuid.parse(req.params.id), uid = userOf(req);

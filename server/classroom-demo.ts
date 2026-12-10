@@ -10,6 +10,7 @@ import type { Express, Request } from "express";
 import { randomBytes } from "node:crypto";
 import { z } from "zod";
 import { pool } from "./db";
+import { videoWatchOk } from "./classroom-videocourse";
 import { requireAuth } from "./auth";
 import { ClassError, needGroup, requireStaff, route, uuid } from "./classroom";
 import { cyclePricing } from "./classroom-billing";
@@ -112,6 +113,8 @@ async function freeCode(_column: "demo_code" | "preview_code") {
 /** Mehmon haqiqiy guruhning dars yozuvini ko'ra oladimi: sinov nusxasi a'zosi va dars ochiq. */
 export async function demoWatchOk(session: { group_id: string; lesson_id: string | null }, userId: string) {
   if (!session.lesson_id) return false;
+  // Video darslik o'quvchisi: manba guruh yozuvini, dars unga ochiq bo'lsa, ko'radi.
+  if (await videoWatchOk(session, userId)) return true;
   return !!(
     await pool.query(
       `SELECT 1 FROM cls_members m JOIN cls_groups s ON s.id=m.group_id JOIN cls_groups g ON g.id=s.demo_of

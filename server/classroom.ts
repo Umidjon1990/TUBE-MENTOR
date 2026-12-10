@@ -5,6 +5,7 @@ import type { Express, NextFunction, Request, Response } from "express";
 import { randomBytes, randomInt } from "node:crypto";
 import { z } from "zod";
 import { pool } from "./db";
+import { videoCompleted, videoSourceOf } from "./classroom-videocourse";
 import { requireAuth } from "./auth";
 import { currentOffer, isPreapproved, recordAgreement } from "./classroom-enroll";
 import { mainDueFor, mainGate } from "./classroom-flow";
@@ -241,22 +242,25 @@ export async function chainPenalty(groupId: string, userId: string, lessonId: st
 export async function lessonStates(groupId: string, userId: string, teacher = false, now = new Date()): Promise<LessonState[]> {
   if (!teacher && (await isTestUser(userId))) teacher = true;
   const demo = await demoOf(groupId);
-  const lessons: LessonRow[] = (
+  // Video darslik guruhi: jonli darslar, ochilish sanalari va yozuvlar manba (jonli) guruhdan olinadi.
+  const videoSource = demo ? null : await videoSourceOf(groupId);
+  const lessons: (LessonRow & { recording_ready?: boolean })[] = (
     await pool.query(
       `SELECT l.id,l.position,l.kind,l.title,l.pass_percent,(q.lesson_id IS NOT NULL) AS has_quiz,
               COALESCE(jsonb_array_length(q.questions),0)::int AS question_count, q.max_attempts,
               gl.opens_at, gl.due_at,
               (SELECT count(*)::int FROM cls_tasks t WHERE t.lesson_id=l.id) AS task_count,
-              ls.status AS live_status, ls.starts_at AS live_at
+              ls.status AS live_status, ls.starts_at AS live_at, ls.recording_ready
          FROM cls_groups g JOIN cls_lessons l ON l.course_id=g.course_id
-         LEFT JOIN LATERAL (SELECT CASE WHEN s.finalized_at IS NOT NULL THEN 'ended' ELSE s.status END AS status, s.starts_at FROM cls_live_sessions s
-                             WHERE s.group_id=g.id AND s.lesson_id=l.id AND s.status<>'cancelled' ORDER BY s.starts_at DESC LIMIT 1) ls ON true
+         LEFT JOIN LATERAL (SELECT CASE WHEN s.finalized_at IS NOT NULL THEN 'ended' ELSE s.status END AS status, s.starts_at, (s.recording_state='ready') AS recording_ready FROM cls_live_sessions s
+                             WHERE s.group_id=COALESCE(g.video_of,g.id) AND s.lesson_id=l.id AND s.status<>'cancelled' ORDER BY s.starts_at DESC LIMIT 1) ls ON true
          LEFT JOIN cls_quizzes q ON q.lesson_id=l.id
-         LEFT JOIN cls_group_lessons gl ON gl.group_id=g.id AND gl.lesson_id=l.id
+         LEFT JOIN cls_group_lessons gl ON gl.group_id=COALESCE(g.video_of,g.id) AND gl.lesson_id=l.id
         WHERE g.id=$1 ORDER BY l.position, l.created_at`,
       [groupId],
     )
   ).rows;
+  const videoDone = videoSource && !teacher ? await videoCompleted(groupId, videoSource, userId) : null;
   const best = new Map<string, { best: number; attempts: number }>(
     (
       await pool.query(
@@ -276,7 +280,14 @@ export async function lessonStates(groupId: string, userId: string, teacher = fa
     let reason: LessonState["reason"] = "open";
     // Sinov nusxasi: faqat o'qituvchi ochib bergan darslar ochiq (jonli dars va sanaga qaralmaydi), qolgani qulf.
     if (demo && !teacher) reason = demo.lessons.includes(String(l.id)) ? "open" : "demo";
-    else if (!teacher && !manual.has(l.id)) {
+    else if (videoDone && !manual.has(l.id)) {
+      // Video darslik: dars jonli guruhda o'tib yozuvi tayyor bo'lgach (yoki tayyor video dars sanasi kelgach) va
+      // oldingi darsning hamma bosqichi topshirilgach ochiladi.
+      if (l.live_status) reason = l.live_status === "ended" && l.recording_ready ? "open" : "live";
+      else if (!l.opens_at) reason = "unscheduled";
+      else if (new Date(l.opens_at) > now) reason = "date";
+      if (reason === "open" && !previousPassed) reason = "previous";
+    } else if (!teacher && !manual.has(l.id)) {
       // Jonli darsi bor dars: Zoom'da dars boshlangandan keyin ochiladi (oldingi darsdan o'tish shart emas).
       if (l.live_status) reason = l.live_status === "live" || l.live_status === "ended" ? "open" : "live";
       else if (!l.opens_at) reason = "unscheduled";
@@ -284,7 +295,7 @@ export async function lessonStates(groupId: string, userId: string, teacher = fa
       else if (!previousPassed) reason = "previous";
     }
     const unlocked = reason === "open";
-    previousPassed = unlocked && passed;
+    previousPassed = videoDone ? unlocked && videoDone.has(l.id) : unlocked && passed;
     return { ...l, unlocked, reason, best: b?.best ?? null, attempts: b?.attempts ?? 0, passed };
   });
 }
@@ -816,7 +827,7 @@ export function registerClassroom(app: Express) {
       ? (await pool.query("SELECT count(*)::int AS n FROM cls_submissions WHERE group_id=$1 AND status='submitted'", [id])).rows[0].n
       : 0;
     return {
-      group: { id: group.id, name: group.name, allowPeerDm: group.allow_peer_dm, audience: group.audience, discipline: !!group.discipline, task_hours: group.task_hours || 48 },
+      group: { id: group.id, name: group.name, allowPeerDm: group.allow_peer_dm, audience: group.audience, discipline: !!group.discipline, task_hours: group.task_hours || 48, videoCourse: !!group.video_of },
       teacher,
       todo,
       live,

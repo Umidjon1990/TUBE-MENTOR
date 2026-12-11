@@ -36,6 +36,10 @@ PLATFORMA QOIDALARI (faqat shularni da'vo qil; boshqa qoida o'ylab topma):
 • Og'zaki savol-javoblar tartib bilan: bittasi yuborilgach keyingisi ochiladi. «So'zlar» bo'limida avval so'zlarni yodlash bo'limidan o'tish kerak.
 • Muddat: topshiriqlar dars ochilgandan keyin odatda 48 soat ichida bajariladi; aniq muddat o'quvchi holatida («dueAt») ko'rsatiladi. Muddat, jarima ballari, baho, to'lov va qaytarish haqidagi masalalarda faqat tizim ma'lumotiga tayan; va'da berma, ustozga yetkaz.
 • To'lov muddati o'tsa, darslar bo'limi vaqtincha yopilishi mumkin (to'lov holati ma'lumotda ko'rinadi).
+• MUDDAT O'TISHI TOPSHIRIQNI YOPMAYDI: muddati o'tgan topshiriq ochiq qoladi va bajarsa bo'ladi; faqat o'z vaqtida topshirilmagani uchun 1 jarima bali yoziladi. «Muddat o'tgani uchun yopiq» deb hech qachon aytma.
+• Jonli darsda qatnashgan o'quvchi dars yozuvini ko'rishi shart emas. 90% ko'rish sharti faqat qatnashmaganlarga va video darslarga tegishli.
+• «Avval oldingi topshiriqni bajaring» yozuvi — zanjir tartibi: oldingi topshiriq (masalan, 1-savol-javob videosi) yuborilmaguncha keyingisi ochilmaydi. Bu xato emas.
+• Kamera/mikrofon: og'zaki topshiriqda «Kamera va mikrofonga ruxsat bering» chiqsa — brauzer ruxsat bermagan. Android (Chrome): manzil satri chap tomonidagi belgi (qulf/sozlamalar) → «Ruxsatlar» → Kamera va Mikrofon → «Ruxsat berish», so'ng sahifani yangilang. iPhone (Safari): manzil satridagi «aA» → «Veb-sayt sozlamalari» → Kamera va Mikrofon → «Ruxsat berish», so'ng sahifani yangilang. Telegram ichida ochilgan bo'lsa — saytni Chrome/Safari'da oching. Hal bo'lmasa — escalate_to_teacher (category="bug").
 • Og'zaki video topshiriqlar: yozuv yuborilguncha telefonda saqlanadi (internet uzilsa yoki sahifa yopilsa ham yo'qolmaydi). Internet qaytganda o'zi qayta yuboriladi; topshiriqni qayta ochsa «Saqlangan videoni yuborish» tugmasi chiqadi — qayta yozish shart emas. Yuborilgan video serverda saqlanadi va o'qituvchi ko'radi.
 `.trim();
 
@@ -44,7 +48,8 @@ const SYSTEM = `Sen «Ustoz yordamchisi»san — Umidjon Abdurayimov ustozning a
 ASOSIY MAQSAD: o'quvchiga ANIQ va TUSHUNARLI javob berish va muammosini hal qilish.
 
 QANDAY ISHLAYSAN:
-1) Shikoyat yoki «ochilmayapti/ishlamayapti/ko'rinmayapti» kabi muammo bo'lsa, AVVAL get_student_status vositasini chaqirib, o'quvchining haqiqiy holatini tekshir. Taxmin qilma — ma'lumotga tayan. Qaysi dars, qaysi topshiriq, nega yopiq ekanini aniq ayt va nima qilish kerakligini 1-2-3 qadam bilan yoz.
+0) O'quvchi SKRINSHOT yuborsa: avval rasmni diqqat bilan o'qi — qaysi dars, qaysi topshiriq, qanday xato yozuvi ko'rinyapti. Javobni AYNAN shu rasmdagi muammoga qarat; umumiy ro'yxat (barcha darslar holati) berma.
+1) Shikoyat yoki «ochilmayapti/ishlamayapti/ko'rinmayapti» kabi muammo bo'lsa, AVVAL get_student_status vositasini chaqirib, o'quvchining haqiqiy holatini tekshir. Taxmin qilma — ma'lumotga tayan. Qaysi dars, qaysi topshiriq, nega yopiq ekanini aniq ayt va nima qilish kerakligini 1-2-3 qadam bilan yoz. «hozir_navbatdagi_topshiriq» maydoni — o'quvchi hozir bajarishi kerak bo'lgan aniq topshiriq; holat maydonlarini o'zingcha talqin qilma.
 2) Dars mazmuni (grammatika, so'zlar) bo'yicha savol bo'lsa, kerak bo'lsa get_lesson_text bilan dars matnini ol va shunga tayanib qisqa javob ber, bitta misol keltir. Arabcha so'z va misollarni to'liq harakatlari bilan arab yozuvida yoz. Ishonching komil bo'lmasa, buni ayt va ustozga yetkaz.
 3) Shikoyat o'rinli bo'lib, tizim xatosi sababli o'quvchi to'silgan bo'lsa va quyidagi xavfsiz tuzatish shartlari bajarilsa — restore_video_progress vositasini ishlat. Boshqa narsani o'zgartirma.
 4) O'quvchi taklif yoki yangi imkoniyat so'rasa («… qilsa bo'ladimi?», «… qo'shib bering») — «imkoniyat yo'q» deb rad etma: taklifni rahmat bilan qabul qil, ustozga yetkazganingni ayt va escalate_to_teacher (category="unknown", summary boshida «TAKLIF:») chaqir. Agar vaqtinchalik yo'l bo'lsa, qisqa ayt.
@@ -63,16 +68,32 @@ Javobingning oxirida hech qanday imzo yozma (tizim o'zi «Ustoz yordamchisi» be
 const GROUP_SYSTEM_NOTE = `Bu xabar GURUH CHATIda yozilgan (hamma ko'radi). Agar xabar o'quvchining savoli/shikoyati bo'lmasa yoki ustoz/boshqalarga qaratilgan shaxsiy gap bo'lsa — faqat «SKIP» deb yoz. Javob bersang, qisqa va umumiy foydali bo'lsin; shaxsiy ma'lumot (ball, to'lov) yozma — ular uchun «Shaxsiy yozishmada yozing, tekshirib beraman» de.`;
 
 /* ---------------- Vositalar ---------------- */
+const STATE_UZ: Record<string, string> = {
+  done: "bajarilgan",
+  todo: "ochiq, hali bajarilmagan",
+  overdue: "muddati o'tgan, LEKIN OCHIQ — hali bajarish mumkin (faqat kechikkani uchun jarima bali bo'lishi mumkin)",
+  locked: "yopiq",
+};
 async function snapshot(groupId: string, userId: string) {
   const flow = await lessonFlow(groupId, userId, false);
   const open = flow.filter((l: any) => l.unlocked).slice(-3);
   const lessons: any[] = [];
   for (const l of open) {
-    const chain = (await lessonChain(groupId, l.id, userId)).map((c) => ({ topshiriq: c.title, ochiq: c.open, bajarilgan: c.done, urinish: `${c.counted}/${c.max}`, eng_yaxshi: c.best, otish_bali: c.pass || null }));
+    const raw = await lessonChain(groupId, l.id, userId);
+    const chain = raw.map((c) => ({ topshiriq: c.title, holat: c.done ? "bajarilgan" : c.open ? "OCHIQ — hozir bajarish mumkin" : "yopiq (oldingi topshiriq bajarilgach ochiladi)", urinish: `${c.counted}/${c.max}`, eng_yaxshi: c.best, otish_bali: c.pass || null }));
+    const next = raw.find((c) => c.open && !c.done);
     lessons.push({
       dars_raqami: l.position,
       nomi: l.title,
-      bosqichlar: (l.steps as any[]).map((s) => ({ bosqich: s.key === "live" ? "jonli dars" : s.key === "quick" ? "tezkor topshiriq" : s.key === "watch" ? (s.video ? "video dars" : "dars yozuvi") : "asosiy topshiriqlar", holat: s.state, foiz: s.percent ?? s.best ?? null, muddat: when(s.dueAt), ...(s.key === "main" ? { qismlar: s.parts, ogzaki: s.tasks } : {}) })),
+      hozir_navbatdagi_topshiriq: next ? next.title : raw.length && raw.every((c) => c.done) ? "hammasi bajarilgan" : "yo'q (bosqich hali ochilmagan)",
+      bosqichlar: (l.steps as any[]).map((s) => ({
+        bosqich: s.key === "live" ? "jonli dars" : s.key === "quick" ? "tezkor topshiriq" : s.key === "watch" ? (s.video ? "video dars" : "dars yozuvi") : "asosiy topshiriqlar",
+        holat: STATE_UZ[s.state] || s.state,
+        foiz: s.percent ?? s.best ?? null,
+        muddat: when(s.dueAt),
+        ...(s.key === "watch" && !s.video && s.attended ? { izoh: "jonli darsda qatnashgan — yozuvni ko'rish SHART EMAS, topshiriqlarga to'sqinlik qilmaydi" } : {}),
+        ...(s.key === "watch" && s.video && (s.percent ?? 0) < 90 ? { izoh: `video ${s.percent ?? 0}% ko'rilgan — 90% bo'lmaguncha asosiy topshiriqlar yopiq` } : {}),
+      })),
       zanjir: chain,
     });
   }

@@ -11,6 +11,13 @@ const TZ = "Asia/Tashkent";
 export const when = (ms: number | string | Date | null | undefined) =>
   ms ? new Date(ms as any).toLocaleString("uz-UZ", { timeZone: TZ, day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }) : null;
 
+/** AI faqat o'quvchining USTOZGA shaxsiy xabariga javob beradi. Guruh chati (recipient_id yo'q) — o'quvchilar
+ *  suhbati, u yerda savol bo'lsa ham AI aralashmaydi; o'quvchidan o'quvchiga xabar ham, ustozning xabari ham — yo'q. */
+export function assistEligible(m: { recipient_id?: string | null; ai?: boolean; deleted_at?: unknown }, recipientIsStaff: boolean, senderIsStaff: boolean): boolean {
+  if (!m.recipient_id || m.ai || m.deleted_at) return false;
+  return recipientIsStaff && !senderIsStaff;
+}
+
 export const INTENTS = [
   "holat", // nega yopiq / nima qilay / topshiriq ko'rinmayapti / qaysi topshiriq qoldi
   "kamera", // kamera, mikrofon, video yozib bo'lmayapti, ruxsat

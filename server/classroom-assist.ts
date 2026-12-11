@@ -1,5 +1,5 @@
-// «Ustoz yordamchisi» (AI): o'quvchilarning ustozga yozgan xabarlariga (shaxsiy yozishma) va guruh chatidagi
-// javobsiz savollarga ustoz nomidan aniq javob beradi. O'quvchining haqiqiy holatini (video, tezkor/asosiy topshiriq,
+// «Ustoz yordamchisi» (AI): o'quvchilarning ustozga yozgan xabarlariga (faqat shaxsiy yozishma) ustoz nomidan aniq
+// javob beradi. Guruh chati — o'quvchilar suhbati: u yerga AI hech qachon yozmaydi (assistEligible). O'quvchining haqiqiy holatini (video, tezkor/asosiy topshiriq,
 // urinishlar, muddat, to'lov) tizimdan o'qib tekshiradi; xavfsiz, oldindan belgilangan tuzatishlarnigina bajaradi;
 // qolgan hamma narsani ustozga yetkazadi (bildirishnoma + "xato bildirishnomasi").
 // Javoblar o'quvchiga «Ustoz yordamchisi» belgisi bilan ko'rinadi (ai=true) — o'quvchi aldanmaydi.
@@ -12,7 +12,7 @@ import { billingInfo } from "./classroom-billing";
 import { lessonChain } from "./classroom-chain";
 import { lessonFlow } from "./classroom-flow";
 import { groupRole, groupStaff, notifyUsers, requireStaff, route, staffRole, ClassError } from "./classroom";
-import { CLASSIFY_PROMPT, CLASSIFY_SCHEMA, INTENTS, WRITE_PROMPT, buildFacts, checkReply, factsText, type Classified } from "./classroom-assist-facts";
+import { CLASSIFY_PROMPT, CLASSIFY_SCHEMA, INTENTS, WRITE_PROMPT, assistEligible, buildFacts, checkReply, factsText, type Classified } from "./classroom-assist-facts";
 
 const OFF = () => process.env.CLASS_ASSIST === "off";
 const MODEL = () => process.env.OPENAI_MODEL || "gpt-4o";
@@ -179,6 +179,7 @@ async function history(groupId: string, a: string, b: string | null, upTo: numbe
 
 /* ---------------- Asosiy: bitta xabarga javob ---------------- */
 async function answer(m: any, kind: "dm" | "group") {
+  if (String(kind) === "group" || !m.recipient_id) return "group_off"; // guruh chatiga AI yozmaydi
   const ai = client();
   if (!ai) return "no_key";
   const student = m.sender_id as string;
@@ -324,7 +325,7 @@ export async function assistSweep() {
       const staffRecipient = !!(await groupRole(m.group_id, m.recipient_id));
       const senderStaff = !!(await groupRole(m.group_id, m.sender_id));
       let status: string;
-      if (!staffRecipient || senderStaff) status = "n/a";
+      if (!assistEligible(m, staffRecipient, senderStaff)) status = "n/a";
       else if (m.kind === "voice") status = "voice";
       else {
         try {
@@ -342,36 +343,7 @@ export async function assistSweep() {
       }
       if (status !== "rate") await pool.query("INSERT INTO cls_assist_state(message_id,status) VALUES($1,$2) ON CONFLICT DO NOTHING", [m.id, status]);
     }
-    // Guruh chati: javobsiz savollar (3 kun ichida, 10 daqiqadan beri javobsiz).
-    const grp = (
-      await pool.query(
-        `SELECT m.* FROM cls_messages m
-          WHERE m.recipient_id IS NULL AND m.deleted_at IS NULL AND NOT m.ai AND m.kind='text' AND length(m.body)>=10
-            AND m.created_at > now()-interval '3 days' AND m.created_at < now()-interval '10 minutes'
-            AND m.body ~* '(\\?|qanday|nega|nima uchun|qachon|ochilmay|ishlamay|xato|muammo|bo.lmayap|chiqmay|tushunmadim|yordam|ko.rinmay|qotib|qora)'
-            AND NOT EXISTS(SELECT 1 FROM cls_assist_state s WHERE s.message_id=m.id)
-            AND NOT EXISTS(SELECT 1 FROM cls_messages r WHERE r.reply_to=m.id AND r.deleted_at IS NULL)
-          ORDER BY m.id LIMIT 4`,
-      )
-    ).rows;
-    for (const m of grp) {
-      let status = "n/a";
-      const isStaff = !!(await groupRole(m.group_id, m.sender_id));
-      const staffAfter = (await pool.query("SELECT sender_id FROM cls_messages x WHERE x.group_id=$1 AND x.recipient_id IS NULL AND x.id>$2 AND x.deleted_at IS NULL AND x.created_at<$3::timestamptz+interval '40 minutes'", [m.group_id, m.id, m.created_at])).rows;
-      let teacherAnswered = false;
-      for (const r of staffAfter) if (await groupRole(m.group_id, r.sender_id)) teacherAnswered = true;
-      if (isStaff) status = "staff";
-      else if (teacherAnswered) status = "teacher_answered";
-      else {
-        try {
-          status = await answer(m, "group");
-        } catch (e: any) {
-          console.error("[assist] guruh xato:", String(e?.message || e).slice(0, 200));
-          status = "error";
-        }
-      }
-      if (status !== "error") await pool.query("INSERT INTO cls_assist_state(message_id,status) VALUES($1,$2) ON CONFLICT DO NOTHING", [m.id, status]);
-    }
+    // Guruh chati (o'quvchilar suhbati) ataylab ko'rilmaydi: AI u yerga javob yozmaydi.
   } finally {
     busy = false;
   }

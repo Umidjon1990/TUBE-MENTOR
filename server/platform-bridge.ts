@@ -45,6 +45,11 @@ export async function finishPlatformLogin(user: User, nonce: string): Promise<st
   return origin + '/api/platform/auth/callback?code=' + encodeURIComponent(code) + '&state=' + encodeURIComponent(nonce);
 }
 
+/** Ko'ruvchi shu guruhning faol o'qituvchisimi (yordamchi emas). */
+async function viewerTeaches(userId: string, groupId: string) {
+  const r = await pool.query("SELECT 1 FROM cls_group_staff gs JOIN cls_staff s ON s.user_id=gs.user_id AND s.active WHERE gs.group_id=$1 AND gs.user_id=$2 AND gs.role='teacher'", [groupId, userId]);
+  return !!r.rowCount;
+}
 /** Authenticate server-to-server calls without sharing native session cookies or secrets. */
 export async function attachPlatformIdentity(req: Request, res: Response, next: NextFunction) {
   const key = req.get('x-platform-key');
@@ -58,7 +63,7 @@ export async function attachPlatformIdentity(req: Request, res: Response, next: 
   if (!token) return next();
   if (!/^[A-Za-z0-9_-]{43}$/.test(token)) return res.status(401).json({ message: 'Hisobga qayta kiring' });
   try {
-    const found = await pool.query('SELECT user_id,auth_version,expires_at,viewed_by FROM platform_sessions WHERE token_hash=$1 AND revoked_at IS NULL AND expires_at>now()', [hash(token)]);
+    const found = await pool.query('SELECT user_id,auth_version,expires_at,viewed_by,view_group FROM platform_sessions WHERE token_hash=$1 AND revoked_at IS NULL AND expires_at>now()', [hash(token)]);
     if (!found.rowCount) return res.status(401).json({ message: 'Hisobga qayta kiring' });
     const user = await storage.getUser(found.rows[0].user_id);
     if (!user || !user.isActive || !canSignIn(user) || user.sessionVersion !== found.rows[0].auth_version) return res.status(401).json({ message: 'Hisob holati o‘zgargan. Qayta kiring' });
@@ -66,10 +71,15 @@ export async function attachPlatformIdentity(req: Request, res: Response, next: 
     if (viewedBy) {
       // Admin «o'quvchi nomidan ko'rish» sessiyasi: faqat o'qish. Hech narsa yuborilmaydi, o'zgartirilmaydi.
       const admin = await storage.getUser(viewedBy);
-      if (!admin || admin.role !== 'admin' || !admin.isActive) return res.status(401).json({ message: 'Ko‘rish rejimi tugagan. Admin rejimiga qayting' });
+      const vg = found.rows[0].view_group as string | null;
+      const allowed = !!admin && admin.isActive && (admin.role === 'admin' || (!!vg && (await viewerTeaches(admin.id, vg))));
+      if (!allowed) return res.status(401).json({ message: 'Ko‘rish rejimi tugagan. O‘z hisobingizga qayting' });
       const path = req.originalUrl.split('?')[0];
       if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method) && path !== '/api/platform/auth/logout')
         return res.status(403).json({ message: 'Ko‘rish rejimi: bu yerda faqat kuzatish mumkin, hech narsa yuborilmaydi va o‘zgartirilmaydi', viewOnly: true });
+      // O'qituvchi faqat o'z guruhidagi sinfxonani ko'radi.
+      const other = /^\/api\/platform\/class\/groups\/([0-9a-f-]{36})/.exec(path);
+      if (admin!.role !== 'admin' && other && other[1] !== vg) return res.status(403).json({ message: 'Ko‘rish rejimi faqat shu guruh uchun' });
       res.locals.viewAs = { by: admin.id, name: admin.fullName || admin.username };
     } else if (new Date(found.rows[0].expires_at).getTime() < Date.now() + 89 * 86400000) {
       // Sirpanuvchi muddat: kuniga ko'pi bilan bir marta yana 90 kunga uzaytiriladi.
@@ -293,15 +303,23 @@ export function registerPlatformBridge(app: Express) {
   app.post('/api/platform/auth/view-as', requireService, async (req, res, next) => {
     try {
       const actor = res.locals.validatedUser as User | undefined;
-      if (!actor || actor.role !== 'admin' || actor.isTest || res.locals.viewAs) return res.status(403).json({ message: 'Faqat admin uchun' });
       const userId = typeof req.body?.userId === 'string' ? req.body.userId : '';
       const groupId = typeof req.body?.groupId === 'string' && /^[0-9a-f-]{36}$/.test(req.body.groupId) ? req.body.groupId : null;
+      if (!actor || actor.isTest || res.locals.viewAs) return res.status(403).json({ message: 'Faqat admin va o‘qituvchi uchun' });
+      if (actor.role !== 'admin') {
+        // O'qituvchi: faqat o'zi o'qitadigan guruhdagi o'quvchini.
+        if (!groupId || !(await viewerTeaches(actor.id, groupId))) return res.status(403).json({ message: 'Faqat o‘z guruhingiz o‘quvchilarini ko‘ra olasiz' });
+        const member = await pool.query('SELECT 1 FROM cls_members WHERE group_id=$1 AND user_id=$2', [groupId, userId]);
+        if (!member.rowCount) return res.status(404).json({ message: 'Bu o‘quvchi guruhingizda yo‘q' });
+      }
       if (!/^[A-Za-z0-9-]{8,64}$/.test(userId) || userId === actor.id) return res.status(400).json({ message: 'O‘quvchi tanlanmagan' });
       const target = await storage.getUser(userId);
       if (!target || !target.isActive) return res.status(404).json({ message: 'O‘quvchi topilmadi yoki hisobi bloklangan' });
       if (target.role === 'admin') return res.status(403).json({ message: 'Admin hisobini bu usulda ochib bo‘lmaydi' });
+      if (actor.role !== 'admin' && (await pool.query('SELECT 1 FROM cls_staff WHERE user_id=$1 AND active', [target.id])).rowCount)
+        return res.status(403).json({ message: 'O‘qituvchi hisobini bu usulda ochib bo‘lmaydi' });
       const token = randomBytes(32).toString('base64url');
-      await pool.query("INSERT INTO platform_sessions(token_hash,user_id,auth_version,expires_at,viewed_by) VALUES($1,$2,$3,now()+interval '2 hours',$4)", [hash(token), target.id, target.sessionVersion, actor.id]);
+      await pool.query("INSERT INTO platform_sessions(token_hash,user_id,auth_version,expires_at,viewed_by,view_group) VALUES($1,$2,$3,now()+interval '2 hours',$4,$5)", [hash(token), target.id, target.sessionVersion, actor.id, groupId]);
       await pool.query('INSERT INTO platform_view_log(admin_id,user_id,group_id) VALUES($1,$2,$3)', [actor.id, target.id, groupId]);
       res.json({ token, user: { ...publicUser(target), viewAs: { by: actor.id, name: actor.fullName || actor.username } } });
     } catch (error) { next(error); }

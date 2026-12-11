@@ -2126,6 +2126,18 @@ test("ustoz: teacher and assistant roles, scoped groups, inbox, broadcast, voice
   const cal = await (await get(`/staff/calendar?from=${encodeURIComponent(new Date(Date.now() - 86400e3).toISOString())}&to=${encodeURIComponent(new Date(Date.now() + 7 * 86400e3).toISOString())}`, T.h)).json();
   assert.deepEqual(cal.lessons.map((l: any) => l.title), ["1-dars"]);
   assert.deepEqual((await (await get("/staff/submissions", T.h)).json()).items, []);
+  // O'qituvchi o'z guruhidagi o'quvchi nomidan ko'radi (faqat o'qish, faqat shu guruh).
+  const viewAs = (body: unknown, h: Record<string, string>) => post("/api/platform/auth/view-as", body, h);
+  const tv = await viewAs({ userId: S2.id, groupId: group.id }, T.h);
+  assert.equal(tv.status, 200, await tv.clone().text());
+  const V = { "x-platform-session": (await tv.json()).token };
+  assert.equal((await get(`/groups/${group.id}/news`, V)).status, 200);
+  assert.equal((await get(`/groups/${other.id}/news`, V)).status, 403, "boshqa guruh ko'rinmaydi");
+  assert.equal((await call(`/groups/${group.id}/chat`, { body: "x" }, V)).status, 403, "ko'rish rejimida yozib bo'lmaydi");
+  assert.equal((await viewAs({ userId: S2.id, groupId: group.id }, H.h)).status, 403, "yordamchi ocha olmaydi");
+  assert.equal((await viewAs({ userId: S2.id, groupId: group.id }, T2.h)).status, 403, "boshqa o'qituvchi ocha olmaydi");
+  assert.equal((await viewAs({ userId: S2.id }, T.h)).status, 403, "guruhsiz bo'lmaydi");
+  assert.equal((await viewAs({ userId: S.id, groupId: group.id }, A.h)).status, 200, "admin har qanday o'quvchini");
 });
 test("phone + passcode signup/login, 90-day sessions, lockout, admin student mode", async () => {
   const phone = "+998 90 123-45-67", passcode = "Mening kod 7!";

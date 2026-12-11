@@ -1818,6 +1818,13 @@ test("classroom live: chat permissions, Zoom join and recording import, recitati
   assert.equal((await call(`/messages/${tmsg.id}`, {}, S.h, "DELETE")).status, 403);
   assert.equal((await call(`/messages/${dm.id}`, {}, T.h, "DELETE", {})).status, 200);
   assert.equal((await (await get(`/groups/${group.id}/chat?with=${P.id}`, S.h)).json()).messages[0].deleted, true);
+  // O'quvchi o'z xabarini o'chirsa ham o'qituvchi asl matnini «o'chirilgan» belgisi bilan ko'radi; o'quvchiga esa bo'sh.
+  const sq = (await (await call(`/groups/${group.id}/chat`, { body: "O'chiriladigan savol", to: T.id }, S.h)).json()).message;
+  assert.equal((await call(`/messages/${sq.id}`, {}, S.h, "DELETE", {})).status, 200);
+  const tView = (await (await get(`/groups/${group.id}/chat?with=${S.id}`, T.h)).json()).messages.find((m: any) => m.id === sq.id);
+  assert.deepEqual([tView.deleted, tView.kept, tView.body], [true, true, "O'chiriladigan savol"]);
+  const sView = (await (await get(`/groups/${group.id}/chat?with=${T.id}`, S.h)).json()).messages.find((m: any) => m.id === sq.id);
+  assert.deepEqual([sView.deleted, sView.kept, sView.body], [true, undefined, ""]);
   await call(`/admin/groups/${group.id}/members/${S.id}`, { action: "mute", hours: 1 }, T.h);
   const muted = await call(`/groups/${group.id}/chat`, { body: "?" }, S.h);
   assert.equal(muted.status, 403);

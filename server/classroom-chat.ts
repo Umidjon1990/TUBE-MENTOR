@@ -198,7 +198,7 @@ export function registerClassChat(app: Express) {
   }));
 
   /** Xabarlar: ?with=<userId> shaxsiy suhbat, bo'lmasa guruh chati. ?after=<id> faqat yangilari. */
-  app.get(P + "/groups/:id/chat", requireAuth, route(async (req) => {
+  app.get(P + "/groups/:id/chat", requireAuth, route(async (req, res) => {
     const id = uuid.parse(req.params.id);
     let me = userOf(req);
     const { group, teacher, manage } = await membership(id, me);
@@ -234,7 +234,7 @@ export function registerClassChat(app: Express) {
     const serverTime = (await pool.query("SELECT now() AS t")).rows[0].t;
     const thread = q.with || "group";
     const lastId = rows.length ? Number(rows[rows.length - 1].id) : 0;
-    if (lastId)
+    if (lastId && !res.locals.viewAs)
       await pool.query(
         `INSERT INTO cls_chat_reads(group_id,user_id,thread,last_id) VALUES($1,$2,$3,$4)
          ON CONFLICT(group_id,user_id,thread) DO UPDATE SET last_id=GREATEST(cls_chat_reads.last_id,EXCLUDED.last_id)`,

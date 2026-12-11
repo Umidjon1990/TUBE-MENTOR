@@ -110,7 +110,7 @@ export function registerClassNews(app: Express) {
   const P = "/api/platform/class";
 
   /* ---------- O'quvchi ---------- */
-  app.get(P + "/groups/:id/news", requireAuth, route(async (req) => {
+  app.get(P + "/groups/:id/news", requireAuth, route(async (req, res) => {
     const id = uuid.parse(req.params.id), me = userOf(req);
     await membership(id, me);
     const before = typeof req.query.before === "string" && !isNaN(Date.parse(req.query.before)) ? new Date(req.query.before) : null;
@@ -121,7 +121,7 @@ export function registerClassNews(app: Express) {
         [id, before],
       )
     ).rows;
-    if (!before) await pool.query("INSERT INTO cls_news_reads(group_id,user_id,seen_at) VALUES($1,$2,now()) ON CONFLICT(group_id,user_id) DO UPDATE SET seen_at=now()", [id, me]);
+    if (!before && !res.locals.viewAs) await pool.query("INSERT INTO cls_news_reads(group_id,user_id,seen_at) VALUES($1,$2,now()) ON CONFLICT(group_id,user_id) DO UPDATE SET seen_at=now()", [id, me]);
     return { items: await shape(rows, me), reactions: REACTIONS, more: rows.length === 30 };
   }));
   app.get(P + "/groups/:id/news/unread", requireAuth, route(async (req) => {

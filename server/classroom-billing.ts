@@ -143,8 +143,29 @@ export function registerClassBilling(app: Express) {
     if ((!m && !live) || !req.session?.userId) return next();
     try {
       const uid = String(req.session.userId);
-      const groupId = m ? m[1] : (await pool.query("SELECT group_id FROM cls_live_sessions WHERE id::text=$1", [live![1]])).rows[0]?.group_id;
+      const sess = m ? null : (await pool.query("SELECT group_id, lesson_id FROM cls_live_sessions WHERE id::text=$1", [live![1]])).rows[0];
+      const groupId = m ? m[1] : sess?.group_id;
       if (!groupId || (await groupRole(groupId, uid))) return next();
+      // Dars yozuvi boshqa guruhda ham ishlatiladi (masalan, «Video darslik» guruhi jonli guruh yozuvini ko'radi).
+      // Yozuv uchun: o'quvchi shu dars bor guruhlarning birortasida to'lagan bo'lsa — ochiq; hammasida qarz bo'lsa — yopiq.
+      if (sess?.lesson_id && live![2] !== "join" && !(await isTestUser(uid))) {
+        const gs = (await pool.query(
+          `SELECT DISTINCT m.group_id FROM cls_members m JOIN cls_groups g ON g.id=m.group_id
+            WHERE m.user_id=$1 AND m.status='active'
+              AND (g.id=$3 OR g.video_of=$3 OR EXISTS(SELECT 1 FROM cls_group_lessons gl WHERE gl.group_id=g.id AND gl.lesson_id=$2))`,
+          [uid, sess.lesson_id, groupId],
+        )).rows.map((r: any) => r.group_id as string);
+        if (gs.length) {
+          let open = false;
+          for (const g of gs) {
+            const ob = await memberBilling(g, uid);
+            if (!ob || !ob.locked) { open = true; break; }
+          }
+          if (open) return next();
+          res.status(403).json({ message: `To‘lov qilinmagani uchun darslar yopildi. «Kurs to‘lovi» bo‘limida to‘lov qilib chekni yuboring — tasdiqlangach darslar ochiladi. Savollar bo‘yicha ${PAY_CONTACT} yozing.`, code: "billing_locked" });
+          return;
+        }
+      }
       const b = await memberBilling(groupId, uid);
       if (!b || b.row.status !== "active" || (await isTestUser(uid))) return next();
       if (b.locked) {

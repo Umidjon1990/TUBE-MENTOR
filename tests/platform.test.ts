@@ -3803,6 +3803,13 @@ test("video darslik: jonli guruh yozuvlari, ketma-ket ochilish, jonli dars/mudda
   assert.equal((await get(`/groups/${live.id}/flow`, S.h)).status, 403);
   assert.equal(f.points, 0);
   assert.equal((await pool.query("SELECT count(*)::int AS n FROM cls_marks WHERE user_id=$1", [S.id])).rows[0].n, 0);
+  // To'lamagan video o'quvchi yozuvni ham ko'rmaydi.
+  assert.equal((await get(`/live/${s1.id}/recording`, J.h)).status, 403);
+  // O'quvchi jonli guruhda ham a'zo (to'lamagan), video guruhda to'lagan — yozuv ochiq qoladi.
+  await pool.query("UPDATE cls_groups SET billing_enabled=true, grace_days=0 WHERE id=$1", [live.id]);
+  await pool.query("INSERT INTO cls_members(group_id,user_id,status,phone,display_name,trial_until) VALUES($1,$2,'active','+998901234567','Video O‘quvchi',now()-interval '10 days')", [live.id, S.id]);
+  assert.equal((await get(`/groups/${live.id}/flow`, S.h)).status, 403, "jonli guruhda to'lov yo'q");
+  assert.notEqual((await get(`/live/${s2.id}/recording`, S.h)).status, 403, "video guruhdagi to'lov yozuvni ochadi");
 });
 
 test("o'qituvchi sinfi: Bepul chegaralari (1 sinf, 10 o'quvchi, oyiga 3 test), online test, natijalar", async () => {

@@ -191,7 +191,7 @@ export function registerClassBilling(app: Express) {
     const teacherGroup = group.audience === "teachers";
     const payments = (
       await pool.query(
-        "SELECT id,amount,paid_on,note,status,reason,period_to,created_at,decided_at FROM cls_payments WHERE group_id=$1 AND user_id=$2 ORDER BY created_at DESC LIMIT 20",
+        "SELECT id,amount,paid_on,note,status,reason,period_from,period_to,created_at,decided_at FROM cls_payments WHERE group_id=$1 AND user_id=$2 ORDER BY created_at DESC LIMIT 20",
         [id, uid],
       )
     ).rows;

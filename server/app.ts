@@ -44,6 +44,7 @@ import { registerClassroomEnroll } from "./classroom-enroll";
 import { registerClassBilling } from "./classroom-billing";
 import { registerClassProfile } from "./classroom-profile";
 import { registerClassroomFlow } from "./classroom-flow";
+import { registerAssistReview } from "./classroom-assist";
 import { registerClassroomA1 } from "./classroom-a1";
 import { registerClassVideo } from "./classroom-video";
 import { registerClassChat } from "./classroom-chat";
@@ -180,6 +181,7 @@ export async function createApplication(
   registerVideoCourse(app);
   registerClassroomEnroll(app);
   registerClassroomFlow(app);
+  registerAssistReview(app);
   registerClassroomA1(app);
   registerClassVideo(app);
   registerClassroom(app);

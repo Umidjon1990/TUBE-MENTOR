@@ -4,12 +4,15 @@
 // qolgan hamma narsani ustozga yetkazadi (bildirishnoma + "xato bildirishnomasi").
 // Javoblar o'quvchiga «Ustoz yordamchisi» belgisi bilan ko'rinadi (ai=true) — o'quvchi aldanmaydi.
 import OpenAI from "openai";
+import type { Express } from "express";
+import { z } from "zod";
 import { pool } from "./db";
 import { classStore } from "./class-storage";
 import { billingInfo } from "./classroom-billing";
 import { lessonChain } from "./classroom-chain";
 import { lessonFlow } from "./classroom-flow";
-import { groupRole, groupStaff, notifyUsers } from "./classroom";
+import { groupRole, groupStaff, notifyUsers, requireStaff, route, staffRole, ClassError } from "./classroom";
+import { CLASSIFY_PROMPT, CLASSIFY_SCHEMA, INTENTS, WRITE_PROMPT, buildFacts, checkReply, factsText, type Classified } from "./classroom-assist-facts";
 
 const OFF = () => process.env.CLASS_ASSIST === "off";
 const MODEL = () => process.env.OPENAI_MODEL || "gpt-4o";
@@ -196,26 +199,85 @@ async function answer(m: any, kind: "dm" | "group") {
     messages.push(mine ? { role: "user", content: img ? [{ type: "text", text }, ...img] : text } : { role: "assistant", content: text });
   }
   const ctx: Ctx = { groupId: g, userId: student, messageId: Number(m.id), staffId, studentName, escalated: false, fixed: [] };
+  // 1) Turini aniqlash (AI faqat turga ajratadi, hukm chiqarmaydi).
+  const cr = await ai.chat.completions.create(
+    { model: MODEL(), temperature: 0, response_format: CLASSIFY_SCHEMA as any, messages: [{ role: "system", content: CLASSIFY_PROMPT + (kind === "group" ? "\nBu guruh chatidagi xabar." : "") }, ...messages.slice(1)] },
+    { timeout: 60_000 },
+  );
+  let c: Classified;
+  try {
+    c = JSON.parse(cr.choices[0].message.content || "{}");
+  } catch {
+    c = { intent: "boshqa", lesson_number: null, screenshot_text: null, emotional: false, summary: String(m.body || "").slice(0, 200) };
+  }
+  if (!INTENTS.includes(c.intent)) c.intent = "boshqa";
+  const log = (path: string, extra: Record<string, unknown> = {}) =>
+    pool.query("INSERT INTO cls_assist_log(group_id,user_id,action,detail) VALUES($1,$2,'answer',$3)", [g, student, JSON.stringify({ m: String(m.id), kind, intent: c.intent, lesson: c.lesson_number, shot: c.screenshot_text, summary: c.summary, path, ...extra })]).catch(() => undefined);
+  if (c.intent === "rahmat") {
+    await log("skip");
+    return kind === "group" ? "skip" : "thanks";
+  }
   let reply = "";
-  for (let i = 0; i < 5; i++) {
-    const r = await ai.chat.completions.create({ model: MODEL(), temperature: 0.2, tools: TOOLS, messages }, { timeout: 60_000 });
-    const msg = r.choices[0].message;
-    if (msg.tool_calls?.length) {
-      messages.push(msg);
-      for (const tc of msg.tool_calls) {
-        if (tc.type !== "function") continue;
-        let out: unknown;
-        try {
-          out = await runTool(tc.function.name, JSON.parse(tc.function.arguments || "{}"), ctx);
-        } catch (e: any) {
-          out = { error: String(e?.message || e).slice(0, 200) };
+  if (c.intent === "dars_mazmuni") {
+    // Dars mazmuni: dars matniga tayanib javob; ishonch bo'lmasa — ustozga.
+    const tools = TOOLS.filter((t: any) => t.function.name === "get_lesson_text" || t.function.name === "escalate_to_teacher");
+    for (let i = 0; i < 5; i++) {
+      const r = await ai.chat.completions.create({ model: MODEL(), temperature: 0.2, tools, messages }, { timeout: 60_000 });
+      const msg = r.choices[0].message;
+      if (msg.tool_calls?.length) {
+        messages.push(msg);
+        for (const tc of msg.tool_calls) {
+          if (tc.type !== "function") continue;
+          let out: unknown;
+          try {
+            out = await runTool(tc.function.name, JSON.parse(tc.function.arguments || "{}"), ctx);
+          } catch (e: any) {
+            out = { error: String(e?.message || e).slice(0, 200) };
+          }
+          messages.push({ role: "tool", tool_call_id: tc.id, content: JSON.stringify(out).slice(0, 12000) });
         }
-        messages.push({ role: "tool", tool_call_id: tc.id, content: JSON.stringify(out).slice(0, 12000) });
+        continue;
       }
-      continue;
+      reply = (msg.content || "").trim();
+      break;
     }
-    reply = (msg.content || "").trim();
-    break;
+    await log("content", { reply: reply.slice(0, 1500) });
+  } else {
+    // 2) Faktlarni dastur tuzadi.
+    const f = await buildFacts(g, student, c, kind);
+    if (f.restore) {
+      const out: any = await runTool("restore_video_progress", { lesson_number: f.restore, reason: c.summary }, ctx);
+      if (!out?.ok) {
+        f.lines = f.lines.filter((l) => !l.includes("to'liq deb belgiladim"));
+        f.lines.unshift(`${f.restore}-dars video darsini sahifani yangilab qayta oching — ko'rgan joyingizdan davom etadi.`);
+        f.escalate ||= { category: "bug", summary: `Video muammosi (${f.restore}-dars): ${c.summary}` };
+      }
+    }
+    if (f.escalate) await runTool("escalate_to_teacher", f.escalate, ctx);
+    if (kind === "group" && !f.lines.length) {
+      await log("skip");
+      return "skip";
+    }
+    if (!f.lines.length) f.lines.push(ctx.escalated ? "Savolingizni ustozga yetkazdim — tez orada javob beradi." : "Savolingizni tushunib olishim uchun biroz batafsilroq yozing yoki ekrandan skrinshot yuboring.");
+    const ft = factsText(f, ctx.escalated && !f.lines.some((l) => l.includes("ustozga yetkazdim")));
+    // 3) AI faqat matnni yozadi; 4) dastur tekshiradi — zid bo'lsa faktlarning o'zi yuboriladi.
+    let path = "ai";
+    let bad: string[] = [];
+    try {
+      const w = await ai.chat.completions.create(
+        { model: MODEL(), temperature: 0, messages: [{ role: "system", content: WRITE_PROMPT }, { role: "user", content: `O'quvchi xabari: ${String(m.body || (m.kind === "image" ? "[skrinshot]" : "")).slice(0, 600)}\n\nFAKTLAR:\n${ft}` }] },
+        { timeout: 60_000 },
+      );
+      reply = (w.choices[0].message.content || "").trim();
+      bad = checkReply(reply, f, ft);
+    } catch (e: any) {
+      bad = ["yozish xatosi: " + String(e?.message || e).slice(0, 100)];
+    }
+    if (!reply || bad.length) {
+      reply = ft;
+      path = "facts";
+    }
+    await log(path, { bad, facts: f.lines, reply: reply.slice(0, 1500) });
   }
   if (!reply || /^SKIP\b/i.test(reply)) return kind === "group" ? "skip" : "empty";
   if (kind === "dm" && aiRun >= 3 && !ctx.escalated) {
@@ -315,8 +377,98 @@ export async function assistSweep() {
   }
 }
 
+
+/* ---------------- Ko'rib chiqish: AI javoblari ro'yxati va haftalik hisobot ---------------- */
+async function staffGroups(me: string) {
+  if ((await staffRole(me)) === "admin") return null; // hammasi
+  return (await pool.query("SELECT group_id FROM cls_group_staff WHERE user_id=$1", [me])).rows.map((r: any) => r.group_id as string);
+}
+
+export function registerAssistReview(app: Express) {
+  const P = "/api/platform/class/staff/assist";
+  app.get(P, requireStaff, route(async (req) => {
+    const me = String(req.session.userId);
+    const days = z.coerce.number().int().min(1).max(60).default(7).parse(req.query.days ?? 7);
+    const only = String(req.query.only || "");
+    const gs = await staffGroups(me);
+    const rows = (
+      await pool.query(
+        `SELECT l.id, l.group_id, l.user_id, l.detail, l.created_at, g.name AS group_name,
+                COALESCE(NULLIF(cm.display_name,''),u.full_name) AS student,
+                q.body AS question, q.kind AS question_kind
+           FROM cls_assist_log l
+           JOIN cls_groups g ON g.id=l.group_id
+           LEFT JOIN users u ON u.id=l.user_id
+           LEFT JOIN cls_members cm ON cm.group_id=l.group_id AND cm.user_id=l.user_id
+           LEFT JOIN cls_messages q ON q.id=(l.detail->>'m')::bigint
+          WHERE l.action='answer' AND l.created_at > now() - ($1 || ' days')::interval
+            AND ($2::uuid[] IS NULL OR l.group_id = ANY($2::uuid[]))
+            AND ($3 = '' OR ($3='wrong' AND l.detail->'review'->>'ok'='false') OR ($3='unchecked' AND l.detail->'review' IS NULL) OR ($3='facts' AND l.detail->>'path'='facts'))
+          ORDER BY l.id DESC LIMIT 300`,
+        [String(days), gs, only],
+      )
+    ).rows;
+    const stat = (await pool.query(
+      `SELECT count(*)::int total,
+              count(*) FILTER (WHERE detail->>'path'='facts')::int facts,
+              count(*) FILTER (WHERE detail->'review'->>'ok'='false')::int wrong,
+              count(*) FILTER (WHERE detail->'review' IS NULL)::int unchecked
+         FROM cls_assist_log WHERE action='answer' AND created_at > now() - ($1 || ' days')::interval AND ($2::uuid[] IS NULL OR group_id = ANY($2::uuid[]))`,
+      [String(days), gs],
+    )).rows[0];
+    return {
+      stat,
+      items: rows.map((r: any) => ({
+        id: Number(r.id), groupName: r.group_name, studentId: r.user_id, student: r.student, at: r.created_at,
+        question: r.question_kind === "image" ? r.question || "[skrinshot]" : r.question, intent: r.detail?.intent, lesson: r.detail?.lesson,
+        shot: r.detail?.shot, path: r.detail?.path, bad: r.detail?.bad || [], reply: r.detail?.reply || null, facts: r.detail?.facts || [], review: r.detail?.review || null,
+      })),
+    };
+  }));
+  app.post(P + "/:id/review", requireStaff, route(async (req) => {
+    const me = String(req.session.userId);
+    const id = z.coerce.number().int().parse(req.params.id);
+    const b = z.object({ ok: z.boolean(), note: z.string().trim().max(500).optional() }).parse(req.body);
+    const row = (await pool.query("SELECT group_id FROM cls_assist_log WHERE id=$1 AND action='answer'", [id])).rows[0];
+    if (!row) throw new ClassError(404, "Topilmadi");
+    const gs = await staffGroups(me);
+    if (gs && !gs.includes(row.group_id)) throw new ClassError(403, "Bu guruh sizniki emas");
+    await pool.query("UPDATE cls_assist_log SET detail = jsonb_set(detail,'{review}',$2::jsonb) WHERE id=$1", [id, JSON.stringify({ ok: b.ok, note: b.note || null, by: me, at: new Date().toISOString() })]);
+    if (!b.ok) console.log("[assist-wrong]", JSON.stringify({ id, note: b.note }));
+    return { ok: true };
+  }));
+}
+
+/** Har dushanba 9:00 (Toshkent) — o'tgan hafta AI javoblari bo'yicha qisqa hisobot ustozlarga. */
+async function weeklyDigest() {
+  const now = new Date(Date.now() + 5 * 3600_000);
+  if (now.getUTCDay() !== 1 || now.getUTCHours() !== 9) return;
+  const key = now.toISOString().slice(0, 10);
+  const done = (await pool.query("SELECT 1 FROM cls_assist_log WHERE action='digest' AND detail->>'k'=$1", [key])).rowCount;
+  if (done) return;
+  await pool.query("INSERT INTO cls_assist_log(action,detail) VALUES('digest',$1)", [JSON.stringify({ k: key })]);
+  const groups = (await pool.query(
+    `SELECT group_id, count(*)::int total, count(*) FILTER (WHERE detail->>'path'='facts')::int facts,
+            count(*) FILTER (WHERE detail->'review'->>'ok'='false')::int wrong, count(*) FILTER (WHERE detail->'review' IS NULL)::int unchecked
+       FROM cls_assist_log WHERE action='answer' AND created_at > now()-interval '7 days' AND group_id IS NOT NULL GROUP BY group_id`,
+  )).rows;
+  const tickets = new Map<string, number>((await pool.query("SELECT group_id, count(*)::int n FROM cls_assist_tickets WHERE created_at > now()-interval '7 days' GROUP BY group_id")).rows.map((r: any) => [r.group_id, r.n]));
+  for (const g of groups) {
+    const staff = (await groupStaff(g.group_id)).map((s: any) => s.user_id as string);
+    await notifyUsers(staff, g.group_id, {
+      title: "🤖 Yordamchi: haftalik hisobot",
+      body: `O‘tgan hafta AI ${g.total} ta javob berdi. Tekshiruvdan o‘tmagani uchun aniq faktlar bilan almashtirilgan: ${g.facts}. Ustozga yetkazilgan: ${tickets.get(g.group_id) || 0}. «Noto‘g‘ri» deb belgilangan: ${g.wrong}. Ko‘rilmagan: ${g.unchecked}.\n\nO‘qituvchi xonasi → Yana → «AI javoblari» bo‘limida ko‘rib chiqing.`,
+      path: "",
+      ref: `assist-digest-${g.group_id}-${key}`,
+    }).catch(() => undefined);
+  }
+}
+
 export function startClassAssist() {
-  const t = setInterval(() => void assistSweep().catch((e) => console.error("[assist] sweep:", String(e?.message || e).slice(0, 200))), 45_000);
+  const t = setInterval(() => {
+    void weeklyDigest().catch(() => undefined);
+    void assistSweep().catch((e) => console.error("[assist] sweep:", String(e?.message || e).slice(0, 200)));
+  }, 45_000);
   t.unref();
   return () => clearInterval(t);
 }

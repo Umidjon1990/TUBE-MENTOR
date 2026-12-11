@@ -379,6 +379,35 @@ export function registerClassBilling(app: Express) {
     return { ok: true };
   }));
 
+  /** Tasdiqlangan chekni bekor qilish (masalan, bir to'lov uchun chek ikki marta yuborilgan). «…gacha to'langan» sana
+   *  qolgan tasdiqlangan to'lovlar bo'yicha qayta hisoblanadi; o'quvchiga xabar bormaydi. */
+  app.post(P + "/admin/payments/:pid/void", requireStaff, route(async (req) => {
+    const pid = z.coerce.number().int().positive().parse(req.params.pid), me = userOf(req);
+    const b = z.object({ reason: z.string().trim().min(2).max(300) }).parse(req.body);
+    const p = (await pool.query("SELECT * FROM cls_payments WHERE id=$1", [pid])).rows[0] || fail(404, "Chek topilmadi");
+    await needGroup(p.group_id, me);
+    if (p.status !== "approved") fail(409, "Faqat tasdiqlangan to‘lovni bekor qilish mumkin");
+    const c = await pool.connect();
+    try {
+      await c.query("BEGIN");
+      await c.query("UPDATE cls_payments SET status='rejected', reason=$2, decided_by=$3, decided_at=now() WHERE id=$1", [pid, "Bekor qilindi: " + b.reason, me]);
+      const m = (await c.query("SELECT paid_until FROM cls_members WHERE group_id=$1 AND user_id=$2 FOR UPDATE", [p.group_id, p.user_id])).rows[0];
+      // Shu to'lov muddatni uzaytirgan bo'lsa — muddat uning davri qadar qisqaradi.
+      if (m?.paid_until && p.period_from && p.period_to && new Date(m.paid_until).getTime() <= new Date(p.period_to).getTime() + 60_000) {
+        const rest = (await c.query("SELECT max(period_to) AS t FROM cls_payments WHERE group_id=$1 AND user_id=$2 AND status='approved' AND id<>$3", [p.group_id, p.user_id, pid])).rows[0]?.t;
+        const until = rest && new Date(rest) > new Date(p.period_from) ? rest : p.period_from;
+        await c.query("UPDATE cls_members SET paid_until=$3 WHERE group_id=$1 AND user_id=$2", [p.group_id, p.user_id, until]);
+      }
+      await c.query("COMMIT");
+    } catch (e) {
+      await c.query("ROLLBACK");
+      throw e;
+    } finally {
+      c.release();
+    }
+    return { ok: true };
+  }));
+
   /** O'quvchi bo'yicha qo'lda: nasiya sanasi, imtiyozli belgisi, to'langan sanani tuzatish. */
   app.put(P + "/admin/groups/:id/members/:userId/billing", requireStaff, route(async (req) => {
     const id = uuid.parse(req.params.id), me = userOf(req);

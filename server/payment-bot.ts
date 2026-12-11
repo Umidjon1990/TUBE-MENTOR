@@ -86,6 +86,24 @@ function config() {
 
 /** Sinfxona bot moduli (class-bot) uchun. */
 export const botApi = <T = unknown>(method: string, body: Record<string, unknown> | FormData = {}) => botCall<T>(method, body);
+/** Telegram fayli (getFile + yuklab olish). Bot API 20 MB gacha faylni beradi. Test rejimida botCallOverride «downloadFile» ni qaytaradi. */
+let fileOverride: ((fileId: string) => Promise<Buffer>) | null = null;
+export function setBotFileOverride(fn: typeof fileOverride) {
+  fileOverride = fn;
+}
+export async function botFile(fileId: string): Promise<Buffer> {
+  if (fileOverride) return fileOverride(fileId);
+  const f = await botCall<{ file_path?: string; file_size?: number }>("getFile", { file_id: fileId });
+  if (!f.file_path) throw new Error("Fayl topilmadi");
+  let r: Response;
+  try {
+    r = await fetch(`https://api.telegram.org/file/bot${config().token}/${f.file_path}`, { signal: AbortSignal.timeout(60000) });
+  } catch {
+    throw new Error("Telegram connection failed");
+  }
+  if (!r.ok) throw new Error(`Telegram file failed (${r.status})`);
+  return Buffer.from(await r.arrayBuffer());
+}
 export const botAdminIds = () => config().adminIds;
 export const botReady = () => config().available || Boolean(botCallOverride);
 

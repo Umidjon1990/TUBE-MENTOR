@@ -3392,6 +3392,7 @@ test("Telegram bot: admin menyusi, chekni rasm bilan tasdiqlash/rad etish, og'za
   const call = (path: string, body: unknown, extra: Record<string, string>, method = "POST") =>
     fetch(base + "/api/platform/class" + path, { method, headers: { ...headers, ...extra }, body: JSON.stringify(body) });
   const A = await mk("tb_owner", "admin"), S = await mk("tb_student"), S2 = await mk("tb_student2");
+  const get = (path: string, extra: Record<string, string>) => fetch(base + "/api/platform/class" + path, { headers: { ...headers, ...extra } });
   const course = (await (await call("/admin/courses", { title: "Bot kurs" }, A.h)).json()).course;
   const lesson = (await (await call(`/admin/courses/${course.id}/lessons`, { title: "1-dars" }, A.h)).json()).lesson;
   const task = (await (await call(`/admin/lessons/${lesson.id}/tasks`, { title: "Yodlash", textAr: "بسم الله", maxSeconds: 60, maxScore: 10 }, A.h)).json()).task;
@@ -3474,6 +3475,51 @@ test("Telegram bot: admin menyusi, chekni rasm bilan tasdiqlash/rad etish, og'za
     assert.equal(lj.path, `/ustoz/vazifalar?group=${group.id}`);
     assert.equal(lj.user.id, A.id);
     assert.equal((await post("/api/platform/auth/link", { token: "x".repeat(43) })).status, 410);
+    // 📢 Yangilik: dumaloq video yuboriladi → guruh tanlanadi → «Yangiliklar»da chiqadi, o'quvchi reaksiya bildiradi.
+    bot.setBotFileOverride(async () => Buffer.alloc(3000, 7));
+    sent.length = 0;
+    await update({ message: { message_id: 5, video_note: { file_id: "vn1", duration: 12, file_size: 3000 }, from, chat } });
+    const offer = sent.find((x) => x.method === "sendMessage" && /Dumaloq video/.test(x.body.text));
+    assert.ok(offer, JSON.stringify(sent.map((x) => x.body?.text)));
+    const kb = JSON.stringify(offer.body.reply_markup);
+    const did = /nw:t:(\d+):/.exec(kb)![1];
+    const idx = JSON.parse(kb).inline_keyboard.findIndex((r: any) => r[0].text.includes("Bot guruh"));
+    await press(`nw:s:${did}`);
+    assert.ok(sent.some((x) => /kamida bitta guruh/.test(String(x.body?.text))), "guruhsiz yuborilmaydi");
+    await press(`nw:t:${did}:${idx}`);
+    sent.length = 0;
+    await press(`nw:s:${did}`);
+    assert.ok(sent.some((x) => x.method === "editMessageText" && /Yangilik yuborildi: Bot guruh/.test(x.body.text)), JSON.stringify(sent.map((x) => x.body?.text)));
+    const news = await (await get(`/groups/${group.id}/news`, S.h)).json();
+    assert.equal(news.items[0].kind, "round");
+    assert.equal(news.items[0].duration, 12);
+    const media = await get(`/news/${news.items[0].id}/media`, S.h);
+    assert.equal(media.status, 200);
+    assert.equal((await media.arrayBuffer()).byteLength, 3000);
+    assert.equal((await (await get(`/groups/${group.id}/news/unread`, S2.h)).json()).unread, 1);
+    const r1 = await (await call(`/groups/${group.id}/news/${news.items[0].id}/react`, { emoji: "❤️" }, S.h)).json();
+    assert.equal(r1.item.reactions.find((r: any) => r.emoji === "❤️").n, 1);
+    assert.equal((await call(`/groups/${group.id}/news/${news.items[0].id}/react`, { emoji: "💩" }, S.h)).status, 400);
+    // Matn: «📢 Yangilik» → matn → guruh → yuborish.
+    await text("📢 Yangilik");
+    sent.length = 0;
+    await text("Ertaga dars 19:00 da");
+    const off2 = sent.find((x) => x.method === "sendMessage" && /Matn/.test(x.body.text));
+    const did2 = /nw:t:(\d+):/.exec(JSON.stringify(off2.body.reply_markup))![1];
+    await press(`nw:a:${did2}`);
+    await press(`nw:s:${did2}`);
+    assert.equal((await (await get(`/groups/${group.id}/news`, S.h)).json()).items[0].body, "Ertaga dars 19:00 da");
+    // Sayt orqali bir nechta guruhga; o'qituvchi ro'yxatida bitta kartochka.
+    const g2 = (await (await call("/admin/groups", { courseId: course.id, name: "Bot guruh 2" }, A.h)).json()).group;
+    const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47]), Buffer.alloc(100, 1)]).toString("base64");
+    assert.equal((await call("/staff/news", { groupIds: [group.id, g2.id], title: "E’lon", body: "Rasm", file: { data: png, mime: "image/png" } }, A.h)).status, 200);
+    const sn = await (await get("/staff/news", A.h)).json();
+    assert.equal(sn.items[0].groups.length, 2);
+    assert.equal(sn.items[0].kind, "image");
+    assert.equal((await call("/staff/news", { groupIds: [group.id] }, S.h)).status, 403);
+    assert.equal((await call(`/staff/news/${sn.items[0].groups[0].newsId}?all=1`, {}, A.h, "DELETE")).status, 200);
+    assert.equal((await pool.query("SELECT count(*)::int AS n FROM cls_announcements WHERE title='E’lon'")).rows[0].n, 0);
+    bot.setBotFileOverride(null);
     // Admin bo'lmagan xodim to'lovni tasdiqlay olmaydi.
     const T = await mk("tb_teacher", "teacher");
     await pool.query("INSERT INTO telegram_bot_links(user_id,telegram_user_id,chat_id) VALUES($1,'777002','777002')", [T.id]);
@@ -3810,6 +3856,25 @@ test("video darslik: jonli guruh yozuvlari, ketma-ket ochilish, jonli dars/mudda
   await pool.query("INSERT INTO cls_members(group_id,user_id,status,phone,display_name,trial_until) VALUES($1,$2,'active','+998901234567','Video O‘quvchi',now()-interval '10 days')", [live.id, S.id]);
   assert.equal((await get(`/groups/${live.id}/flow`, S.h)).status, 403, "jonli guruhda to'lov yo'q");
   assert.notEqual((await get(`/live/${s2.id}/recording`, S.h)).status, 403, "video guruhdagi to'lov yozuvni ochadi");
+  // Batafsil natijalar: dars bo'yicha topshiriqlar, havolasi bilan.
+  const det = await (await get(`/groups/${vg.id}/results/detail`, S.h)).json();
+  assert.ok(det.lessons.length >= 2, JSON.stringify(det).slice(0, 300));
+  const l1 = det.lessons.find((l: any) => l.position === ls[0].position);
+  assert.equal(l1.items.find((i: any) => i.kind === "main").state, "done");
+  assert.equal(l1.items.find((i: any) => i.kind === "main").to, `test/${ls[0].id}`);
+  assert.equal(typeof det.penaltyTotal, "number");
+  // O'quvchi guruhdagi o'quvchilar sonini ko'rmaydi.
+  assert.equal((await (await get(`/groups/${vg.id}/results`, S.h)).json()).total, null);
+  // Takroriy chekni bekor qilish: «…gacha to'langan» oldingi holatiga qaytadi.
+  const before = (await pool.query("SELECT paid_until FROM cls_members WHERE group_id=$1 AND user_id=$2", [vg.id, S.id])).rows[0].paid_until;
+  const until = new Date(new Date(before).getTime() + 30 * 86400e3 + 5 * 3600e3).toISOString().slice(0, 10);
+  assert.equal((await call(`/admin/groups/${vg.id}/members/${S.id}/payments`, { amount: 300000, paidOn: new Date().toISOString().slice(0, 10), paidUntil: until }, T.h)).status, 200);
+  const pay = (await pool.query("SELECT id FROM cls_payments WHERE group_id=$1 AND user_id=$2 AND status='approved' ORDER BY id DESC LIMIT 1", [vg.id, S.id])).rows[0];
+  assert.equal((await call(`/admin/payments/${pay.id}/void`, { reason: "Takroriy chek" }, T.h)).status, 200);
+  const after = (await pool.query("SELECT paid_until FROM cls_members WHERE group_id=$1 AND user_id=$2", [vg.id, S.id])).rows[0].paid_until;
+  assert.ok(Math.abs(new Date(after).getTime() - new Date(before).getTime()) < 120_000, `${before} → ${after}`);
+  assert.equal((await pool.query("SELECT status FROM cls_payments WHERE id=$1", [pay.id])).rows[0].status, "rejected");
+  assert.equal((await call(`/admin/payments/${pay.id}/void`, { reason: "yana" }, T.h)).status, 409);
 });
 
 test("o'qituvchi sinfi: Bepul chegaralari (1 sinf, 10 o'quvchi, oyiga 3 test), online test, natijalar", async () => {

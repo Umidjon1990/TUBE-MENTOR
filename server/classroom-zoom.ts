@@ -1,6 +1,7 @@
 // Jonli darslar (Zoom): o'qituvchi dars yaratadi → Zoom'da uchrashuv ochiladi (bulutga avtomatik yozib olish),
 // o'quvchi saytning o'zida (Meeting SDK) qo'shiladi, davomat yoziladi. Dars tugagach Zoom yozuvi
 // bizning bucket'ga ko'chiriladi va Zoom'dagi nusxa savatga tashlanadi (Zoom xotirasi to'lib qolmaydi).
+import { enqueueMobile, playableKey, startMobileBackfill } from "./classroom-recmobile";
 import type { Express, Request } from "express";
 import { createHmac, randomInt, timingSafeEqual } from "node:crypto";
 import { Readable } from "node:stream";
@@ -123,7 +124,8 @@ export async function importRecording(sessionId: string, files: any[], downloadT
     if (!length) throw new Error("Unknown recording size");
     const key = `class/recordings/${s.group_id}/${sessionId}.mp4`;
     await store.putStream(key, got.stream, length, "video/mp4");
-    await pool.query("UPDATE cls_live_sessions SET recording_key=$2, recording_state='ready', recording_error=NULL WHERE id=$1", [sessionId, key]);
+    await pool.query("UPDATE cls_live_sessions SET recording_key=$2, recording_state='ready', recording_error=NULL, recording_mobile_key=NULL, recording_mobile_state='none' WHERE id=$1", [sessionId, key]);
+    enqueueMobile(sessionId);
     // Zoom bulutidagi nusxa savatga (30 kun ichida tiklash mumkin) — joy bo'shaydi.
     const target = meetingUuid || s.zoom_uuid;
     if (target) await api("DELETE", `/meetings/${zoomUuidPath(target)}/recordings?action=trash`).catch(() => undefined);
@@ -173,6 +175,7 @@ function publicSession(s: any) {
 
 export function registerClassZoom(app: Express) {
   const P = "/api/platform/class";
+  startMobileBackfill();
 
   app.get(P + "/admin/zoom/status", requireStaff, route(async () => {
     const c = zoomConfig();
@@ -456,7 +459,7 @@ export function registerClassZoom(app: Express) {
       const range = typeof req.headers.range === "string" && /^bytes=\d*-\d*$/.test(req.headers.range) ? req.headers.range : undefined;
       const ac = new AbortController();
       res.on("close", () => ac.abort());
-      const up = await fetch(store.url(s.recording_key, 3600), { headers: range ? { Range: range } : {}, signal: ac.signal });
+      const up = await fetch(store.url(playableKey(s)!, 3600), { headers: range ? { Range: range } : {}, signal: ac.signal });
       if (!up.ok && up.status !== 206) return res.status(502).json({ message: "Yozuvni yuklab bo‘lmadi" });
       res.status(up.status);
       for (const h of ["content-type", "content-length", "content-range", "accept-ranges", "etag", "last-modified"]) {
@@ -483,7 +486,7 @@ export function registerClassZoom(app: Express) {
     if (!access.ok) fail(403, access.request === "pending" ? "So‘rovingiz o‘qituvchida. Ruxsat berilgach yozuv ochiladi" : "Darsga sababsiz kirmagansiz. Yozuvni ko‘rish uchun o‘qituvchidan ruxsat so‘rang");
     const store = classStore();
     if (!store.url) fail(503, "Yozuvlar ombori sozlanmagan");
-    return { url: store.url!(s.recording_key, 4 * 3600), proxyUrl: `/api/platform/core/platform/class/live/${id}/recording/stream`, title: s.title, startsAt: s.starts_at };
+    return { url: store.url!(playableKey(s)!, 4 * 3600), proxyUrl: `/api/platform/core/platform/class/live/${id}/recording/stream`, title: s.title, startsAt: s.starts_at };
   }));
 
   /* ---------- Zoom webhook (Zoom serveridan) ---------- */

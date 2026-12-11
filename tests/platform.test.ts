@@ -1879,6 +1879,18 @@ test("classroom live: chat permissions, Zoom join and recording import, recitati
   assert.equal((await call(`/admin/live/${now.id}/qa`, { on: true }, S.h)).status, 403);
   const listed = await (await get(`/groups/${group.id}/live`, P.h)).json();
   assert.deepEqual(listed.upcoming.map((s: any) => [s.title, s.canJoin]), [["Hozirgi dars", true], ["Kelasi dars", false]]);
+  /* tayyor video dars (jonli darsi yo'q) «O'tgan darslar»da ham chiqadi; jonli darsi bor dars takrorlanmaydi */
+  {
+    const vl = (await (await call(`/admin/courses/${course.id}/lessons`, { title: "4-dars. Video" }, T.h)).json()).lesson;
+    await pool.query("UPDATE cls_lessons SET source_key='vid-test-4' WHERE id=$1", [vl.id]);
+    await pool.query("INSERT INTO cls_video_files(source_key,storage_key,mime,size,sha) VALUES('vid-test-4','class/video/x.mp4','video/mp4',10,'abc') ON CONFLICT DO NOTHING");
+    await pool.query("UPDATE cls_lessons SET source_key='vid-test-1' WHERE id=$1", [lesson.id]);
+    await pool.query("INSERT INTO cls_video_files(source_key,storage_key,mime,size,sha) VALUES('vid-test-1','class/video/y.mp4','video/mp4',10,'abd') ON CONFLICT DO NOTHING");
+    await call(`/admin/groups/${group.id}/schedule`, { items: [{ lessonId: lesson.id, opensAt: new Date(Date.now() - 60000).toISOString(), dueAt: null }, { lessonId: vl.id, opensAt: new Date(Date.now() - 3600e3).toISOString(), dueAt: null }] }, T.h, "PUT");
+    const l2 = await (await get(`/groups/${group.id}/live`, P.h)).json();
+    assert.deepEqual(l2.videoLessons.map((x: any) => [x.lessonId, x.title]), [[vl.id, "4-dars. Video"]]);
+    await pool.query("UPDATE cls_lessons SET source_key=NULL WHERE id=$1", [lesson.id]);
+  }
   /* eslatmalar: 1 soat, 30 va 15 daqiqa oldin — har biri bir marta */
   {
     const { remindLiveSessions } = await import("../server/classroom-notify");

@@ -7,6 +7,7 @@
 // • Testlar o'quvchining o'zini tekshirishi uchun: jarima ballari va dars ketma-ketligiga ta'sir qilmaydi.
 import type { Express, Request } from "express";
 import { createHash } from "node:crypto";
+import { Readable } from "node:stream";
 import OpenAI from "openai";
 import { z } from "zod";
 import { pool } from "./db";
@@ -289,7 +290,8 @@ export function registerClassVideo(app: Express) {
   /* --- O'quvchi --- */
   app.get(P + "/groups/:groupId/lessons/:lessonId/video", requireAuth, route(async (req) => {
     const { uid, row, file, key } = await access(req);
-    const rec = file ? { url: classStore().url ? classStore().url!(file.storage_key, 3 * 3600) : `${P}/groups/${req.params.groupId}/lessons/${req.params.lessonId}/video-file`, mime: file.mime, size: Number(file.size), v: String(file.sha).slice(0, 8) } : null;
+    const proxyUrl = `/api/platform/core/platform/class/groups/${req.params.groupId}/lessons/${req.params.lessonId}/video-file`;
+    const rec = file ? { url: classStore().url ? classStore().url!(file.storage_key, 3 * 3600) : proxyUrl, proxyUrl, mime: file.mime, size: Number(file.size), v: String(file.sha).slice(0, 8) } : null;
     if (!row) return { video: null, file: rec, asks: key && rec ? await asksOf(key, uid) : undefined, watched: (await pool.query("SELECT percent FROM cls_video_watch WHERE group_id=$1 AND lesson_id=$2 AND user_id=$3", [(req.params as any).groupId, (req.params as any).lessonId, uid])).rows[0]?.percent || 0 };
     const d = row.data as Stored;
     const have = await cachedHashes([...segsOf(d).keys()]);
@@ -314,7 +316,25 @@ export function registerClassVideo(app: Express) {
   app.get(P + "/groups/:groupId/lessons/:lessonId/video-file", requireAuth, async (req, res, next) => {
     try {
       const { file } = await access(req);
-      const blob = file ? await classStore().get(file.storage_key) : null;
+      if (!file) return res.status(404).json({ message: "Video topilmadi" });
+      // Ombordan bo'lak-bo'lak (Range) uzatiladi: butun fayl xotiraga olinmaydi, telefonda tez boshlanadi.
+      const store = classStore();
+      if (store.url) {
+        const range = typeof req.headers.range === "string" && /^bytes=\d*-\d*$/.test(req.headers.range) ? req.headers.range : undefined;
+        const ac = new AbortController();
+        res.on("close", () => ac.abort());
+        const up = await fetch(store.url(file.storage_key, 3600), { headers: range ? { Range: range } : {}, signal: ac.signal });
+        if (!up.ok && up.status !== 206) return res.status(502).json({ message: "Videoni yuklab bo‘lmadi" });
+        res.status(up.status);
+        for (const h of ["content-type", "content-length", "content-range", "accept-ranges", "etag", "last-modified"]) {
+          const v = up.headers.get(h);
+          if (v) res.setHeader(h, v);
+        }
+        res.setHeader("Cache-Control", "private, max-age=3600");
+        if (!up.body) return res.end();
+        return void Readable.fromWeb(up.body as any).on("error", () => res.destroy()).pipe(res);
+      }
+      const blob = await store.get(file.storage_key);
       if (!blob) return res.status(404).json({ message: "Video topilmadi" });
       res.set({ "Content-Type": file.mime, "Cache-Control": "private, max-age=3600", "Accept-Ranges": "bytes" });
       const size = blob.data.length, m = /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range || ""));
@@ -328,6 +348,7 @@ export function registerClassVideo(app: Express) {
       res.set("Content-Length", String(size));
       res.end(blob.data);
     } catch (e) {
+      if ((e as any)?.name === "AbortError") return;
       if (e instanceof ClassError) return res.status(e.status).json({ message: e.message });
       next(e);
     }

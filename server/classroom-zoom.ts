@@ -399,6 +399,21 @@ export function registerClassZoom(app: Express) {
       demo: !!demo,
       upcoming: upcoming.map((s) => ({ ...publicSession(s), canJoin: !demo && (s.status === "live" || new Date(s.starts_at).getTime() - 15 * 60000 <= now) })),
       past: past.map((s) => ({ ...publicSession(s), hasRecording: s.recording_state === "ready" })),
+      // Tayyor (oldindan yozilgan) video darslar: jonli darsi bo'lmagan, ochilish sanasi kelgan darslar — «O'tgan darslar»da ham ko'rinadi.
+      videoLessons: demo
+        ? []
+        : (
+            await pool.query(
+              `SELECT l.id, l.title, l.position, gl.opens_at FROM cls_groups g
+                 JOIN cls_lessons l ON l.course_id=g.course_id
+                 JOIN cls_video_files f ON f.source_key=l.source_key
+                 LEFT JOIN cls_group_lessons gl ON gl.group_id=COALESCE(g.video_of,g.id) AND gl.lesson_id=l.id
+                WHERE g.id=$1 AND gl.opens_at IS NOT NULL AND gl.opens_at <= now()
+                  AND NOT EXISTS(SELECT 1 FROM cls_live_sessions s WHERE s.group_id=COALESCE(g.video_of,g.id) AND s.lesson_id=l.id AND s.status<>'cancelled')
+                ORDER BY gl.opens_at DESC`,
+              [id],
+            )
+          ).rows.map((r: any) => ({ lessonId: r.id, title: r.title, position: r.position, opensAt: r.opens_at })),
     };
   }));
   app.post(P + "/live/:id/join", requireAuth, route(async (req) => {

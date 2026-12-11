@@ -40,7 +40,9 @@ export async function actingAs(groupId: string, me: string, via?: string | null)
   return via;
 }
 
-function shape(r: any, me: string) {
+/** staff=true: o'qituvchi/admin o'chirilgan xabarning asl matni va faylini ham ko'radi («o'chirilgan» belgisi bilan). */
+function shape(r: any, me: string, staff = false) {
+  const keep = staff && !!r.deleted_at;
   return {
     id: Number(r.id),
     senderId: r.sender_id,
@@ -49,10 +51,11 @@ function shape(r: any, me: string) {
     ai: !!r.ai,
     staffRole: r.sender_staff || null,
     kind: r.kind || "text",
-    file: r.file_key && !r.deleted_at ? { name: r.file_name, mime: r.file_mime, size: r.file_size, seconds: r.audio_seconds } : null,
+    file: r.file_key && (!r.deleted_at || keep) ? { name: r.file_name, mime: r.file_mime, size: r.file_size, seconds: r.audio_seconds } : null,
     mine: r.sender_id === me,
-    body: r.deleted_at ? "" : r.body,
+    body: r.deleted_at && !keep ? "" : r.body,
     deleted: !!r.deleted_at,
+    ...(keep ? { kept: true, deletedAt: r.deleted_at } : {}),
     edited: !!r.edited_at && !r.deleted_at,
     reactions: r.deleted_at ? [] : r.reactions || [],
     replyTo: r.reply_to ? { id: Number(r.reply_to), body: r.reply_deleted ? "" : String(r.reply_body || "").slice(0, 140), name: r.reply_name } : null,
@@ -198,7 +201,7 @@ export function registerClassChat(app: Express) {
   app.get(P + "/groups/:id/chat", requireAuth, route(async (req) => {
     const id = uuid.parse(req.params.id);
     let me = userOf(req);
-    const { group, teacher } = await membership(id, me);
+    const { group, teacher, manage } = await membership(id, me);
     const q = z
       .object({ with: peerId.optional(), via: peerId.optional(), after: z.coerce.number().int().min(0).optional(), before: z.coerce.number().int().min(1).optional(), since: z.string().datetime({ offset: true }).optional() })
       .parse(req.query);
@@ -248,8 +251,8 @@ export function registerClassChat(app: Express) {
       : null;
     if (pinnedRow) await withReactions([pinnedRow], me);
     return {
-      messages: rows.map((r) => shape(r, me)),
-      updates: updates.map((r) => shape(r, me)),
+      messages: rows.map((r) => shape(r, me, manage)),
+      updates: updates.map((r) => shape(r, me, manage)),
       serverTime,
       peerRead,
       reactions: REACTIONS,
@@ -422,9 +425,11 @@ export function registerClassChat(app: Express) {
   app.get(P + "/messages/:id/file", requireAuth, async (req, res, next) => {
     try {
       const id = z.coerce.number().int().positive().parse(req.params.id), me = userOf(req);
-      const m = (await pool.query("SELECT * FROM cls_messages WHERE id=$1 AND deleted_at IS NULL", [id])).rows[0];
+      const m = (await pool.query("SELECT * FROM cls_messages WHERE id=$1", [id])).rows[0];
       if (!m?.file_key) return res.status(404).json({ message: "Fayl topilmadi" });
-      const { teacher, member } = await membership(m.group_id, me);
+      const { teacher, member, manage } = await membership(m.group_id, me);
+      // O'chirilgan xabar fayli — faqat o'qituvchi/admin uchun.
+      if (m.deleted_at && !manage) return res.status(404).json({ message: "Fayl topilmadi" });
       if (!teacher && (!member || (m.recipient_id && ![m.recipient_id, m.sender_id].includes(me)))) return res.status(404).json({ message: "Fayl topilmadi" });
       const file = await classStore().get(m.file_key);
       if (!file) return res.status(404).json({ message: "Fayl topilmadi" });

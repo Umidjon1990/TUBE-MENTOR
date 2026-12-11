@@ -58,12 +58,21 @@ export async function attachPlatformIdentity(req: Request, res: Response, next: 
   if (!token) return next();
   if (!/^[A-Za-z0-9_-]{43}$/.test(token)) return res.status(401).json({ message: 'Hisobga qayta kiring' });
   try {
-    const found = await pool.query('SELECT user_id,auth_version,expires_at FROM platform_sessions WHERE token_hash=$1 AND revoked_at IS NULL AND expires_at>now()', [hash(token)]);
+    const found = await pool.query('SELECT user_id,auth_version,expires_at,viewed_by FROM platform_sessions WHERE token_hash=$1 AND revoked_at IS NULL AND expires_at>now()', [hash(token)]);
     if (!found.rowCount) return res.status(401).json({ message: 'Hisobga qayta kiring' });
     const user = await storage.getUser(found.rows[0].user_id);
     if (!user || !user.isActive || !canSignIn(user) || user.sessionVersion !== found.rows[0].auth_version) return res.status(401).json({ message: 'Hisob holati o‘zgargan. Qayta kiring' });
-    // Sirpanuvchi muddat: kuniga ko'pi bilan bir marta yana 90 kunga uzaytiriladi.
-    if (new Date(found.rows[0].expires_at).getTime() < Date.now() + 89 * 86400000) {
+    const viewedBy = found.rows[0].viewed_by as string | null;
+    if (viewedBy) {
+      // Admin «o'quvchi nomidan ko'rish» sessiyasi: faqat o'qish. Hech narsa yuborilmaydi, o'zgartirilmaydi.
+      const admin = await storage.getUser(viewedBy);
+      if (!admin || admin.role !== 'admin' || !admin.isActive) return res.status(401).json({ message: 'Ko‘rish rejimi tugagan. Admin rejimiga qayting' });
+      const path = req.originalUrl.split('?')[0];
+      if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method) && path !== '/api/platform/auth/logout')
+        return res.status(403).json({ message: 'Ko‘rish rejimi: bu yerda faqat kuzatish mumkin, hech narsa yuborilmaydi va o‘zgartirilmaydi', viewOnly: true });
+      res.locals.viewAs = { by: admin.id, name: admin.fullName || admin.username };
+    } else if (new Date(found.rows[0].expires_at).getTime() < Date.now() + 89 * 86400000) {
+      // Sirpanuvchi muddat: kuniga ko'pi bilan bir marta yana 90 kunga uzaytiriladi.
       await pool.query("UPDATE platform_sessions SET expires_at=now()+interval '90 days' WHERE token_hash=$1 AND revoked_at IS NULL", [hash(token)]);
     }
     req.session.userId = user.id;
@@ -108,7 +117,7 @@ export function registerPlatformBridge(app: Express) {
     } catch (error) { next(error); }
   });
   app.get('/api/platform/me', requireService, async (_req, res) => {
-    res.json({ user: res.locals.validatedUser ? publicUser(res.locals.validatedUser) : null });
+    res.json({ user: res.locals.validatedUser ? { ...publicUser(res.locals.validatedUser), ...(res.locals.viewAs ? { viewAs: res.locals.viewAs } : {}) } : null });
   });
   // ── Telefon raqam + ism-familiya + kirish kodi ──
   // Kod — o'quvchi o'zi o'ylab topgan istalgan belgilar (4–64), scrypt bilan saqlanadi. SMS yo'q (xarajatsiz).
@@ -278,6 +287,23 @@ export function registerPlatformBridge(app: Express) {
         [student.id],
       );
       res.json(await sessionFor(student));
+    } catch (error) { next(error); }
+  });
+  // Admin: tanlangan o'quvchi nomidan uning sinfxonasini ko'rish (2 soatlik, faqat o'qish sessiyasi; jurnalga yoziladi).
+  app.post('/api/platform/auth/view-as', requireService, async (req, res, next) => {
+    try {
+      const actor = res.locals.validatedUser as User | undefined;
+      if (!actor || actor.role !== 'admin' || actor.isTest || res.locals.viewAs) return res.status(403).json({ message: 'Faqat admin uchun' });
+      const userId = typeof req.body?.userId === 'string' ? req.body.userId : '';
+      const groupId = typeof req.body?.groupId === 'string' && /^[0-9a-f-]{36}$/.test(req.body.groupId) ? req.body.groupId : null;
+      if (!/^[A-Za-z0-9-]{8,64}$/.test(userId) || userId === actor.id) return res.status(400).json({ message: 'O‘quvchi tanlanmagan' });
+      const target = await storage.getUser(userId);
+      if (!target || !target.isActive) return res.status(404).json({ message: 'O‘quvchi topilmadi yoki hisobi bloklangan' });
+      if (target.role === 'admin') return res.status(403).json({ message: 'Admin hisobini bu usulda ochib bo‘lmaydi' });
+      const token = randomBytes(32).toString('base64url');
+      await pool.query("INSERT INTO platform_sessions(token_hash,user_id,auth_version,expires_at,viewed_by) VALUES($1,$2,$3,now()+interval '2 hours',$4)", [hash(token), target.id, target.sessionVersion, actor.id]);
+      await pool.query('INSERT INTO platform_view_log(admin_id,user_id,group_id) VALUES($1,$2,$3)', [actor.id, target.id, groupId]);
+      res.json({ token, user: { ...publicUser(target), viewAs: { by: actor.id, name: actor.fullName || actor.username } } });
     } catch (error) { next(error); }
   });
   app.post('/api/platform/auth/logout', requireService, async (req, res, next) => {

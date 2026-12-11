@@ -2164,6 +2164,23 @@ test("phone + passcode signup/login, 90-day sessions, lockout, admin student mod
   const { passcode: fresh } = await reset.json();
   assert.equal((await post("/api/platform/auth/phone/login", { phone, passcode: fresh })).status, 200);
   assert.equal(admin.rowCount, 1);
+  // Admin: o'quvchi nomidan ko'rish — faqat o'qish, 2 soat, jurnalga yoziladi.
+  const va = await post("/api/platform/auth/view-as", { userId: r.user.id }, { "x-platform-session": adminLogin.token });
+  assert.equal(va.status, 200);
+  const v = await va.json();
+  assert.equal(v.user.id, r.user.id);
+  assert.equal(v.user.viewAs.name, "Admin");
+  const vme = await (await fetch(base + "/api/platform/me", { headers: { ...headers, "x-platform-session": v.token } })).json();
+  assert.equal(vme.user.id, r.user.id);
+  assert.ok(vme.user.viewAs, "ko'rish rejimi belgisi");
+  const vs = await pool.query("SELECT expires_at,viewed_by FROM platform_sessions WHERE token_hash=encode(sha256($1::bytea),'hex') OR viewed_by IS NOT NULL", [v.token]);
+  assert.ok(vs.rows.some((x: any) => x.viewed_by === admin.rows[0].id && new Date(x.expires_at).getTime() < Date.now() + 3 * 3600e3));
+  assert.equal((await post("/api/platform/auth/phone/change", { current: "x", next: "yyyy" }, { "x-platform-session": v.token })).status, 403, "ko'rish rejimida hech narsa o'zgartirilmaydi");
+  assert.equal((await post("/api/platform/auth/view-as", { userId: admin.rows[0].id }, { "x-platform-session": adminLogin.token })).status, 400);
+  assert.equal((await post("/api/platform/auth/view-as", { userId: admin.rows[0].id }, { "x-platform-session": sm1.token })).status, 403, "o'quvchi boshqa hisobni ocha olmaydi");
+  assert.equal((await pool.query("SELECT count(*)::int n FROM platform_view_log WHERE admin_id=$1 AND user_id=$2", [admin.rows[0].id, r.user.id])).rows[0].n, 1);
+  // logout ishlaydi
+  assert.equal((await post("/api/platform/auth/logout", {}, { "x-platform-session": v.token })).status, 200);
 });
 test("class enrollment: offer agreement, minors, preapproved phones, bulk approve, agreement copies", async () => {
   const { hashPassword } = await import("../server/auth");

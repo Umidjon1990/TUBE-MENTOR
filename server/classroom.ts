@@ -969,7 +969,8 @@ export function registerClassroom(app: Express) {
     const board = await leaderboard(id, group.demo_of ? uid : undefined);
     const keys = await courseSections(id);
     const mine = board.find((r: any) => r.user_id === uid) || null;
-    const all = teacher || group.leaderboard_mode === "all";
+    // O'quvchiga guruhdagi o'quvchilar soni ko'rsatilmaydi: faqat top 10 va o'z o'rni (umumiy son yo'q).
+    const all = teacher;
     const row = (r: any, points: number, rank: number) => ({ rank, userId: r.user_id, name: r.name, points, done: r.done, penalties: r.penalties, me: r.user_id === uid });
     // Har bo'lim bo'yicha alohida reyting (o'z o'rni doim ko'rinadi, ro'yxat top 10 yoki hammasi — guruh sozlamasiga ko'ra).
     const sectionBoards = keys.map((k) => {
@@ -992,7 +993,7 @@ export function registerClassroom(app: Express) {
     ).rows;
     return {
       me,
-      total: board.length,
+      total: teacher ? board.length : null,
       leaderboard: visible.map((r: any) => row(r, r.points, r.rank)),
       sections: sectionBoards,
       lessons,

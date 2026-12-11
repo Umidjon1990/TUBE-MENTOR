@@ -12,7 +12,7 @@ import { classStore } from "./class-storage";
 
 type Update = {
   update_id: number;
-  message?: { message_id: number; text?: string; reply_to_message?: { message_id: number } };
+  message?: { message_id: number; text?: string; caption?: string; reply_to_message?: { message_id: number }; [k: string]: any };
   callback_query?: { id: string; data?: string; message?: { message_id: number } };
 };
 type Staff = { id: string; role: string; full_name: string; owner: boolean };
@@ -111,8 +111,8 @@ async function menuMarkup(st: Staff) {
   const c = await counts(st);
   const n = (k: number) => (k ? ` (${k})` : "");
   const rows = st.owner
-    ? [[`💳 To‘lovlar${n(c.pay)}`, `🆕 Arizalar${n(c.join)}`], [`🎤 Og‘zaki vazifalar${n(c.oral)}`, "ℹ️ Yordam"]]
-    : [[`🎤 Og‘zaki vazifalar${n(c.oral)}`, "ℹ️ Yordam"]];
+    ? [[`💳 To‘lovlar${n(c.pay)}`, `🆕 Arizalar${n(c.join)}`], [`🎤 Og‘zaki vazifalar${n(c.oral)}`, "📢 Yangilik"], ["ℹ️ Yordam"]]
+    : [[`🎤 Og‘zaki vazifalar${n(c.oral)}`, "📢 Yangilik"], ["ℹ️ Yordam"]];
   return { keyboard: rows.map((r) => r.map((text) => ({ text }))), resize_keyboard: true, is_persistent: true };
 }
 
@@ -341,6 +341,7 @@ const HELP = (st: Staff) =>
       ? ["💳 To‘lovlar — tasdiq kutayotgan cheklar rasmi bilan. «✅ Tasdiqlash» yoki «❌ Rad etish» (sababini so‘raydi).", "🆕 Arizalar — sinov havolasidan guruhga qo‘shilish arizalari."]
       : []),
     "🎤 Og‘zaki vazifalar — video yoki audio bilan. «✅ … bilan tasdiqlash», «✏️ Boshqa baho» (raqam yozasiz) yoki «↩️ Qaytarish» (sababini yozasiz).",
+    "📢 Yangilik — o‘quvchilarga e’lon: matn, video, dumaloq video, ovozli xabar, audio yoki rasm yuboring (izoh bilan ham bo‘ladi), keyin guruhlarni belgilab «📤 Yuborish»ni bosing. Sinfxonaning «Yangiliklar» bo‘limida chiqadi.",
     "Sabab yoki baho so‘ralganda bot xabariga «Reply» qilib yozing.",
     "Qaror qilingan kartochka «✅ … — kim» deb yangilanadi, uni qayta bosib bo‘lmaydi.",
     "🌐 «Saytda ochish» tugmasi sizni Ustoz xonasiga o‘zi kiritadi (havola 24 soat amal qiladi).",
@@ -352,6 +353,138 @@ export async function sendMenuIfStaff(telegramId: string, chatId: string) {
   if (st) await say(chatId, "Sinfxona boshqaruvi: pastdagi tugmalardan foydalaning. «ℹ️ Yordam» — qisqa yo‘riqnoma.", { reply_markup: await menuMarkup(st) });
 }
 
+
+/* ---------- 📢 Yangilik: Telegram'dan sinfxona «Yangiliklar» bo'limiga ---------- */
+const TG_LIMIT = 20 * 1024 * 1024; // Bot API yuklab olish chegarasi
+
+/** Xabardan yangilik qoralamasi: fayl turi, id, izoh. */
+function draftOf(msg: any) {
+  if (!msg) return null;
+  const caption = (msg.caption || "").trim();
+  if (msg.video_note) return { kind: "round", fileId: msg.video_note.file_id, mime: "video/mp4", duration: msg.video_note.duration, size: msg.video_note.file_size, body: caption };
+  if (msg.video) return { kind: "video", fileId: msg.video.file_id, mime: msg.video.mime_type || "video/mp4", duration: msg.video.duration, size: msg.video.file_size, body: caption };
+  if (msg.voice) return { kind: "voice", fileId: msg.voice.file_id, mime: msg.voice.mime_type || "audio/ogg", duration: msg.voice.duration, size: msg.voice.file_size, body: caption };
+  if (msg.audio) return { kind: "audio", fileId: msg.audio.file_id, mime: msg.audio.mime_type || "audio/mpeg", duration: msg.audio.duration, size: msg.audio.file_size, body: caption, title: msg.audio.title || null };
+  if (Array.isArray(msg.photo) && msg.photo.length) {
+    const p = msg.photo[msg.photo.length - 1];
+    return { kind: "image", fileId: p.file_id, mime: "image/jpeg", size: p.file_size, body: caption };
+  }
+  if (msg.document && /^(video|audio|image)\//.test(msg.document.mime_type || "")) {
+    const m = msg.document.mime_type;
+    return { kind: m.startsWith("video/") ? "video" : m.startsWith("audio/") ? "audio" : "image", fileId: msg.document.file_id, mime: m, size: msg.document.file_size, body: caption };
+  }
+  return null;
+}
+
+async function newsKeyboard(st: Staff, draftId: number, selected: string[]) {
+  const { myGroups } = await import("./classroom-staff");
+  const groups = await myGroups(st.id);
+  const rows = groups.map((g, i) => [{ text: `${selected.includes(g.id) ? "✅" : "⬜️"} ${g.name}`.slice(0, 60), callback_data: `nw:t:${draftId}:${i}` }]);
+  rows.push([
+    { text: selected.length === groups.length ? "↩️ Hammasini olib tashlash" : "☑️ Hammasi", callback_data: `nw:a:${draftId}` },
+  ]);
+  rows.push([
+    { text: `📤 Yuborish${selected.length ? ` (${selected.length})` : ""}`, callback_data: `nw:s:${draftId}` },
+    { text: "❌ Bekor", callback_data: `nw:x:${draftId}` },
+  ]);
+  return { groups, markup: { inline_keyboard: rows } };
+}
+
+async function offerNews(st: Staff, chatId: string, d: any) {
+  await pool.query("DELETE FROM cls_news_drafts WHERE chat_id=$1 AND (created_at < now() - interval '1 day' OR payload->>'waiting'='true')", [chatId]);
+  if (d.size && d.size > TG_LIMIT) {
+    await say(chatId, "⚠️ Telegram bot 20 MB dan katta faylni yuklab ololmaydi. Videoni qisqaroq/siqilgan holda yuboring yoki O‘qituvchi xonasidagi «Yangiliklar» bo‘limidan yuklang.");
+    return;
+  }
+  const id = (await pool.query("INSERT INTO cls_news_drafts(chat_id,user_id,payload) VALUES($1,$2,$3) RETURNING id", [chatId, st.id, JSON.stringify({ ...d, selected: [] })])).rows[0].id;
+  const label = { round: "🎥 Dumaloq video", video: "🎬 Video", voice: "🎙 Ovozli xabar", audio: "🎧 Audio", image: "🖼 Rasm", text: "📝 Matn" }[d.kind as string] || "📝";
+  const { markup } = await newsKeyboard(st, Number(id), []);
+  await say(chatId, `📢 Yangilik: ${label}${d.body ? `\n«${String(d.body).slice(0, 300)}»` : ""}\n\nQaysi guruh(lar)ga yuboray? Belgilang va «📤 Yuborish»ni bosing.`, { reply_markup: markup });
+}
+
+async function handleNews(update: Update, st: Staff, chatId: string): Promise<boolean> {
+  const data = update.callback_query?.data || "";
+  const m = /^nw:(t|a|s|x):(\d+)(?::(\d+))?$/.exec(data);
+  if (m) {
+    await botApi("answerCallbackQuery", { callback_query_id: update.callback_query!.id }).catch(() => undefined);
+    const draft = (await pool.query("SELECT * FROM cls_news_drafts WHERE id=$1 AND chat_id=$2 AND user_id=$3", [m[2], chatId, st.id])).rows[0];
+    const msgId = update.callback_query?.message?.message_id;
+    const edit = (text: string) => botApi("editMessageText", { chat_id: chatId, message_id: msgId, text }).catch(() => undefined);
+    if (!draft) {
+      await edit("⚠️ Bu yangilik qoralamasi topilmadi (yuborilgan yoki eskirgan).");
+      return true;
+    }
+    const p = draft.payload;
+    if (m[1] === "x") {
+      await pool.query("DELETE FROM cls_news_drafts WHERE id=$1", [draft.id]);
+      await edit("❌ Yangilik bekor qilindi.");
+      return true;
+    }
+    const { groups } = await newsKeyboard(st, Number(draft.id), p.selected);
+    if (m[1] === "t" || m[1] === "a") {
+      let sel: string[] = p.selected || [];
+      if (m[1] === "a") sel = sel.length === groups.length ? [] : groups.map((g) => g.id);
+      else {
+        const g = groups[Number(m[3])];
+        if (g) sel = sel.includes(g.id) ? sel.filter((x) => x !== g.id) : [...sel, g.id];
+      }
+      await pool.query("UPDATE cls_news_drafts SET payload = payload || $2::jsonb WHERE id=$1", [draft.id, JSON.stringify({ selected: sel })]);
+      const { markup } = await newsKeyboard(st, Number(draft.id), sel);
+      await botApi("editMessageReplyMarkup", { chat_id: chatId, message_id: msgId, reply_markup: markup }).catch(() => undefined);
+      return true;
+    }
+    // Yuborish
+    const sel: string[] = (p.selected || []).filter((id: string) => groups.some((g) => g.id === id));
+    if (!sel.length) {
+      await say(chatId, "⚠️ Avval kamida bitta guruhni belgilang.");
+      return true;
+    }
+    await pool.query("DELETE FROM cls_news_drafts WHERE id=$1", [draft.id]);
+    await edit("⏳ Yuborilmoqda…");
+    try {
+      const { botFile } = await import("./payment-bot");
+      const { publishNews } = await import("./classroom-news");
+      const media = p.fileId ? { data: await botFile(p.fileId), mime: p.mime, duration: p.duration ?? null } : null;
+      await publishNews(st.id, sel, { title: p.title || null, body: p.body || "", kind: p.kind, media, source: "telegram" });
+      const names = groups.filter((g) => sel.includes(g.id)).map((g) => g.name).join(", ");
+      await edit(`✅ Yangilik yuborildi: ${names}. O‘quvchilar sinfxonaning «Yangiliklar» bo‘limida ko‘radi.`);
+    } catch (e: any) {
+      await edit(`⚠️ Yuborilmadi: ${e?.message || "xatolik"}`);
+    }
+    return true;
+  }
+  const msg: any = update.message;
+  const text = (msg?.text || "").trim();
+  if (/^📢/.test(text)) {
+    await pool.query("DELETE FROM cls_news_drafts WHERE chat_id=$1 AND payload->>'waiting'='true'", [chatId]);
+    await pool.query("INSERT INTO cls_news_drafts(chat_id,user_id,payload) VALUES($1,$2,$3)", [chatId, st.id, JSON.stringify({ waiting: true })]);
+    await say(chatId, "📢 Yangilikni yuboring: matn, video, dumaloq video, ovozli xabar, audio yoki rasm (izoh bilan ham bo‘ladi). Keyin guruhlarni tanlaysiz.\n\nBekor qilish: /bekor");
+    return true;
+  }
+  if (/^\/bekor$/i.test(text)) {
+    const n = (await pool.query("DELETE FROM cls_news_drafts WHERE chat_id=$1 AND payload->>'waiting'='true'", [chatId])).rowCount;
+    if (n) {
+      await say(chatId, "Bekor qilindi.", { reply_markup: await menuMarkup(st) });
+      return true;
+    }
+    return false;
+  }
+  const d = draftOf(msg);
+  if (d) {
+    await offerNews(st, chatId, d);
+    return true;
+  }
+  // «📢 Yangilik» bosilgandan keyin yozilgan oddiy matn.
+  if (text && !text.startsWith("/") && !msg?.reply_to_message) {
+    const waiting = (await pool.query("SELECT id FROM cls_news_drafts WHERE chat_id=$1 AND user_id=$2 AND payload->>'waiting'='true' AND created_at > now() - interval '30 minutes'", [chatId, st.id])).rows[0];
+    if (waiting) {
+      await offerNews(st, chatId, { kind: "text", body: text });
+      return true;
+    }
+  }
+  return false;
+}
+
 /* ---------- Kirish nuqtasi ---------- */
 
 /** Bot yangilanishini sinfxona xodimi sifatida ishlash. true — ishlandi. */
@@ -361,8 +494,12 @@ export async function handleStaffUpdate(update: Update, telegramId: string, chat
   const replyTo = update.message?.reply_to_message?.message_id;
   const cb = /^(cp|jr|or):(ok|no|sc|rt|dc):([0-9a-f-]{1,36})$/i.exec(data);
   const menu = /^(\/menu|\/start|menyu)$/i.test(text) || /^(💳|🆕|🎤|ℹ️)/.test(text);
-  if (!cb && !menu && !(replyTo && text)) return false;
+  const msg: any = update.message;
+  const newsish = /^nw:/.test(data) || /^📢/.test(text) || /^\/bekor$/i.test(text) || !!draftOf(msg) || (!!text && !text.startsWith("/") && !replyTo);
+  if (!cb && !menu && !(replyTo && text) && !newsish) return false;
   const st = await staffOf(telegramId, chatId);
+  if (st && newsish && !cb && (await handleNews(update, st, chatId))) return true;
+  if (!cb && !menu && !(replyTo && text)) return false;
   if (!st) {
     if (cb) await botApi("answerCallbackQuery", { callback_query_id: update.callback_query!.id, text: "Ruxsat yo‘q" }).catch(() => undefined);
     return false;

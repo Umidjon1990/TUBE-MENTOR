@@ -156,7 +156,7 @@ export function registerClassStaff(app: Express) {
         [ids],
       )
     ).rows;
-    const waitingReview = (await pool.query("SELECT count(*)::int AS n FROM cls_submissions WHERE group_id = ANY($1::uuid[]) AND status='submitted'", [ids])).rows[0].n;
+    const waitingReview = (await pool.query("SELECT count(*)::int AS n FROM cls_submissions s WHERE s.group_id = ANY($1::uuid[]) AND s.status='submitted' AND EXISTS(SELECT 1 FROM cls_members am WHERE am.group_id=s.group_id AND am.user_id=s.user_id AND am.status='active')", [ids])).rows[0].n;
     const unread = (
       await pool.query(
         `SELECT count(*)::int AS n FROM cls_messages m
@@ -271,8 +271,10 @@ export function registerClassStaff(app: Express) {
       for (const r of rows) {
         const last = (await pool.query(`${SMSG} WHERE m.id=$1`, [r.last_id])).rows[0];
         const person = (
-          await pool.query("SELECT COALESCE(NULLIF(m.display_name,''),u.full_name) AS name, m.phone FROM users u LEFT JOIN cls_members m ON m.group_id=$1 AND m.user_id=u.id WHERE u.id=$2", [r.group_id, r.other])
+          await pool.query("SELECT COALESCE(NULLIF(m.display_name,''),u.full_name) AS name, m.phone, m.status FROM users u LEFT JOIN cls_members m ON m.group_id=$1 AND m.user_id=u.id WHERE u.id=$2", [r.group_id, r.other])
         ).rows[0];
+        // Arxivlangan o'quvchi yozishmasi ro'yxatda ko'rinmaydi.
+        if (person?.status === "removed") continue;
         const viaName = r.via === me ? null : (await pool.query("SELECT full_name FROM users WHERE id=$1", [r.via])).rows[0]?.full_name || "o‘qituvchi";
         threads.push({
           type: "dm", groupId: r.group_id, groupName: names.get(r.group_id), userId: r.other, title: person?.name || "—", phone: person?.phone || null,
@@ -552,7 +554,7 @@ export function registerClassStaff(app: Express) {
                 t.id AS task_id, t.title, t.text_ar, t.prompt_ar, t.mode, t.max_score, t.pass_percent, l.id AS lesson_id, l.title AS lesson_title, l.position AS lesson_position
            FROM cls_submissions s JOIN cls_tasks t ON t.id=s.task_id JOIN cls_lessons l ON l.id=t.lesson_id JOIN cls_groups g ON g.id=s.group_id
            JOIN users u ON u.id=s.user_id LEFT JOIN cls_members m ON m.group_id=s.group_id AND m.user_id=s.user_id
-          WHERE s.group_id = ANY($1::uuid[]) AND s.status=$2
+          WHERE s.group_id = ANY($1::uuid[]) AND s.status=$2 AND EXISTS(SELECT 1 FROM cls_members am WHERE am.group_id=s.group_id AND am.user_id=s.user_id AND am.status='active')
           ORDER BY ${status === "submitted" ? "g.name, l.position, t.created_at, name" : "COALESCE(s.graded_at,s.created_at) DESC"} LIMIT 400`,
         [ids, status],
       )
@@ -561,7 +563,7 @@ export function registerClassStaff(app: Express) {
       await pool.query(
         `SELECT count(*) FILTER (WHERE s.status='submitted')::int AS pending,
                 count(*) FILTER (WHERE s.status='submitted' AND s.flagged)::int AS flagged
-           FROM cls_submissions s WHERE s.group_id = ANY($1::uuid[])`,
+           FROM cls_submissions s WHERE s.group_id = ANY($1::uuid[]) AND EXISTS(SELECT 1 FROM cls_members am WHERE am.group_id=s.group_id AND am.user_id=s.user_id AND am.status='active')`,
         [ids],
       )
     ).rows[0];

@@ -45,6 +45,7 @@ import { registerClassBilling } from "./classroom-billing";
 import { registerClassProfile } from "./classroom-profile";
 import { registerClassroomFlow } from "./classroom-flow";
 import { registerAssistReview } from "./classroom-assist";
+import { registerClassNews } from "./classroom-news";
 import { registerClassroomA1 } from "./classroom-a1";
 import { registerClassVideo } from "./classroom-video";
 import { registerClassChat } from "./classroom-chat";
@@ -102,6 +103,7 @@ export async function createApplication(
   app.use(/^\/api\/platform\/class\/groups\/[^/]+\/tasks\/[^/]+\/submit$/, express.json({ limit: "60mb" }));
   // Chatga ovoz, rasm yoki PDF (base64, 10 MB gacha).
   app.use(/^\/api\/platform\/class\/groups\/[^/]+\/chat$/, express.json({ limit: "15mb" }));
+  app.use("/api/platform/class/staff/news", express.json({ limit: "64mb" }));
   // O'qituvchi videosi (xom mp4, sayt serveridan xizmat kaliti bilan).
   app.use(/^\/api\/platform\/class\/service\/video-file\/[^/]+$/, express.raw({ type: "*/*", limit: "120mb" }));
   app.use(express.json({ limit: "10mb" }));
@@ -182,6 +184,7 @@ export async function createApplication(
   registerClassroomEnroll(app);
   registerClassroomFlow(app);
   registerAssistReview(app);
+  registerClassNews(app);
   registerClassroomA1(app);
   registerClassVideo(app);
   registerClassroom(app);

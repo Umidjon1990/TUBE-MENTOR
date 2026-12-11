@@ -749,6 +749,60 @@ export function registerClassroomFlow(app: Express) {
     return { name: m.name, lessons };
   }));
 
+  /** O'quvchining batafsil natijalari: har dars bo'yicha har topshiriq bali, bajarilmaganlari (havola bilan) va jarima ballari sababi bilan. */
+  app.get(P + "/groups/:id/results/detail", requireAuth, route(async (req) => {
+    const id = uuid.parse(req.params.id), uid = userOf(req);
+    await membership(id, uid);
+    const flow = await lessonFlow(id, uid, false);
+    const lessons = [];
+    let todo = 0;
+    for (const l of flow as any[]) {
+      if (!l.unlocked) continue;
+      const chain = await lessonChain(id, l.id, uid);
+      const steps = l.steps as any[];
+      const live = steps.find((x) => x.key === "live"), watch = steps.find((x) => x.key === "watch"), main = steps.find((x) => x.key === "main");
+      const items = chain.map((c) => {
+        const state = c.done ? (c.passed || c.kind === "task" ? "done" : "low") : c.open ? "todo" : "locked";
+        if (state === "todo") todo++;
+        return {
+          key: c.key, kind: c.kind, title: c.title, best: c.best, pass: c.pass, attempts: c.counted, max: c.max, state,
+          // Qayerdan o'tadi: tezkor va asosiy test — o'z sahifasi; qolganlari dars sahifasida.
+          to: c.kind === "quick" ? `tezkor/${l.id}` : c.kind === "main" ? `test/${l.id}` : `dars/${l.id}`,
+        };
+      });
+      const scored = items.filter((i) => i.best !== null && i.best !== undefined);
+      lessons.push({
+        id: l.id, position: l.position, title: l.title, kind: l.kind,
+        live: live ? { state: live.state, mark: live.mark || null } : null,
+        watch: watch ? { state: watch.state, percent: watch.percent ?? null, video: !!watch.video, skipped: !!watch.skipped } : null,
+        due: main?.dueAt || null, overdue: steps.some((x) => x.state === "overdue"),
+        average: scored.length ? Math.round(scored.reduce((n, i) => n + Number(i.best), 0) / scored.length) : null,
+        done: items.filter((i) => i.state === "done" || i.state === "low").length, total: items.length,
+        items,
+      });
+    }
+    const pen = (await pool.query(
+      "SELECT id, points, kind, ref, note, cancelled, created_at FROM cls_penalties WHERE group_id=$1 AND user_id=$2 ORDER BY created_at DESC LIMIT 200",
+      [id, uid],
+    )).rows;
+    const byId = new Map((flow as any[]).map((l) => [l.id, l]));
+    const sessions = new Map<string, string>(
+      (await pool.query("SELECT id::text, lesson_id FROM cls_live_sessions WHERE group_id=$1 AND lesson_id IS NOT NULL", [(await videoSourceOf(id)) || id])).rows.map((r: any) => [r.id, r.lesson_id]),
+    );
+    const penalties = pen.map((p: any) => {
+      const u = String(p.ref || "").match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i)?.[0];
+      const l = u ? byId.get(u) || byId.get(sessions.get(u) || "") : null;
+      return { id: Number(p.id), points: p.points, reason: PREVIEW[p.kind] || p.kind, note: p.note || null, cancelled: p.cancelled, at: p.created_at, lesson: l ? { id: l.id, position: l.position, title: l.title } : null };
+    });
+    return {
+      lessons: lessons.reverse(),
+      todo,
+      penalties,
+      penaltyTotal: penalties.filter((p) => !p.cancelled).reduce((n, p) => n + p.points, 0),
+      monthPoints: await monthPoints(id, uid),
+    };
+  }));
+
   // O'qituvchi hisoboti: tanlangan dars bo'yicha har o'quvchi — davomat, tezkor, asosiy test, qismlar, vazifalar, jarima; umumiy reyting.
   app.get(P + "/admin/groups/:id/report", requireStaff, route(async (req) => {
     const id = uuid.parse(req.params.id);

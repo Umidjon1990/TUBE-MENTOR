@@ -1889,6 +1889,10 @@ test("classroom live: chat permissions, Zoom join and recording import, recitati
     await call(`/admin/groups/${group.id}/schedule`, { items: [{ lessonId: lesson.id, opensAt: new Date(Date.now() - 60000).toISOString(), dueAt: null }, { lessonId: vl.id, opensAt: new Date(Date.now() - 3600e3).toISOString(), dueAt: null }] }, T.h, "PUT");
     const l2 = await (await get(`/groups/${group.id}/live`, P.h)).json();
     assert.deepEqual(l2.videoLessons.map((x: any) => [x.lessonId, x.title]), [[vl.id, "4-dars. Video"]]);
+    // jonli dars o'rnidagi tayyor video dars — sanasi kelganda ochiq, oldingi dars testidan o'tish shart emas
+    const ls = await (await get(`/groups/${group.id}/lessons`, P.h)).json();
+    const v4 = (ls.lessons || ls).find((x: any) => x.id === vl.id);
+    assert.equal(v4.unlocked, true, JSON.stringify(v4));
     await pool.query("UPDATE cls_lessons SET source_key=NULL WHERE id=$1", [lesson.id]);
   }
   /* eslatmalar: 1 soat, 30 va 15 daqiqa oldin — har biri bir marta */

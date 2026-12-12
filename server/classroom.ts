@@ -250,6 +250,7 @@ export async function lessonStates(groupId: string, userId: string, teacher = fa
               COALESCE(jsonb_array_length(q.questions),0)::int AS question_count, q.max_attempts,
               gl.opens_at, gl.due_at,
               (SELECT count(*)::int FROM cls_tasks t WHERE t.lesson_id=l.id) AS task_count,
+              EXISTS(SELECT 1 FROM cls_video_files vf WHERE vf.source_key=l.source_key) AS has_video,
               ls.status AS live_status, ls.starts_at AS live_at, ls.recording_ready
          FROM cls_groups g JOIN cls_lessons l ON l.course_id=g.course_id
          LEFT JOIN LATERAL (SELECT CASE WHEN s.finalized_at IS NOT NULL THEN 'ended' ELSE s.status END AS status, s.starts_at, (s.recording_state='ready') AS recording_ready FROM cls_live_sessions s
@@ -289,10 +290,11 @@ export async function lessonStates(groupId: string, userId: string, teacher = fa
       if (reason === "open" && !previousPassed) reason = "previous";
     } else if (!teacher && !manual.has(l.id)) {
       // Jonli darsi bor dars: Zoom'da dars boshlangandan keyin ochiladi (oldingi darsdan o'tish shart emas).
+      // Jonli dars o'rniga qo'yilgan tayyor video dars ham xuddi shunday — sanasi kelganda ochiladi.
       if (l.live_status) reason = l.live_status === "live" || l.live_status === "ended" ? "open" : "live";
       else if (!l.opens_at) reason = "unscheduled";
       else if (new Date(l.opens_at) > now) reason = "date";
-      else if (!previousPassed) reason = "previous";
+      else if (!previousPassed && !(l as any).has_video) reason = "previous";
     }
     const unlocked = reason === "open";
     previousPassed = videoDone ? unlocked && videoDone.has(l.id) : unlocked && passed;

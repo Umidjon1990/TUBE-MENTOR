@@ -276,7 +276,9 @@ export async function submitRecitation(input: { groupId: string; taskId: string;
   if (!input.audio.length || input.audio.length > MAX_AUDIO) fail(413, "Audio hajmi juda katta");
   // Sarlavhasi tanilmaydigan formatlar (AAC/3GPP/AMR — ba'zi eski telefonlar) brauzer aytgan turi bilan qabul qilinadi.
   const mime = (await sniffMime(input.audio, input.mime)) || (/^audio\/(aac|3gpp|amr|x-m4a)\b/i.test(input.mime) ? input.mime.split(";")[0].toLowerCase() : null) || fail(415, "Audio formati tanilmadi");
-  if (input.seconds > task.max_seconds + 10) fail(400, `Yozuv ${task.max_seconds} soniyadan oshmasin`);
+  // Telefon yozuvni o'zi to'xtatadi (eng ko'pi max_seconds); bir oz ortiqcha o'lchov (video faylni tayyorlash vaqti) — xato emas.
+  if (input.seconds > task.max_seconds * 1.5 + 20) fail(400, `Yozuv ${task.max_seconds} soniyadan oshmasin`);
+  input.seconds = Math.min(input.seconds, task.max_seconds);
   if (task.min_seconds && input.seconds < task.min_seconds - 2) fail(400, `Kamida ${task.min_seconds} soniya gapiring`);
   // Universal qabul: telefonda yuz nazorati ishlamasa ham (model/GPU xatosi), kamera yoqilgan bo'lsa — qabul; video yozilmagan
   // yoki tanilmagan bo'lsa — ovozning o'zi qabul qilinadi (o'qituvchi tinglab baholaydi). Faqat kamera umuman yoqilmagani rad etiladi.
@@ -449,7 +451,7 @@ export function registerClassTasks(app: Express) {
 
   /* ---------- O'quvchi: topshirish (faqat sayt) ---------- */
   app.post(P + "/groups/:id/tasks/:taskId/submit", requireAuth, route(async (req) => {
-    const b = z
+    const b0 = z
       .object({
         audio: z.string().min(100).max(11_000_000),
         mime: z.string().max(100),
@@ -459,9 +461,16 @@ export function registerClassTasks(app: Express) {
         video: z.string().max(56_000_000).nullable().optional(),
         sampled: z.object({ total: z.number().min(0).max(400), clips: z.array(z.tuple([z.number().min(0).max(400), z.number().min(0).max(400)])).max(4) }).nullable().optional(),
       })
-      .parse(req.body);
+      .safeParse(req.body);
+    if (!b0.success) {
+      // Nima uchun qabul qilinmagani logda ko'rinsin (o'quvchi «yuborilmadi» deganda tez topish uchun).
+      console.warn("[task-submit] 400 schema", req.params.taskId, b0.error.issues.slice(0, 3).map((i) => `${i.path.join(".")}: ${i.message}`).join("; "));
+      fail(400, "Yozuvni yuborib bo‘lmadi: ma’lumot noto‘g‘ri. Qayta yozib ko‘ring");
+    }
+    const b = b0.data!;
     const snapshots: Buffer[] = []; // eski mijozlar yuborsa ham saqlanmaydi
-    return submitRecitation({
+    try {
+      return await submitRecitation({
       groupId: uuid.parse(req.params.id),
       taskId: uuid.parse(req.params.taskId),
       userId: userOf(req),
@@ -472,7 +481,11 @@ export function registerClassTasks(app: Express) {
       snapshots,
       video: b.video ? Buffer.from(b.video, "base64") : null,
       sampled: b.sampled ?? null,
-    });
+      });
+    } catch (e: any) {
+      if (e instanceof ClassError && e.status < 500) console.warn(`[task-submit] ${e.status} ${req.params.taskId}: ${e.message}`);
+      throw e;
+    }
   }));
   /** Faylni Range (206) qo'llab-quvvatlagan holda yuborish: brauzer audio/videoni bo'laklab yuklaydi va istalgan joyga o'tadi. */
   const sendRange = (req: Request, res: any, data: Buffer) => {

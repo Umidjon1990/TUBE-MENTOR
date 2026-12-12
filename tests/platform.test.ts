@@ -3092,6 +3092,11 @@ test("B1: matnli qism, bo'limlar, iboralar vaqti, erkin gapirish videosi va B1 s
   const fb = { finalPercent: (await pool.query("SELECT final_percent FROM cls_submissions WHERE id=$1", [fb0.id])).rows[0].final_percent };
   assert.equal(fb.finalPercent, speakFallback("من وجهة نظري التعلم التطبيقي افضل على سبيل المثال اكتب كل يوم"));
   assert.ok(speakFallback("hello world") === 0);
+  // Telefon video faylni tayyorlaguncha o'tgan vaqt qo'shilib, uzunlik biroz ortiq kelsa — rad etilmaydi, eng ko'p qiymatga keltiriladi.
+  await pool.query("UPDATE cls_submissions SET status='returned' WHERE id=$1", [fb0.id]);
+  const over = await submit(task.max_seconds + 15);
+  assert.equal(over.status, 200, await over.clone().text());
+  assert.equal((await pool.query("SELECT audio_seconds FROM cls_submissions WHERE id=$1", [(await over.json()).id])).rows[0].audio_seconds, task.max_seconds);
   setTranscriber(undefined); setSpeakJudge(undefined);
 });
 

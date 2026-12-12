@@ -376,12 +376,13 @@ function draftOf(msg: any) {
   return null;
 }
 
-async function newsKeyboard(st: Staff, draftId: number, selected: string[]) {
+async function newsKeyboard(st: Staff, draftId: number, selected: string[], important = false) {
   const { myGroups } = await import("./classroom-staff");
   const groups = await myGroups(st.id);
   const rows = groups.map((g, i) => [{ text: `${selected.includes(g.id) ? "✅" : "⬜️"} ${g.name}`.slice(0, 60), callback_data: `nw:t:${draftId}:${i}` }]);
   rows.push([
     { text: selected.length === groups.length ? "↩️ Hammasini olib tashlash" : "☑️ Hammasi", callback_data: `nw:a:${draftId}` },
+    { text: important ? "❗️ Muhim ✅" : "❗️ Muhim", callback_data: `nw:i:${draftId}` },
   ]);
   rows.push([
     { text: `📤 Yuborish${selected.length ? ` (${selected.length})` : ""}`, callback_data: `nw:s:${draftId}` },
@@ -404,7 +405,7 @@ async function offerNews(st: Staff, chatId: string, d: any) {
 
 async function handleNews(update: Update, st: Staff, chatId: string): Promise<boolean> {
   const data = update.callback_query?.data || "";
-  const m = /^nw:(t|a|s|x):(\d+)(?::(\d+))?$/.exec(data);
+  const m = /^nw:(t|a|s|x|i):(\d+)(?::(\d+))?$/.exec(data);
   if (m) {
     await botApi("answerCallbackQuery", { callback_query_id: update.callback_query!.id }).catch(() => undefined);
     const draft = (await pool.query("SELECT * FROM cls_news_drafts WHERE id=$1 AND chat_id=$2 AND user_id=$3", [m[2], chatId, st.id])).rows[0];
@@ -421,6 +422,14 @@ async function handleNews(update: Update, st: Staff, chatId: string): Promise<bo
       return true;
     }
     const { groups } = await newsKeyboard(st, Number(draft.id), p.selected);
+    if (m[1] === "i") {
+      // «Muhim»: kechasi ham darhol, Telegram'ga ham boradi; o'quvchi ekranida alohida belgilanadi.
+      const imp = !p.important;
+      await pool.query("UPDATE cls_news_drafts SET payload = payload || $2::jsonb WHERE id=$1", [draft.id, JSON.stringify({ important: imp })]);
+      const { markup } = await newsKeyboard(st, Number(draft.id), p.selected || [], imp);
+      await botApi("editMessageReplyMarkup", { chat_id: chatId, message_id: msgId, reply_markup: markup }).catch(() => undefined);
+      return true;
+    }
     if (m[1] === "t" || m[1] === "a") {
       let sel: string[] = p.selected || [];
       if (m[1] === "a") sel = sel.length === groups.length ? [] : groups.map((g) => g.id);
@@ -429,7 +438,7 @@ async function handleNews(update: Update, st: Staff, chatId: string): Promise<bo
         if (g) sel = sel.includes(g.id) ? sel.filter((x) => x !== g.id) : [...sel, g.id];
       }
       await pool.query("UPDATE cls_news_drafts SET payload = payload || $2::jsonb WHERE id=$1", [draft.id, JSON.stringify({ selected: sel })]);
-      const { markup } = await newsKeyboard(st, Number(draft.id), sel);
+      const { markup } = await newsKeyboard(st, Number(draft.id), sel, !!p.important);
       await botApi("editMessageReplyMarkup", { chat_id: chatId, message_id: msgId, reply_markup: markup }).catch(() => undefined);
       return true;
     }
@@ -445,7 +454,7 @@ async function handleNews(update: Update, st: Staff, chatId: string): Promise<bo
       const { botFile } = await import("./payment-bot");
       const { publishNews } = await import("./classroom-news");
       const media = p.fileId ? { data: await botFile(p.fileId), mime: p.mime, duration: p.duration ?? null } : null;
-      await publishNews(st.id, sel, { title: p.title || null, body: p.body || "", kind: p.kind, media, source: "telegram" });
+      await publishNews(st.id, sel, { title: p.title || null, body: p.body || "", kind: p.kind, media, important: !!p.important, source: "telegram" });
       const names = groups.filter((g) => sel.includes(g.id)).map((g) => g.name).join(", ");
       await edit(`✅ Yangilik yuborildi: ${names}. O‘quvchilar sinfxonaning «Yangiliklar» bo‘limida ko‘radi.`);
     } catch (e: any) {

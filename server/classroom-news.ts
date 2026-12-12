@@ -7,7 +7,7 @@ import { z } from "zod";
 import { pool } from "./db";
 import { requireAuth } from "./auth";
 import { classStore } from "./class-storage";
-import { ClassError, membership, needGroup, notifyGroup, requireStaff, route, uuid } from "./classroom";
+import { ClassError, membership, needGroup, notifyGroup, notifyUsers, requireStaff, route, uuid } from "./classroom";
 import { myGroups } from "./classroom-staff";
 
 export const REACTIONS = ["👍", "❤️", "🔥", "👏", "🤲", "😮"];
@@ -32,7 +32,7 @@ export function kindOf(mime: string, hint?: string | null): NewsKind {
 export async function publishNews(
   by: string,
   groupIds: string[],
-  item: { title?: string | null; body?: string | null; kind?: NewsKind; pinned?: boolean; source?: "site" | "telegram"; media?: { data: Buffer; mime: string; duration?: number | null } | null },
+  item: { title?: string | null; body?: string | null; kind?: NewsKind; pinned?: boolean; important?: boolean; source?: "site" | "telegram"; media?: { data: Buffer; mime: string; duration?: number | null } | null },
 ) {
   const ids = [...new Set(groupIds)];
   if (!ids.length) fail(400, "Kamida bitta guruhni tanlang");
@@ -55,15 +55,23 @@ export async function publishNews(
   for (const g of ids) {
     const r = (
       await pool.query(
-        `INSERT INTO cls_announcements(group_id,body,pinned,title,kind,media_key,media_mime,media_size,duration,created_by,source,batch_id)
-         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING *`,
-        [g, body, !!item.pinned, title, kind, key, item.media ? item.media.mime.split(";")[0].toLowerCase() : null, item.media ? item.media.data.length : null, item.media?.duration ?? null, by, item.source || "site", batch],
+        `INSERT INTO cls_announcements(group_id,body,pinned,title,kind,media_key,media_mime,media_size,duration,created_by,source,batch_id,important)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING *`,
+        [g, body, !!item.pinned, title, kind, key, item.media ? item.media.mime.split(";")[0].toLowerCase() : null, item.media ? item.media.data.length : null, item.media?.duration ?? null, by, item.source || "site", batch, !!item.important],
       )
     ).rows[0];
     rows.push(r);
     const what = { video: "🎬 Video", round: "🎥 Video xabar", voice: "🎙 Ovozli xabar", audio: "🎧 Audio", image: "🖼 Rasm", text: "" }[kind];
     const preview = [title, body].filter(Boolean).join(" — ").slice(0, 160) || what;
-    await notifyGroup(g, { title: "📢 Yangilik" + (what && (title || body) ? ` · ${what}` : ""), body: preview, path: "yangiliklar", ref: `news-${r.id}` });
+    // Muhim e'lon tinch soatni kutmaydi va push kelsa ham Telegram'ga ham boradi.
+    await notifyGroup(g, {
+      title: (item.important ? "❗️ Muhim e’lon" : "📢 Yangilik") + (what && (title || body) ? ` · ${what}` : ""),
+      body: preview,
+      path: "yangiliklar",
+      ref: `news-${r.id}`,
+      urgent: !!item.important,
+      loud: !!item.important,
+    });
   }
   return rows;
 }
@@ -86,6 +94,7 @@ async function shape(rows: any[], me: string) {
   if (!rows.length) return [];
   const ids = rows.map((r) => r.id);
   const reacts = (await pool.query("SELECT announcement_id, emoji, count(*)::int AS n, bool_or(user_id=$2) AS mine FROM cls_announcement_reactions WHERE announcement_id = ANY($1::uuid[]) GROUP BY announcement_id, emoji", [ids, me])).rows;
+  const acked = new Set((await pool.query("SELECT announcement_id FROM cls_announcement_acks WHERE announcement_id = ANY($1::uuid[]) AND user_id=$2", [ids, me])).rows.map((r: any) => r.announcement_id));
   const names = await authorNames(rows.map((r) => r.created_by));
   return rows.map((a) => ({
     id: a.id,
@@ -97,6 +106,8 @@ async function shape(rows: any[], me: string) {
     mime: a.media_mime || null,
     duration: a.duration || null,
     pinned: a.pinned,
+    important: !!a.important,
+    acked: acked.has(a.id),
     createdAt: a.created_at,
     author: names.get(a.created_by) || "Ustoz",
     reactions: REACTIONS.map((e) => {
@@ -104,6 +115,35 @@ async function shape(rows: any[], me: string) {
       return { emoji: e, n: r?.n || 0, mine: !!r?.mine };
     }),
   }));
+}
+
+/** «Xabar oldim» so'raladigan e'lonlar oynasi ($1 — guruh, $2 — o'quvchi): oxirgi 30 kun, o'quvchi qo'shilishidan 3 kun oldingisidan boshlab. */
+const ACK_FROM = `GREATEST(now() - interval '30 days', COALESCE((SELECT joined_at - interval '3 days' FROM cls_members m WHERE m.group_id=$1 AND m.user_id=$2), now() - interval '30 days'))`;
+/** E'lonni olishi kerak bo'lgan o'quvchilar (a — cls_announcements): faol, sinov hisobi emas, e'lon vaqtida (yoki 3 kun ichida) guruhda bo'lgan. */
+const ELIGIBLE = `FROM cls_members m JOIN users u ON u.id=m.user_id
+  WHERE m.group_id=a.group_id AND m.status='active' AND NOT COALESCE(u.is_test,false) AND m.user_id IS DISTINCT FROM a.created_by
+    AND (m.joined_at IS NULL OR m.joined_at - interval '3 days' < a.created_at)`;
+
+async function ackStats(ids: string[]) {
+  if (!ids.length) return new Map<string, { total: number; acked: number }>();
+  const rows = (
+    await pool.query(
+      `SELECT a.id,
+              (SELECT count(*)::int ${ELIGIBLE}) AS total,
+              (SELECT count(*)::int ${ELIGIBLE} AND EXISTS(SELECT 1 FROM cls_announcement_acks k WHERE k.announcement_id=a.id AND k.user_id=m.user_id)) AS acked
+         FROM cls_announcements a WHERE a.id = ANY($1::uuid[])`,
+      [ids],
+    )
+  ).rows;
+  return new Map<string, { total: number; acked: number }>(rows.map((r: any) => [r.id, { total: r.total, acked: r.acked }]));
+}
+
+/** E'lon (yoki bir nechta guruhga yuborilgan to'plami) — o'qituvchi tekshiruvi bilan. */
+async function staffTargets(aid: string, all: boolean, me: string) {
+  const a = (await pool.query("SELECT * FROM cls_announcements WHERE id=$1", [aid])).rows[0] || fail(404, "Yangilik topilmadi");
+  const targets = all && a.batch_id ? (await pool.query("SELECT * FROM cls_announcements WHERE batch_id=$1 ORDER BY created_at", [a.batch_id])).rows : [a];
+  for (const t of targets) await needGroup(t.group_id, me);
+  return targets;
 }
 
 export function registerClassNews(app: Express) {
@@ -137,6 +177,42 @@ export function registerClassNews(app: Express) {
       )
     ).rows[0].n;
     return { unread: Math.min(99, n) };
+  }));
+  /** Ekranda ko'rsatiladigan e'lon: o'quvchi «Xabar oldim» demagan eng oxirgi e'lon (qolganlari soni bilan). */
+  app.get(P + "/groups/:id/news/pending", requireAuth, route(async (req, res) => {
+    const id = uuid.parse(req.params.id), me = userOf(req);
+    const m = await membership(id, me);
+    if (m.teacher) return { item: null, more: 0 };
+    const rows = (
+      await pool.query(
+        `SELECT a.* FROM cls_announcements a
+          WHERE a.group_id=$1 AND a.created_by IS DISTINCT FROM $2 AND a.created_at > ${ACK_FROM}
+            AND NOT EXISTS (SELECT 1 FROM cls_announcement_acks k WHERE k.announcement_id=a.id AND k.user_id=$2)
+          ORDER BY a.created_at DESC LIMIT 20`,
+        [id, me],
+      )
+    ).rows;
+    if (!rows.length) return { item: null, more: 0 };
+    return { item: (await shape([rows[0]], me))[0], more: rows.length - 1, viewOnly: !!res.locals.viewAs };
+  }));
+  /** «Xabar oldim»: shu e'lon va undan oldingi tasdiqlanmaganlari yopiladi (ular «Yangiliklar»da turibdi). */
+  app.post(P + "/groups/:id/news/:aid/ack", requireAuth, route(async (req) => {
+    const id = uuid.parse(req.params.id), aid = uuid.parse(req.params.aid), me = userOf(req);
+    const m = await membership(id, me);
+    if (m.teacher) return { acked: 0 };
+    const a = (await pool.query("SELECT created_at FROM cls_announcements WHERE id=$1 AND group_id=$2", [aid, id])).rows[0] || fail(404, "Yangilik topilmadi");
+    const r = await pool.query(
+      `INSERT INTO cls_announcement_acks(announcement_id,user_id)
+       SELECT a.id, $2::varchar FROM cls_announcements a
+        WHERE a.group_id=$1::uuid AND (a.id=$3::uuid OR (a.created_at <= $4::timestamptz AND a.created_at > ${ACK_FROM}))
+       ON CONFLICT DO NOTHING`,
+      [id, me, aid, a.created_at],
+    );
+    await pool.query(
+      "INSERT INTO cls_news_reads(group_id,user_id,seen_at) VALUES($1,$2,$3) ON CONFLICT(group_id,user_id) DO UPDATE SET seen_at=GREATEST(cls_news_reads.seen_at, EXCLUDED.seen_at)",
+      [id, me, a.created_at],
+    );
+    return { acked: r.rowCount || 0 };
   }));
   app.post(P + "/groups/:id/news/:aid/react", requireAuth, route(async (req) => {
     const id = uuid.parse(req.params.id), aid = uuid.parse(req.params.aid), me = userOf(req);
@@ -200,16 +276,20 @@ export function registerClassNews(app: Express) {
       )).rows.map((r: any) => [r.id, r.n]),
     );
     const names = new Map(groups.map((g) => [g.id, g.name]));
+    const acks = await ackStats(rows.map((r) => r.id));
     // Bir nechta guruhga yuborilgan yangilik bitta kartochka bo'lib ko'rinadi.
     const byBatch = new Map<string, any>();
     for (const it of items) {
       const row = rows.find((r) => r.id === it.id);
       const k = row.batch_id || it.id;
       const cur = byBatch.get(k);
-      if (!cur) byBatch.set(k, { ...it, batchId: row.batch_id || null, source: row.source, groups: [{ id: it.groupId, name: names.get(it.groupId), newsId: it.id }], seen: seen.get(it.id) || 0 });
+      const ak = acks.get(it.id) || { total: 0, acked: 0 };
+      if (!cur) byBatch.set(k, { ...it, batchId: row.batch_id || null, source: row.source, groups: [{ id: it.groupId, name: names.get(it.groupId), newsId: it.id }], seen: seen.get(it.id) || 0, ackTotal: ak.total, acked: ak.acked, remindedAt: row.reminded_at || null });
       else {
         cur.groups.push({ id: it.groupId, name: names.get(it.groupId), newsId: it.id });
         cur.seen += seen.get(it.id) || 0;
+        cur.ackTotal += ak.total;
+        cur.acked += ak.acked;
         cur.reactions = cur.reactions.map((r: any, i: number) => ({ ...r, n: r.n + it.reactions[i].n }));
       }
     }
@@ -223,14 +303,62 @@ export function registerClassNews(app: Express) {
         title: z.string().trim().max(200).optional(),
         body: z.string().trim().max(4000).optional(),
         pinned: z.boolean().optional(),
+        important: z.boolean().optional(),
         kind: z.enum(NEWS_KINDS).optional(),
         duration: z.number().int().min(0).max(36000).optional(),
         file: z.object({ data: z.string().min(10), mime: z.string().min(3).max(100) }).optional(),
       })
       .parse(req.body);
     const media = b.file ? { data: Buffer.from(b.file.data, "base64"), mime: b.file.mime, duration: b.duration ?? null } : null;
-    const rows = await publishNews(me, b.groupIds, { title: b.title, body: b.body, pinned: b.pinned, kind: b.kind, media, source: "site" });
+    const rows = await publishNews(me, b.groupIds, { title: b.title, body: b.body, pinned: b.pinned, important: b.important, kind: b.kind, media, source: "site" });
     return { created: rows.length };
+  }));
+  /** Kim «Xabar oldim» degan, kim yo'q — guruhlar bo'yicha. */
+  app.get(P + "/staff/news/:aid/acks", requireStaff, route(async (req) => {
+    const aid = uuid.parse(req.params.aid), me = userOf(req);
+    const targets = await staffTargets(aid, req.query.all === "1", me);
+    const out = [];
+    for (const a of targets) {
+      const g = (await pool.query("SELECT name FROM cls_groups WHERE id=$1", [a.group_id])).rows[0];
+      const members = (
+        await pool.query(
+          `SELECT m.user_id AS id, COALESCE(NULLIF(u.full_name,''), u.username) AS name, k.acked_at
+             FROM cls_announcements a JOIN cls_members m ON m.group_id=a.group_id JOIN users u ON u.id=m.user_id
+             LEFT JOIN cls_announcement_acks k ON k.announcement_id=a.id AND k.user_id=m.user_id
+            WHERE a.id=$1 AND m.status='active' AND NOT COALESCE(u.is_test,false) AND m.user_id IS DISTINCT FROM a.created_by
+              AND (m.joined_at IS NULL OR m.joined_at - interval '3 days' < a.created_at)
+            ORDER BY (k.acked_at IS NULL) DESC, name`,
+          [a.id],
+        )
+      ).rows;
+      out.push({ id: a.group_id, name: g?.name || "Guruh", newsId: a.id, remindedAt: a.reminded_at || null, members: members.map((r: any) => ({ id: r.id, name: r.name, ackedAt: r.acked_at })) });
+    }
+    return { groups: out };
+  }));
+  /** «Eslatish»: hali «Xabar oldim» demaganlarga qayta push + Telegram. 10 daqiqada bir martadan ko'p emas. */
+  app.post(P + "/staff/news/:aid/remind", requireStaff, route(async (req) => {
+    const aid = uuid.parse(req.params.aid), me = userOf(req);
+    const b = z.object({ all: z.boolean().optional() }).parse(req.body || {});
+    const targets = await staffTargets(aid, !!b.all, me);
+    if (targets.some((t: any) => t.reminded_at && Date.now() - new Date(t.reminded_at).getTime() < 10 * 60e3)) fail(429, "Eslatma hozirgina yuborilgan — 10 daqiqadan keyin qayta yuborish mumkin");
+    let n = 0;
+    for (const a of targets) {
+      const ids = (
+        await pool.query(
+          `SELECT m.user_id FROM cls_announcements a JOIN cls_members m ON m.group_id=a.group_id JOIN users u ON u.id=m.user_id
+            WHERE a.id=$1 AND m.status='active' AND NOT COALESCE(u.is_test,false) AND m.user_id IS DISTINCT FROM a.created_by
+              AND (m.joined_at IS NULL OR m.joined_at - interval '3 days' < a.created_at)
+              AND NOT EXISTS(SELECT 1 FROM cls_announcement_acks k WHERE k.announcement_id=a.id AND k.user_id=m.user_id)`,
+          [a.id],
+        )
+      ).rows.map((r: any) => r.user_id);
+      await pool.query("UPDATE cls_announcements SET reminded_at=now() WHERE id=$1", [a.id]);
+      if (!ids.length) continue;
+      const preview = [a.title, a.body].filter(Boolean).join(" — ").slice(0, 160) || "Ustozdan e’lon";
+      await notifyUsers(ids, a.group_id, { title: "🔔 Eslatma: ustoz e’lonini o‘qing", body: preview, path: "yangiliklar", ref: `news-remind-${a.id}-${Date.now()}`, urgent: !!a.important, loud: true });
+      n += ids.length;
+    }
+    return { reminded: n };
   }));
   app.patch(P + "/staff/news/:aid", requireStaff, route(async (req) => {
     const aid = uuid.parse(req.params.aid), me = userOf(req);

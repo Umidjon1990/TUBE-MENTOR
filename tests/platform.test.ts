@@ -3556,9 +3556,36 @@ test("Telegram bot: admin menyusi, chekni rasm bilan tasdiqlash/rad etish, og'za
     await text("Ertaga dars 19:00 da");
     const off2 = sent.find((x) => x.method === "sendMessage" && /Matn/.test(x.body.text));
     const did2 = /nw:t:(\d+):/.exec(JSON.stringify(off2.body.reply_markup))![1];
+    await press(`nw:i:${did2}`);
     await press(`nw:a:${did2}`);
     await press(`nw:s:${did2}`);
     assert.equal((await (await get(`/groups/${group.id}/news`, S.h)).json()).items[0].body, "Ertaga dars 19:00 da");
+    assert.equal((await pool.query("SELECT important FROM cls_announcements WHERE body='Ertaga dars 19:00 da' AND group_id=$1", [group.id])).rows[0].important, true, "«❗️ Muhim» belgisi saqlanadi");
+    // Ekrandagi e'lon: eng oxirgisi ko'rsatiladi, «Xabar oldim» — u va oldingilari yopiladi; boshqa o'quvchida hali turadi.
+    const pend = await (await get(`/groups/${group.id}/news/pending`, S.h)).json();
+    assert.equal(pend.item.body, "Ertaga dars 19:00 da");
+    assert.equal(pend.item.important, true);
+    assert.equal(pend.more, 1, "oldingi dumaloq video ham tasdiqlanmagan");
+    assert.equal((await (await get(`/groups/${group.id}/news/pending`, A.h)).json()).item, null, "xodimga ko'rsatilmaydi");
+    const ackRes = await call(`/groups/${group.id}/news/${pend.item.id}/ack`, {}, S.h);
+    const ack = await ackRes.json();
+    assert.equal(ackRes.status, 200, JSON.stringify(ack));
+    assert.equal(ack.acked, 2);
+    assert.equal((await (await get(`/groups/${group.id}/news/pending`, S.h)).json()).item, null);
+    assert.equal((await (await get(`/groups/${group.id}/news/unread`, S.h)).json()).unread, 0);
+    assert.equal((await (await get(`/groups/${group.id}/news/pending`, S2.h)).json()).item.id, pend.item.id);
+    const sl = await (await get("/staff/news", A.h)).json();
+    const ncard = sl.items.find((x: any) => x.body === "Ertaga dars 19:00 da");
+    assert.ok(ncard.ackTotal >= 2 && ncard.acked === 1, JSON.stringify({ t: ncard.ackTotal, a: ncard.acked }));
+    const who = await (await get(`/staff/news/${pend.item.id}/acks`, A.h)).json();
+    const ms = who.groups[0].members;
+    assert.ok(ms.find((x: any) => x.id === S.id).ackedAt);
+    assert.equal(ms.find((x: any) => x.id === S2.id).ackedAt, null);
+    const rem = await (await call(`/staff/news/${pend.item.id}/remind`, {}, A.h)).json();
+    assert.ok(rem.reminded >= 1 && !(await pool.query("SELECT 1 FROM notification_outbox WHERE reference_id LIKE $1", [`news-remind-${pend.item.id}-%:${S.id}`])).rowCount, "tasdiqlaganga eslatma bormaydi");
+    assert.ok((await pool.query("SELECT 1 FROM notification_outbox WHERE reference_id LIKE $1", [`news-remind-${pend.item.id}-%:${S2.id}`])).rowCount, "tasdiqlamaganga eslatma boradi");
+    assert.equal((await call(`/staff/news/${pend.item.id}/remind`, {}, A.h)).status, 429, "10 daqiqada bir marta");
+    assert.equal((await call(`/staff/news/${pend.item.id}/remind`, {}, S.h)).status, 403);
     // Sayt orqali bir nechta guruhga; o'qituvchi ro'yxatida bitta kartochka.
     const g2 = (await (await call("/admin/groups", { courseId: course.id, name: "Bot guruh 2" }, A.h)).json()).group;
     const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47]), Buffer.alloc(100, 1)]).toString("base64");

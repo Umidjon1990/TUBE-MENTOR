@@ -73,11 +73,11 @@ export async function enqueueClassNotice(userIds: string[], groupId: string, not
     await pool.query(
       `INSERT INTO notification_outbox(kind,reference_id,payload,next_attempt_at)
        SELECT 'class_notice', $1 || ':' || u,
-              json_build_object('userId',u,'title',$2::text,'body',$3::text,'path',$4::text,'tag',$5::text,'groupId',$8::text,'dmFrom',$9::text,'staff',$10::boolean),
+              json_build_object('userId',u,'title',$2::text,'body',$3::text,'path',$4::text,'tag',$5::text,'groupId',$8::text,'dmFrom',$9::text,'staff',$10::boolean,'loud',$11::boolean),
               now()+($6*interval '1 second')
          FROM unnest($7::text[]) AS u
        ON CONFLICT(kind,reference_id) DO NOTHING`,
-      [ref, notice.title.slice(0, 120), notice.body.slice(0, 1500), path, notice.tag || groupId, delay, ids, groupId, notice.dm?.from || null, path.startsWith("/ustoz")],
+      [ref, notice.title.slice(0, 120), notice.body.slice(0, 1500), path, notice.tag || groupId, delay, ids, groupId, notice.dm?.from || null, path.startsWith("/ustoz"), !!notice.loud],
     );
   }
 }
@@ -109,7 +109,8 @@ async function deliver(job: any) {
   }
   // Shaxsiy xabar o'qituvchiga doim Telegram'ga ham boradi: «Reply» bilan javob berish mumkin.
   const dm = p.dmFrom && p.groupId ? { group: String(p.groupId), from: String(p.dmFrom) } : null;
-  if (!delivered || (dm && p.staff)) {
+  // Muhim e'lon va eslatma: push kelgan bo'lsa ham Telegram'ga ham (o'quvchi bexabar qolmasin).
+  if (!delivered || (dm && p.staff) || p.loud) {
     const text = dm ? `${p.title}\n${p.body}\n\n↩️ Javob berish uchun shu xabarga «Reply» qilib yozing.` : `${p.title}\n${p.body}`;
     // O'qituvchiga: Telegram ichki brauzerida ham hisobga o'zi kiradigan shaxsiy havola.
     const url = p.staff && String(p.path).startsWith("/ustoz") ? await (await import("./class-bot")).siteLink(userId, p.path).catch(() => portal() + p.path) : portal() + p.path;

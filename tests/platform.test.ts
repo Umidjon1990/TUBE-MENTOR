@@ -4078,5 +4078,36 @@ test("Juho seriyasi: token bilan import, ochiq mundarija/feed, kirishsiz dars va
   assert.equal((await again.json()).lessonId, lessonId);
   const list2 = await (await fetch(base + "/api/public/juho")).json();
   assert.deepEqual(list2.items.map((i: any) => [i.n, i.lessonId, i.url.endsWith("/juho/2")]), [[2, lessonId, true]]);
+  // Sodda format (Ko'r → Qoida → O'yin): paketsiz yuboriladi, mavjud paketga qarab tekshiriladi.
+  assert.equal((await fetch(base + "/api/public/juho/2/play")).status, 404, "sodda format hali yo'q");
+  const opts = { options: ["A", "B", "C"], answer: 0 };
+  const play = {
+    version: 1, words: ["camp", "stars", "relax", "famous"],
+    rule: { title: "Ko‘rsatish olmoshlari", titleAr: "أسماء الإشارة", text: "Qisqa qoida.", cards: [{ name: "Yaqin", hint: "bu", ar: "هٰذَا", uz: "bu" }], examples: [{ lineId: "s2" }] },
+    checkpoints: [{ id: "c1", after: "s3", prompt: "Savol?", ...opts }, { id: "c2", after: "s7", prompt: "Savol 2?", ...opts }],
+    games: [
+      { id: "g1", kind: "listen", lineId: "s4", prompt: "Tinglang", ...opts },
+      { id: "g2", kind: "image", wordId: "camp", prompt: "Rasm", ...opts },
+      { id: "g3", kind: "choice", ar: "هٰذَا ___", lineId: "s5", prompt: "To‘ldiring", ...opts },
+      { id: "g4", kind: "choice", prompt: "Oddiy", ...opts },
+      { id: "g5", kind: "order", lineId: "s6", uz: "Bu kitob", prompt: "Gap tuzing", tokens: ["هٰذَا", "كِتَابٌ"] },
+      { id: "g6", kind: "choice", prompt: "Yana", ...opts },
+    ],
+  };
+  const slim = (extra: any = {}) => { const b: any = body({ publishAt: new Date(Date.now() - 60e3).toISOString(), ...extra }); delete b.package; return b; };
+  const bad = await post(slim({ play: { ...play, games: [...play.games.slice(1), { id: "g1", kind: "image", wordId: "figurative", prompt: "Rasm", ...opts }] } }), "t".repeat(40));
+  assert.equal(bad.status, 400);
+  assert.match((await bad.json()).message, /Rasmli so‘z kerak/);
+  assert.equal((await post(slim({ play: { ...play, checkpoints: [{ ...play.checkpoints[0], after: "s99" }] } }), "t".repeat(40))).status, 400);
+  const good = await post(slim({ play }), "t".repeat(40));
+  assert.equal(good.status, 200, await good.clone().text());
+  const v = await (await fetch(base + "/api/public/juho/2/play")).json();
+  assert.equal(v.lessonId, lessonId);
+  assert.equal(v.lines.length, pkg.segments.length, "subtitr — paketdagi barcha gaplar");
+  assert.ok(v.lines[0].tokens[0].t && v.lines[0].tokens[0].m && v.lines[0].uz);
+  assert.deepEqual(v.words.map((w: any) => w.id), play.words);
+  assert.ok(v.games.find((g: any) => g.kind === "image").image.startsWith("/learning-assets/"));
+  assert.equal(v.play, true);
+  assert.equal((await (await fetch(base + `/api/learn/lessons/${lessonId}/experience`)).json()).available, true, "eski pleer ishlayveradi");
   delete process.env.CONTENT_IMPORT_TOKEN;
 });

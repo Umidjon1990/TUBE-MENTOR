@@ -10,6 +10,7 @@ import { resolve } from "node:path";
 import { z } from "zod";
 import { pool } from "./db";
 import { experienceSchema } from "../shared/experience";
+import { playSchema, playIssues, playView } from "../shared/juho-play";
 
 const handle = (fn: any) => (req: any, res: any, next: any) => Promise.resolve(fn(req, res)).catch(next);
 const fail = (status: number, message: string): never => {
@@ -41,6 +42,8 @@ function card(r: any) {
     words: p?.words?.length || 0,
     questions: p?.questions?.length || 0,
     duration: p?.duration || null,
+    /** Sodda (yangi) format tayyormi. */
+    play: !!r.ai_meta_json?.play,
   };
 }
 const SELECT = "SELECT s.*, l.ai_meta_json FROM juho_series s JOIN lessons l ON l.id=s.lesson_id";
@@ -56,6 +59,8 @@ const importSchema = z.object({
   /** Mavjud darsni seriyaga ulash (paketisiz). */
   lessonId: z.number().int().positive().optional(),
   package: z.record(z.any()).optional(),
+  /** Sodda dars qatlami (shared/juho-play.ts); paketsiz yuborilsa, mavjud paketga qarab tekshiriladi. */
+  play: z.record(z.any()).optional(),
   assets: z.array(z.object({ name: assetName, mime: z.enum(["image/webp", "image/png", "image/jpeg"]), data: z.string().max(4_000_000) })).max(20).default([]),
   /** Sinov: Ob-havo bot shu kanalga bir marta post qiladi. */
   testChat: z.string().regex(/^(@[A-Za-z0-9_]{4,64}|-?\d{5,20})$/).optional(),
@@ -96,6 +101,17 @@ export function registerJuhoSeries(app: Express) {
     const around = (await pool.query("SELECT n FROM juho_series WHERE publish_at <= now() AND n IN ($1, $2)", [n - 1, n + 1])).rows.map((x: any) => x.n);
     res.json({ ...card(r), prev: around.includes(n - 1) ? n - 1 : null, next: around.includes(n + 1) ? n + 1 : null });
   }));
+  /** Sodda pleer uchun to'liq dars: subtitr qatorlari, so'zlar, qoida, multik ichidagi savollar va o'yinlar. */
+  app.get("/api/public/juho/:n/play", handle(async (req: any, res: any) => {
+    const n = z.coerce.number().int().min(1).parse(req.params.n);
+    const r = (await pool.query(`${SELECT} WHERE s.n=$1 AND l.status='published'`, [n])).rows[0];
+    if (!r) fail(404, "Bu dars hali yo‘q");
+    const x = r.ai_meta_json?.experience, p = r.ai_meta_json?.play;
+    if (!x || !p) fail(404, "Bu dars yangi formatda hali tayyor emas");
+    const around = (await pool.query("SELECT n FROM juho_series WHERE publish_at <= now() AND n IN ($1, $2)", [n - 1, n + 1])).rows.map((v: any) => v.n);
+    res.set("Cache-Control", "public, max-age=60");
+    res.json({ ...card(r), prev: around.includes(n - 1) ? n - 1 : null, next: around.includes(n + 1) ? n + 1 : null, ...playView(p, x) });
+  }));
   /** Ob-havo bot uchun: so'nggi 7 kun va keyingi 30 kundagi darslar + sinov so'rovlari. */
   app.get("/api/public/juho-feed", handle(async (_req: any, res: any) => {
     const rows = (await pool.query(`${SELECT} WHERE (s.publish_at BETWEEN now() - interval '7 days' AND now() + interval '30 days') OR s.test_request IS NOT NULL ORDER BY s.n`)).rows;
@@ -134,6 +150,15 @@ export function registerJuhoSeries(app: Express) {
       }
       const lesson = (await c.query("SELECT ai_meta_json, youtube_url FROM lessons WHERE id=$1 FOR UPDATE", [lessonId])).rows[0] || fail(404, "Dars topilmadi");
       const meta = { ...(lesson.ai_meta_json || {}), series: "juho", n: b.n };
+      if (b.play) {
+        const x = b.package ? experienceSchema.safeParse({ ...b.package, lessonId, youtubeId: b.youtubeId }).data : meta.experience;
+        if (!x) fail(400, "Sodda format uchun dars paketi kerak");
+        const pp = playSchema.safeParse(b.play);
+        if (!pp.success) fail(400, "Sodda format xato: " + pp.error.issues.slice(0, 5).map((i) => `${i.path.join(".")}: ${i.message}`).join("; "));
+        const issues = playIssues(pp.data!, x);
+        if (issues.length) fail(400, "Sodda format xato: " + issues.slice(0, 5).join("; "));
+        meta.play = pp.data;
+      }
       if (b.package) {
         const parsed = experienceSchema.safeParse({ ...b.package, lessonId, youtubeId: b.youtubeId });
         if (!parsed.success) fail(400, "Paket xato: " + parsed.error.issues.slice(0, 5).map((i) => `${i.path.join(".")}: ${i.message}`).join("; "));

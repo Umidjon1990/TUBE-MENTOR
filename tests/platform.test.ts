@@ -1990,19 +1990,33 @@ test("classroom live: chat permissions, Zoom join and recording import, recitati
   assert.equal((await call(`/staff/submissions/${sub.id}/return`, { comment: "Oxirgi gapni unutdingiz" }, T.h)).status, 200);
   view = (await (await get(`/groups/${group.id}/lessons/${lesson.id}`, S.h)).json()).tasks.find((t: any) => t.id === task.id).submission;
   assert.deepEqual([view.status, view.comment], ["returned", "Oxirgi gapni unutdingiz"]);
+  // Bir martalik xabar: «Qayta yozing» — o'quvchida bor, o'qituvchida yo'q.
+  let nt = await (await get(`/groups/${group.id}/notices`, S.h)).json();
+  assert.deepEqual(nt.items.map((n: any) => [n.kind, n.taskId, n.lessonId, n.comment]), [["returned", task.id, lesson.id, "Oxirgi gapni unutdingiz"]]);
+  assert.deepEqual((await (await get(`/groups/${group.id}/notices`, T.h)).json()).items, []);
   const sub2 = await (await submit({ proctor: { ...good, awaySeconds: 0, events: [] } })).json();
   assert.equal(sub2.status, "submitted");
+  assert.deepEqual((await (await get(`/groups/${group.id}/notices`, S.h)).json()).items, [], "qayta topshirgach eski «qayta yozing» xabari eskiradi");
+  assert.equal((await pool.query("SELECT count(*)::int n FROM cls_student_notices WHERE user_id=$1", [S.id])).rows[0].n, 0, "eskirgani o'chiriladi");
   // Guruh bo'yicha tasdiqlash (taklif bilan); ball o'zgartirish ham mumkin.
   assert.equal((await call(`/staff/submissions/approve`, { items: [{ id: sub2.id }] }, P.h)).status, 403);
   const ok = await (await call(`/staff/submissions/approve`, { items: [{ id: sub2.id }] }, T.h)).json();
   assert.deepEqual([ok.approved, ok.skipped], [1, []]);
   view = (await (await get(`/groups/${group.id}/lessons/${lesson.id}`, S.h)).json()).tasks.find((t: any) => t.id === task.id).submission;
   assert.deepEqual([view.status, view.score, view.final_percent], ["graded", 10, 100]);
+  nt = await (await get(`/groups/${group.id}/notices`, S.h)).json();
+  assert.deepEqual(nt.items.map((n: any) => [n.kind, n.score, n.maxScore, n.percent]), [["graded", 10, 10, 100]]);
   res = await (await get(`/groups/${group.id}/results`, S.h)).json();
   assert.deepEqual([res.me.points, res.tasks.length, res.tasks[0].score], [10, 1, 10]);
   assert.equal((await submit({ proctor: { ...good, events: [] } })).status, 409, "baholangandan keyin qayta yuborilmaydi");
   assert.equal((await call(`/submissions/${sub2.id}/grade`, { score: 11 }, T.h)).status, 400);
   assert.equal((await call(`/submissions/${sub2.id}/grade`, { score: 10, comment: "Barakalla" }, T.h)).status, 200);
+  nt = await (await get(`/groups/${group.id}/notices`, S.h)).json();
+  assert.equal(nt.items.length, 1, "qayta baholansa yangi xabar qo'shilmaydi — yangilanadi");
+  assert.equal(nt.items[0].comment, "Barakalla");
+  assert.equal((await (await call(`/groups/${group.id}/notices/seen`, { ids: [nt.items[0].id] }, P.h)).json()).removed, 0, "boshqa o'quvchi o'chira olmaydi");
+  assert.equal((await (await call(`/groups/${group.id}/notices/seen`, { ids: [nt.items[0].id] }, S.h)).json()).removed, 1);
+  assert.deepEqual((await (await get(`/groups/${group.id}/notices`, S.h)).json()).items, [], "ko'rilgach saqlanmaydi");
   res = await (await get(`/groups/${group.id}/results`, S.h)).json();
   assert.equal(res.me.points, 10);
   assert.deepEqual(res.me.sections.find((x: any) => x.key === "oral"), { key: "oral", label: "Og‘zaki", points: 10, rank: 1 }, "bo'lim bo'yicha o'rin");
@@ -3702,6 +3716,8 @@ test("qo'lda baho: Telegram orqali qabul qilingan og'zaki vazifani o'qituvchi sa
   assert.equal(r.status, 200, await r.text());
   const rows = (await pool.query("SELECT task_id, status, score, source FROM cls_submissions WHERE group_id=$1 AND user_id=$2 ORDER BY task_id=$3 DESC", [group.id, S.id, t1.id])).rows;
   assert.deepEqual(rows.map((x: any) => [x.status, x.score, x.source]), [["graded", 9, "manual"], ["graded", 10, "web"]]);
+  const mn = await (await call(`/groups/${group.id}/notices`, null, S.h, "GET")).json();
+  assert.deepEqual(mn.items.map((n: any) => [n.taskId, n.score]).sort(), [[t1.id, 9], [t2.id, 10]].sort(), "qo'lda baho ham xabar beradi");
   const stats = await (await call(`/admin/submission-stats?groupId=${group.id}&position=1`, null, T.h, "GET")).json();
   assert.deepEqual([stats.groups[0].rows[0].tasks, stats.groups[0].rows[0].oralScore], [{ total: 2, done: 2 }, 95]);
 });

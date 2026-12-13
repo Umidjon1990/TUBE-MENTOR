@@ -6,6 +6,7 @@ import { z } from "zod";
 import { pool } from "./db";
 import { requireAdmin } from "./auth";
 import { ClassError, groupRole, needGroup, notifyGroup, notifyUsers, requireStaff, route, staffRole, uuid } from "./classroom";
+import { addTaskNotice } from "./classroom-notices";
 
 const fail = (status: number, message: string): never => {
   throw new ClassError(status, message);
@@ -711,6 +712,7 @@ export async function approveSubmissions(me: string, items: { id: string; score?
       [r.id, score, Math.round((score * 100) / Math.max(1, r.max_score)), it.comment ?? null, me],
     );
     approved++;
+    await addTaskNotice(r.user_id, r.group_id, r.id, "graded");
     await notifyUsers([r.user_id], r.group_id, { title: "Vazifangiz baholandi", body: `${r.title}: ${score}/${r.max_score}${it.comment ? " — " + it.comment.slice(0, 80) : ""}`, path: "natijalar", ref: `graded-${r.id}-${Date.now()}` });
     const { markBotCards } = await import("./class-bot");
     await markBotCards("or", r.id, `✅ Baholandi: ${score}/${r.max_score} — ${who}`).catch(() => undefined);
@@ -725,6 +727,7 @@ export async function returnSubmission(me: string, id: string, comment: string) 
   if (!role || role === "assistant") fail(403, "Faqat o‘qituvchi");
   if (!["submitted", "graded"].includes(s.status)) fail(409, "Bu yozuvni qaytarib bo‘lmaydi");
   await pool.query("UPDATE cls_submissions SET status='returned', comment=$2, score=NULL, approved_by=$3, graded_at=now() WHERE id=$1", [id, comment, me]);
+  await addTaskNotice(s.user_id, s.group_id, id, "returned");
   await notifyUsers([s.user_id], s.group_id, { title: "Vazifani qayta yozing", body: `${s.title}: ${comment.slice(0, 120)}`, path: "darslar", ref: `returned-${id}`, urgent: true });
   const who = (await pool.query("SELECT full_name FROM users WHERE id=$1", [me])).rows[0]?.full_name || "";
   const { markBotCards } = await import("./class-bot");
@@ -756,14 +759,16 @@ export async function manualGrade(me: string, groupId: string, userId: string, i
         "UPDATE cls_submissions SET status='graded', score=$2, final_percent=$3, comment=COALESCE($4, comment), auto=false, flagged=false, approved_by=$5, graded_at=now() WHERE id=$1",
         [existing.id, score, percent, it.comment ?? null, me],
       );
+      await addTaskNotice(userId, groupId, existing.id, "graded");
       const { markBotCards } = await import("./class-bot");
       await markBotCards("or", existing.id, `✅ Baholandi: ${score}/${t.max_score} — ${who}`).catch(() => undefined);
     } else {
-      await pool.query(
+      const ins = await pool.query(
         `INSERT INTO cls_submissions(task_id,group_id,user_id,source,status,score,final_percent,comment,auto,approved_by,graded_at)
-         VALUES($1,$2,$3,'manual','graded',$4,$5,$6,false,$7,now())`,
+         VALUES($1,$2,$3,'manual','graded',$4,$5,$6,false,$7,now()) RETURNING id`,
         [t.id, groupId, userId, score, percent, it.comment || "O‘qituvchi qabul qildi (sayt orqali emas)", me],
       );
+      await addTaskNotice(userId, groupId, ins.rows[0].id, "graded");
     }
     done.push({ taskId: t.id, score, max: t.max_score, title: t.title });
   }

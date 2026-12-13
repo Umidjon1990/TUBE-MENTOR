@@ -9,6 +9,7 @@ import OpenAI, { toFile } from "openai";
 import { pool } from "./db";
 import { requireAuth } from "./auth";
 import { ClassError, groupStaff, lessonStates, membership, needLesson, notifyUsers, requireStaff, route, uuid } from "./classroom";
+import { addTaskNotice } from "./classroom-notices";
 import { classStore } from "./class-storage";
 
 const fail = (status: number, message: string): never => {
@@ -583,6 +584,7 @@ export function registerClassTasks(app: Express) {
     if (["rejected", "replaced", "returned"].includes(s.status)) fail(409, "Bu yozuvni baholab bo‘lmaydi");
     if (b.score > s.max_score) fail(400, `Ball ${s.max_score} dan oshmasin`);
     await pool.query("UPDATE cls_submissions SET score=$2, comment=$3, final_percent=$4, status='graded', auto=false, flagged=false, approved_by=$5, graded_at=now() WHERE id=$1", [id, b.score, b.comment, Math.round((b.score * 100) / Math.max(1, s.max_score)), me]);
+    await addTaskNotice(s.user_id, s.group_id, id, "graded");
     await notifyUsers([s.user_id], s.group_id, { title: "Vazifangiz baholandi", body: `${s.title}: ${b.score}/${s.max_score}${b.comment ? " — " + b.comment.slice(0, 80) : ""}`, path: "natijalar", ref: `graded-${id}-${Date.now()}` });
     return { ok: true };
   }));

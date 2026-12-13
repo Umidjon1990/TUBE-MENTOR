@@ -22,17 +22,29 @@ async function main() {
   httpServer.listen({ port, host: "0.0.0.0" }, () =>
     log(`serving on port ${port} (Node ${process.versions.node})`),
   );
+  // Railway sends SIGTERM when a new deploy replaces this one. Shut down
+  // cleanly and exit 0 so the old deployment is not reported as crashed.
+  let shuttingDown = false;
+  const shutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    log(`${signal} received, shutting down`);
+    stopMaintenance();
+    stopPaymentMaintenance();
+    stopClassNotifications();
+    stopClassAssist();
+    const finish = () => void pool.end().catch(() => {}).finally(() => process.exit(0));
+    httpServer.close(finish);
+    httpServer.closeIdleConnections();
+    // Long video streams and keep-alive sockets would otherwise hold the close.
+    setTimeout(() => httpServer.closeAllConnections(), 5000).unref();
+    setTimeout(() => {
+      log("shutdown timed out, exiting");
+      process.exit(0);
+    }, 10000).unref();
+  };
   for (const signal of ["SIGTERM", "SIGINT"] as const)
-    process.once(signal, () => {
-      stopMaintenance();
-      stopPaymentMaintenance();
-      stopClassNotifications();
-      stopClassAssist();
-      httpServer.close(() => {
-        void pool.end().then(() => process.exit(0));
-      });
-      setTimeout(() => process.exit(1), 10000).unref();
-    });
+    process.on(signal, () => shutdown(signal));
 }
 main().catch((error) => {
   console.error("Startup failed:", error.message);

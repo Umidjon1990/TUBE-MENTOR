@@ -28,7 +28,7 @@ export const playSchema = z.object({
     title: text(80),
     titleAr: text(80),
     text: text(400),
-    cards: z.array(z.object({ name: text(40), hint: text(120), ar: text(60), uz: text(80) })).min(1).max(3),
+    cards: z.array(z.object({ name: text(40), hint: text(120), ar: text(60), uz: text(80) })).min(1).max(4),
     examples: z.array(z.object({ lineId: id, note: text(160).optional() })).min(1).max(4),
   }),
   checkpoints: z.array(z.object({ id, after: id, prompt: text(200), options, answer, explain: text(300).optional() })).min(1).max(4),

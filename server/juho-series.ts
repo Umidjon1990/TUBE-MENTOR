@@ -29,6 +29,7 @@ function automation(req: any) {
 
 function card(r: any) {
   const p = r.ai_meta_json?.experience;
+  const play = r.ai_meta_json?.play;
   return {
     n: r.n,
     lessonId: r.lesson_id,
@@ -39,11 +40,12 @@ function card(r: any) {
     summary: r.summary,
     publishAt: r.publish_at,
     url: `${SITE}/juho/${r.n}`,
-    words: p?.words?.length || 0,
-    questions: p?.questions?.length || 0,
+    // Sodda formatda: so'z boyligi va o'yinlar soni; eski paketda — so'zlar va mashqlar.
+    words: play ? play.vocab?.length || play.words?.length || 0 : p?.words?.length || 0,
+    questions: play ? play.games?.length || 0 : p?.questions?.length || 0,
     duration: p?.duration || null,
     /** Sodda (yangi) format tayyormi. */
-    play: !!r.ai_meta_json?.play,
+    play: !!play,
   };
 }
 const SELECT = "SELECT s.*, l.ai_meta_json FROM juho_series s JOIN lessons l ON l.id=s.lesson_id";

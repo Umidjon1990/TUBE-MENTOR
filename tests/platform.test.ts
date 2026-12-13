@@ -4,6 +4,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { PGlite } from "@electric-sql/pglite";
 import { PGLiteSocketServer } from "@electric-sql/pglite-socket";
 import type { Server } from "node:http";
+import { readFileSync } from "node:fs";
 let pg: PGlite,
   socket: PGLiteSocketServer,
   http: Server,
@@ -4037,4 +4038,45 @@ test("o'qituvchi sinfi: Bepul chegaralari (1 sinf, 10 o'quvchi, oyiga 3 test), o
   assert.equal((await req(`/tclass/classes/${c.id}/members/${S[9].id}`, T.h, "DELETE", {})).status, 200);
   const late = await mk("tc_late");
   assert.equal((await req("/tclass/join/" + c.invite_code, late.h, "POST", { name: "Kech" })).status, 200);
+});
+test("Juho seriyasi: token bilan import, ochiq mundarija/feed, kirishsiz dars va mehmon mashqlari, rasm ombori", async () => {
+  const pkg = JSON.parse(readFileSync(new URL("../server/curated/juho1-v1.json", import.meta.url), "utf8"));
+  const body = (extra: any = {}) => ({ n: 2, youtubeId: "xoCRqWiYaGw", title: "Nakira va ma’rifa", topicAr: "النكرة والمعرفة", level: "A1", summary: "Sinov",
+    publishAt: new Date(Date.now() + 7 * 864e5).toISOString(), package: { ...pkg, version: "juho2-v1" },
+    assets: [{ name: "juho2-test.webp", mime: "image/webp", data: Buffer.from("RIFFtest").toString("base64") }], ...extra });
+  const post = (b: any, token?: string) => fetch(base + "/api/automation/juho", { method: "POST", headers: { "Content-Type": "application/json", ...(token ? { Authorization: "Bearer " + token } : {}) }, body: JSON.stringify(b) });
+  assert.equal((await post(body())).status, 503, "token sozlanmagan — import yopiq");
+  process.env.CONTENT_IMPORT_TOKEN = "t".repeat(40);
+  assert.equal((await post(body(), "x".repeat(40))).status, 401);
+  const r = await post(body({ testChat: "@ARABICNEWSKANALI" }), "t".repeat(40));
+  assert.equal(r.status, 200, await r.clone().text());
+  const { lessonId } = await r.json();
+  // Sanasi kelmagan — mundarijada yo'q, lekin to'g'ridan havola ochiladi; feed'da sinov so'rovi bor.
+  const list = await (await fetch(base + "/api/public/juho")).json();
+  assert.deepEqual([list.items.length, list.next.n], [0, 2]);
+  const one = await (await fetch(base + "/api/public/juho/2")).json();
+  assert.equal(one.lessonId, lessonId);
+  const feed = await (await fetch(base + "/api/public/juho-feed")).json();
+  assert.equal(feed.items[0].test.chat, "@ARABICNEWSKANALI");
+  assert.ok(feed.items[0].words > 0 && feed.items[0].questions > 0);
+  // Kirishsiz dars va mashqlar.
+  const xp = await (await fetch(base + `/api/learn/lessons/${lessonId}/experience`)).json();
+  assert.equal(xp.available, true);
+  assert.ok(!("answer" in xp.questions[0]), "javoblar oshkor emas");
+  const at = await (await fetch(base + `/api/learn/lessons/${lessonId}/experience/guest-attempts`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ version: xp.version, phase: "practice" }) })).json();
+  assert.ok(at.id.startsWith("guest-") && at.questions.length > 0 && !("answer" in at.questions[0]));
+  const q = pkg.questions.find((x: any) => x.kind === "choice" && x.phase === "practice");
+  const ok = await (await fetch(base + `/api/learn/lessons/${lessonId}/experience/guest-check`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ version: xp.version, questionId: q.id, answer: q.answer }) })).json();
+  assert.deepEqual([ok.correct, ok.explanation], [true, q.explanation]);
+  const wrong = q.choices.find((c: any) => c.id !== q.answer.choiceId);
+  assert.equal((await (await fetch(base + `/api/learn/lessons/${lessonId}/experience/guest-check`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ version: xp.version, questionId: q.id, answer: { choiceId: wrong.id } }) })).json()).correct, false);
+  const img = await fetch(base + "/api/learn/assets/juho2-test.webp");
+  assert.deepEqual([img.status, img.headers.get("content-type"), Buffer.from(await img.arrayBuffer()).toString()], [200, "image/webp", "RIFFtest"]);
+  assert.equal((await fetch(base + "/api/learn/assets/.env")).status, 400);
+  // Qayta import (sana o'tgan) — o'sha dars yangilanadi va mundarijaga chiqadi.
+  const again = await post(body({ publishAt: new Date(Date.now() - 60e3).toISOString() }), "t".repeat(40));
+  assert.equal((await again.json()).lessonId, lessonId);
+  const list2 = await (await fetch(base + "/api/public/juho")).json();
+  assert.deepEqual(list2.items.map((i: any) => [i.n, i.lessonId, i.url.endsWith("/juho/2")]), [[2, lessonId, true]]);
+  delete process.env.CONTENT_IMPORT_TOKEN;
 });

@@ -82,6 +82,9 @@ export function lessonCard(
   };
 }
 
+/** Ochiq seriyalar (Juho multik darslari) — hammaga bepul, kirishsiz ham. */
+const freeSeries = (lesson: Lesson) => (lesson.aiMetaJson as any)?.series === "juho";
+
 export async function lessonAccess(
   req: Request,
   lesson: Lesson,
@@ -92,7 +95,7 @@ export async function lessonAccess(
     // Queries inside a transaction must use its own connection, including configuration.
     const settings = await getCommerceSettings(tx);
     if (
-      (settings.demoLessonId === lesson.id || lessonPrice(settings,lesson.id)===0 || trialAvailable(lesson,(await controlsMap(tx)).get(lesson.id))) &&
+      (settings.demoLessonId === lesson.id || lessonPrice(settings,lesson.id)===0 || freeSeries(lesson) || trialAvailable(lesson,(await controlsMap(tx)).get(lesson.id))) &&
       !retired(lesson) &&
       publishedLesson(lesson)
     )
@@ -115,7 +118,7 @@ export async function lessonAccess(
   }
   const context = await accessContext(req);
   if (
-    (context.demoLessonId === lesson.id || lessonPrice(context.settings,lesson.id)===0 || trialAvailable(lesson,context.controls.get(lesson.id))) &&
+    (context.demoLessonId === lesson.id || lessonPrice(context.settings,lesson.id)===0 || freeSeries(lesson) || trialAvailable(lesson,context.controls.get(lesson.id))) &&
     !retired(lesson) &&
     publishedLesson(lesson)
   )

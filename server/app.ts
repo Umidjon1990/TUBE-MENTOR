@@ -1,4 +1,5 @@
 import {registerExperience} from './experience';
+import {registerJuhoSeries} from './juho-series';
 import { registerClassDemo } from "./classroom-demo";
 import { registerClassJoin } from "./classroom-join";
 import { registerClassLoginHelp } from "./classroom-login-help";
@@ -197,6 +198,7 @@ export async function createApplication(
   registerClassStaff(app);
   registerAdminDesk(app);
   registerExperience(app);
+  registerJuhoSeries(app);
   registerGuideAccess(app);
   registerTeacherClasses(app);
   registerPlatformResources(app);

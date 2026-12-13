@@ -4109,6 +4109,8 @@ test("Juho seriyasi: token bilan import, ochiq mundarija/feed, kirishsiz dars va
   assert.deepEqual(v.words.map((w: any) => w.id), play.words);
   assert.ok(v.games.find((g: any) => g.kind === "image").image.startsWith("/learning-assets/"));
   assert.equal(v.play, true);
+  const c2 = await (await fetch(base + "/api/public/juho/2")).json();
+  assert.deepEqual([c2.words, c2.questions, c2.play], [1, 6, true], "kartochka: so'z boyligi va o'yinlar soni");
   assert.deepEqual(v.vocab.map((x: any) => [x.lemma, x.lineId]), [["خَيْمَةٌ", "s1"]]);
   assert.equal((await post(slim({ play: { ...play, vocab: [{ ...play.vocab[0], lineId: "s99" }] } }), "t".repeat(40))).status, 400);
   assert.equal((await (await fetch(base + `/api/learn/lessons/${lessonId}/experience`)).json()).available, true, "eski pleer ishlayveradi");

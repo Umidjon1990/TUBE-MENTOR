@@ -33,6 +33,8 @@ export const playSchema = z.object({
   }),
   checkpoints: z.array(z.object({ id, after: id, prompt: text(200), options, answer, explain: text(300).optional() })).min(1).max(4),
   games: z.array(playGameSchema).min(6).max(12),
+  /** So'z boyligi (multik tartibida): asl shakli, multikdagi shakli va multikdagi gap (lineId). */
+  vocab: z.array(z.object({ lemma: text(60), lemmaUz: text(120), form: text(80), formUz: text(160), lineId: id })).max(150).default([]),
 });
 export type Play = z.infer<typeof playSchema>;
 
@@ -46,6 +48,7 @@ export function playIssues(p: Play, x: Experience): string[] {
   if (new Set(p.words).size !== p.words.length) out.push("Takroriy so‘z");
   for (const w of p.words) if (!words.has(w)) out.push(`So‘z topilmadi: ${w}`);
   for (const e of p.rule.examples) if (!lines.has(e.lineId)) out.push(`Gap topilmadi: ${e.lineId}`);
+  for (const v of p.vocab) if (!lines.has(v.lineId)) out.push(`So‘z boyligi — gap topilmadi: ${v.lineId}`);
   let last = -1;
   for (const c of p.checkpoints) {
     const i = lines.get(c.after);
@@ -81,5 +84,6 @@ export function playView(p: Play, x: Experience) {
     rule: p.rule,
     checkpoints: p.checkpoints,
     games: p.games.map((g) => (g.kind === "image" ? { ...g, image: words.get(g.wordId)!.image } : g)),
+    vocab: p.vocab,
   };
 }

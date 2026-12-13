@@ -4093,6 +4093,7 @@ test("Juho seriyasi: token bilan import, ochiq mundarija/feed, kirishsiz dars va
       { id: "g5", kind: "order", lineId: "s6", uz: "Bu kitob", prompt: "Gap tuzing", tokens: ["هٰذَا", "كِتَابٌ"] },
       { id: "g6", kind: "choice", prompt: "Yana", ...opts },
     ],
+    vocab: [{ lemma: "خَيْمَةٌ", lemmaUz: "chodir", form: "الْخَيْمَةِ", formUz: "chodirda", lineId: "s1" }],
   };
   const slim = (extra: any = {}) => { const b: any = body({ publishAt: new Date(Date.now() - 60e3).toISOString(), ...extra }); delete b.package; return b; };
   const bad = await post(slim({ play: { ...play, games: [...play.games.slice(1), { id: "g1", kind: "image", wordId: "figurative", prompt: "Rasm", ...opts }] } }), "t".repeat(40));
@@ -4108,6 +4109,8 @@ test("Juho seriyasi: token bilan import, ochiq mundarija/feed, kirishsiz dars va
   assert.deepEqual(v.words.map((w: any) => w.id), play.words);
   assert.ok(v.games.find((g: any) => g.kind === "image").image.startsWith("/learning-assets/"));
   assert.equal(v.play, true);
+  assert.deepEqual(v.vocab.map((x: any) => [x.lemma, x.lineId]), [["خَيْمَةٌ", "s1"]]);
+  assert.equal((await post(slim({ play: { ...play, vocab: [{ ...play.vocab[0], lineId: "s99" }] } }), "t".repeat(40))).status, 400);
   assert.equal((await (await fetch(base + `/api/learn/lessons/${lessonId}/experience`)).json()).available, true, "eski pleer ishlayveradi");
   delete process.env.CONTENT_IMPORT_TOKEN;
 });

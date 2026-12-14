@@ -263,6 +263,10 @@ export function registerClassZoom(app: Express) {
     const s = (await pool.query("SELECT * FROM cls_live_sessions WHERE id=$1", [id])).rows[0] || fail(404, "Jonli dars topilmadi");
     await needGroup(s.group_id, userOf(req));
     if (s.status !== "scheduled") fail(409, "Boshlangan yoki tugagan darsni o‘zgartirib bo‘lmaydi");
+    if (b.lessonId) {
+      const ok = await pool.query("SELECT 1 FROM cls_lessons l JOIN cls_groups g ON g.course_id=l.course_id WHERE l.id=$1 AND g.id=$2", [b.lessonId, s.group_id]);
+      if (!ok.rowCount) fail(400, "Dars bu kursga tegishli emas");
+    }
     if (s.zoom_meeting_id && (b.startsAt || b.durationMinutes || b.title))
       await api("PATCH", `/meetings/${s.zoom_meeting_id}`, {
         ...(b.title ? { topic: b.title } : {}),
@@ -272,9 +276,9 @@ export function registerClassZoom(app: Express) {
     const u = (
       await pool.query(
         `UPDATE cls_live_sessions SET title=COALESCE($2,title), starts_at=COALESCE($3,starts_at), duration_minutes=COALESCE($4,duration_minutes),
-                reminded_at=CASE WHEN $3::timestamptz IS NULL THEN reminded_at ELSE NULL END
+                reminded_at=CASE WHEN $3::timestamptz IS NULL THEN reminded_at ELSE NULL END, lesson_id=COALESCE($5,lesson_id)
           WHERE id=$1 RETURNING *`,
-        [id, b.title ?? null, b.startsAt ?? null, b.durationMinutes ?? null],
+        [id, b.title ?? null, b.startsAt ?? null, b.durationMinutes ?? null, b.lessonId ?? null],
       )
     ).rows[0];
     if (b.startsAt) await pool.query("DELETE FROM cls_live_reminders WHERE session_id=$1", [id]);

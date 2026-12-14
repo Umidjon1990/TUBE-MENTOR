@@ -224,7 +224,11 @@ async function timings(groupId: string) {
     const s = r.session;
     const ended = !!s && (s.status === "ended" || !!s.finalized_at);
     const quickOpens = s ? (ended ? new Date(s.ended_at || s.starts_at).getTime() + (s.ended_at ? 0 : s.duration_minutes * 60000) : null) : r.opens_at ? new Date(r.opens_at).getTime() : null;
-    const next = rows.slice(i + 1).find((x: any) => x.opens_at);
+    // Keyingi dars — sana bo'yicha (jadvalda darslar o'rni almashtirilgan bo'lsa ham muddat to'g'ri chiqadi).
+    const at = r.opens_at ? new Date(r.opens_at).getTime() : null;
+    const next = at == null
+      ? rows.slice(i + 1).find((x: any) => x.opens_at)
+      : rows.filter((x: any) => x.opens_at && new Date(x.opens_at).getTime() > at).sort((a: any, b: any) => new Date(a.opens_at).getTime() - new Date(b.opens_at).getTime())[0];
     // Jonli darsdan keyin: tezkor topshiriq ham, qolgan vazifalar ham — guruh muddati (task_hours, standart 48 soat).
     const mainDue = s && quickOpens ? quickOpens + (r.task_hours || 48) * H : next ? new Date(next.opens_at).getTime() : r.due_at ? new Date(r.due_at).getTime() : quickOpens ? quickOpens + 7 * 24 * H : null;
     map.set(r.id, { sessionId: s?.id || null, finalized: !!s?.finalized_at, recordingReady: s?.recording_state === "ready", quickOpens, quickDue: quickOpens ? quickOpens + (r.task_hours || 48) * H : null, mainDue, ended });

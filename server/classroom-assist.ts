@@ -12,7 +12,7 @@ import { billingInfo } from "./classroom-billing";
 import { lessonChain } from "./classroom-chain";
 import { lessonFlow } from "./classroom-flow";
 import { groupRole, groupStaff, notifyUsers, requireStaff, route, staffRole, ClassError } from "./classroom";
-import { CLASSIFY_PROMPT, CLASSIFY_SCHEMA, INTENTS, WRITE_PROMPT, assistEligible, buildFacts, checkReply, factsText, type Classified } from "./classroom-assist-facts";
+import { CLASSIFY_PROMPT, CLASSIFY_SCHEMA, INTENTS, WRITE_PROMPT, assistEligible, buildFacts, checkReply, factsText, refineIntent, type Classified } from "./classroom-assist-facts";
 
 const OFF = () => process.env.CLASS_ASSIST === "off";
 const MODEL = () => process.env.OPENAI_MODEL || "gpt-4o";
@@ -213,6 +213,8 @@ async function answer(m: any, kind: "dm" | "group") {
     c = { intent: "boshqa", lesson_number: null, screenshot_text: null, emotional: false, summary: String(m.body || "").slice(0, 200) };
   }
   if (!INTENTS.includes(c.intent)) c.intent = "boshqa";
+  const text = String(m.body || "");
+  c = refineIntent(c, text);
   const log = (path: string, extra: Record<string, unknown> = {}) =>
     pool.query("INSERT INTO cls_assist_log(group_id,user_id,action,detail) VALUES($1,$2,'answer',$3)", [g, student, JSON.stringify({ m: String(m.id), kind, intent: c.intent, lesson: c.lesson_number, shot: c.screenshot_text, summary: c.summary, path, ...extra })]).catch(() => undefined);
   if (c.intent === "rahmat") {
@@ -246,7 +248,7 @@ async function answer(m: any, kind: "dm" | "group") {
     await log("content", { reply: reply.slice(0, 1500) });
   } else {
     // 2) Faktlarni dastur tuzadi.
-    const f = await buildFacts(g, student, c, kind);
+    const f = await buildFacts(g, student, c, kind, text);
     if (f.restore) {
       const out: any = await runTool("restore_video_progress", { lesson_number: f.restore, reason: c.summary }, ctx);
       if (!out?.ok) {

@@ -66,7 +66,62 @@ Turlar:
 - taklif: yangi imkoniyat so'rash, taklif.
 - rahmat: rahmat, salom, «xop», «tushundim» — savol yo'q.
 - boshqa: boshqa yoki tushunarsiz.
-Skrinshot bo'lsa, AVVAL undagi xato yozuviga qarab turni aniqla (masalan, ekranda «Kamera va mikrofonga ruxsat bering» bo'lsa → kamera, ekrandagi dars sarlavhasidan dars raqamini ol). Oxirgi xabarga e'tibor ber; oldingi xabarlar faqat kontekst.`;
+Skrinshot bo'lsa, AVVAL undagi xato yozuviga qarab turni aniqla (masalan, ekranda «Kamera va mikrofonga ruxsat bering» bo'lsa → kamera, ekrandagi dars sarlavhasidan dars raqamini ol). Oxirgi xabarga e'tibor ber; oldingi xabarlar faqat kontekst. Oxirgi xabar faqat rahmat/salom bo'lsa — oldingi skrinshotdan qat'i nazar «rahmat». «Kameradan ko'z olib qochdingiz» — ruxsat xatosi emas, kamera nazorati ogohlantirishi. «Tinglash/savol-javob ochilmayapti» → holat (video emas). Darsga sababli kira olmaslik (kasallik, aza) → boshqa.`;
+
+/* ---------------- Turni dastur bilan aniqlashtirish ---------------- */
+// Kirill yozuvidagi xabarlarni (o'zbek kirill) lotinga o'tkazib, kalit so'zlarni bir xil qidiramiz.
+const CYR: Record<string, string> = {
+  а: "a", б: "b", в: "v", г: "g", д: "d", е: "e", ё: "yo", ж: "j", з: "z", и: "i", й: "y", к: "k", л: "l", м: "m", н: "n", о: "o", п: "p", р: "r",
+  с: "s", т: "t", у: "u", ф: "f", х: "x", ц: "ts", ч: "ch", ш: "sh", щ: "sh", ъ: "'", ы: "i", ь: "", э: "e", ю: "yu", я: "ya", ў: "o'", қ: "q", ғ: "g'", ҳ: "h",
+};
+export const latinize = (t: string) =>
+  t
+    .toLowerCase()
+    .replace(/[а-яёўқғҳ]/g, (ch) => CYR[ch] ?? ch)
+    .replace(/[‘’ʻʼ`´]/g, "'")
+    .replace(/\s+/g, " ");
+
+const THANKS_RE = /(rahmat|raxmat|rahmad|tashakkur|jazak|barakallo|rozi bo'?lsin|xo'?p|tushundim|hammasi (un|uchun|joyida|yaxshi|bo'ldi|ochildi))/;
+const PROBLEM_RE = /(ochilma|ishlama|ko'rinma|yuborilma|yuklanma|chiqyapti|chiqmayapti|bo'lmayapti|qilolma|qila olma|muammo|xato|yordam|qanday|nega|nimaga|\?)/;
+const EXCUSE_RE = /(sabab|uzr|kasal|bemor|balnitsa|bolnitsa|kasalxona|shifoxona|kira olma|kirolma|qatnasha olma|kelolma|azali|aza bo'l|ta'ziya)/;
+const AUDIO_ONLY_RE = /(ovozli|ovoz bilan|faqat ovoz|o'zimni ko'rsatmas|ozimni kursatmas|yuzimni ko'rsatmas|kamerasiz)/;
+const PROCTOR_RE = /(ko'z olib qoch|kameraga qaral|chetga qara|yuz kadrdan|kadrda boshqa)/;
+const PAY_LOCK_RE = /to'lov qilinmagani uchun|to'lov sababli|billing/;
+/** Talaba javob topshirgan deb aytyaptimi («jo'natdim», «yubordim», «topshirdim»). */
+export const SAYS_SENT_RE = /(jo'natdim|jonatdim|yubordim|topshirdim|yuborgan edim|jo'natgandim)/;
+
+/** AI ajratgan turni dastur qoidalari bilan tuzatish (o'tgan haftalardagi xatolar asosida). */
+export function refineIntent(c: Classified, text: string): Classified {
+  const t = latinize(text || "");
+  const shot = latinize(c.screenshot_text || "");
+  const out: Classified = { ...c };
+  // Sababli qoldirish so'rovi («kasalxonadamiz», «sababli qilib qo'ying», «aza») — «rahmat» emas, ustozga.
+  if (EXCUSE_RE.test(t) && ["rahmat", "boshqa", "holat", "muddat"].includes(out.intent)) {
+    if (out.intent === "rahmat") out.intent = "boshqa";
+    if (!/^SABABLI/.test(out.summary)) out.summary = "SABABLI: " + out.summary;
+    return out;
+  }
+  // Faqat minnatdorchilik («Hammasi uchun sizga rahmat») — oldingi skrinshot qanday bo'lmasin, javob kerak emas.
+  if (t && THANKS_RE.test(t) && !PROBLEM_RE.test(t)) {
+    out.intent = "rahmat";
+    return out;
+  }
+  // «Ovozli topshirsam bo'ladimi / o'zimni ko'rsatmasdan» — qoida bo'yicha savol, ustoz hal qiladi.
+  if (AUDIO_ONLY_RE.test(t) && ["yuborish", "kamera", "boshqa", "holat"].includes(out.intent)) {
+    out.intent = "taklif";
+    return out;
+  }
+  // Ekranda to'lov qulfi yozuvi — bu to'lov masalasi, video emas.
+  if (PAY_LOCK_RE.test(shot) && out.intent !== "tolov") {
+    out.intent = "tolov";
+    return out;
+  }
+  // «Tinglash / savol-javob / test ochilmayapti» — zanjir holati, video dars muammosi emas.
+  if (out.intent === "video" && /(tingla|savol-javob|savol javob|iboralar|mustahkam|tarjima|so'zlar|test|topshiriq)/.test(t + " " + shot) && !/(video ?dars|yozuv|qotyap|qora ekran|foiz)/.test(t)) {
+    out.intent = "holat";
+  }
+  return out;
+}
 
 /* ---------------- Faktlar ---------------- */
 export type Facts = {
@@ -92,10 +147,14 @@ const CAMERA_HELP = [
   "Keyin sahifani yangilang. Sayt Telegram ichida ochilgan bo'lsa — uni Chrome yoki Safari'da oching.",
 ];
 
+const PROCTOR_HELP =
+  "«Kameradan ko'z olib qochdingiz» — bu ruxsat xatosi emas, kamera nazorati ogohlantirishi: javob paytida kameraga qarab turing. 3 va undan ko'p marta ko'z olib qochilsa, vaqtning to'rtdan biridan ko'pi chetga qaralsa yoki kadrda boshqa odam ko'rinsa, video qayta yozishga qaytariladi; har bir ogohlantirish natijadan 5% kamaytiradi.";
+
 type LessonView = {
   pos: number;
   title: string;
   next: ChainStep | null;
+  after: string | null; // navbatdagidan keyin yopiq turgan topshiriq (u bajarilgach ochiladi)
   allDone: boolean;
   doneTitles: string[];
   blocked: string | null; // nega hech narsa ochiq emas
@@ -113,6 +172,7 @@ async function lessonViews(groupId: string, userId: string) {
     const steps = l.steps as any[];
     const next = chain.find((c) => c.open && !c.done) || null;
     const allDone = chain.length > 0 && chain.every((c) => c.done);
+    const after = next ? chain.slice(chain.indexOf(next) + 1).find((c) => !c.open && !c.done)?.title ?? null : null;
     const vid = steps.find((s) => s.key === "watch" && s.video);
     const rec = steps.find((s) => s.key === "watch" && !s.video);
     const quick = steps.find((s) => s.key === "quick");
@@ -132,6 +192,7 @@ async function lessonViews(groupId: string, userId: string) {
       pos: l.position,
       title: l.title,
       next,
+      after,
       allDone,
       doneTitles: chain.filter((c) => c.done).map((c) => short(c.title)),
       blocked,
@@ -148,6 +209,7 @@ function lessonLine(v: LessonView): string {
   if (v.next) {
     let s = `${v.pos}-dars: hozir navbatda ${quoteTitle(v.next.title)} — u OCHIQ, bajarishingiz mumkin.`;
     if (v.next.kind === "task" && /^Savol-javob/i.test(v.next.title)) s += " Uni yuborganingizdan keyin keyingi savol-javob o'zi ochiladi.";
+    else if (v.after) s += ` Undan keyingi ${quoteTitle(v.after)} shu topshiriq bajarilgach o'zi ochiladi.`;
     if (v.next.counted > 0 && v.next.max > 1) s += ` (Urinishlar: ${v.next.counted}/${v.next.max}.)`;
     if (v.overdue && v.due) s += ` Muddati ${when(v.due)} da o'tgan, lekin topshiriq yopilmaydi — hozir ham bajarsa bo'ladi (kechikkani uchun jarima bali bo'lishi mumkin).`;
     else if (v.due && v.due > Date.now()) s += ` Muddat: ${when(v.due)}.`;
@@ -157,7 +219,7 @@ function lessonLine(v: LessonView): string {
 }
 
 /** Faktlarni tuzish: hukmni dastur chiqaradi. */
-export async function buildFacts(groupId: string, userId: string, c: Classified, kind: "dm" | "group"): Promise<Facts> {
+export async function buildFacts(groupId: string, userId: string, c: Classified, kind: "dm" | "group", text = ""): Promise<Facts> {
   const f: Facts = { intent: c.intent, lines: [], lessons: new Set(), must: [], closed: new Set(), escalate: null, restore: null };
   if (kind === "group") {
     // Guruh chatida shaxsiy holat aytilmaydi — faqat umumiy qoida.
@@ -170,6 +232,13 @@ export async function buildFacts(groupId: string, userId: string, c: Classified,
   if (b?.locked) {
     f.lines.push(`To'lov muddati o'tgani uchun darslar vaqtincha yopilgan. «Kurs to'lovi» bo'limida chekni yuboring — tasdiqlangach darslar yana ochiladi.`);
     if (c.intent === "tolov") f.escalate = { category: "payment", summary: c.summary };
+    return f;
+  }
+  if (c.intent === "tolov" && PAY_LOCK_RE.test(latinize(c.screenshot_text || ""))) {
+    // Ekranda qulf, tizimda esa to'lov tasdiqlangan — eski sahifa yoki xato: ustoz tekshirsin.
+    f.lines.push("Tizimda to'lovingiz tasdiqlangan, darslaringiz hozir ochiq ko'rinadi. Sahifani yangilang (ilovani yopib qayta oching).");
+    f.lines.push("Shunda ham «To'lov qilinmagani uchun darslar yopildi» chiqsa — ekran rasmini yuboring.");
+    f.escalate = { category: "payment", summary: `Ekranda to'lov qulfi, tizimda to'lov ochiq: ${c.summary}` };
     return f;
   }
   const views = await lessonViews(groupId, userId);
@@ -189,12 +258,25 @@ export async function buildFacts(groupId: string, userId: string, c: Classified,
     });
 
   switch (c.intent) {
-    case "holat":
+    case "holat": {
       if (c.screenshot_text && /oldingi topshiriq/i.test(c.screenshot_text))
         f.lines.push("«Avval oldingi topshiriqni bajaring» — bu xato emas: topshiriqlar navbat bilan ochiladi, oldingisi bajarilgach keyingisi o'zi ochiladi.");
-      add(pick());
+      const vs = pick();
+      add(vs);
+      // «Jo'natdim» deydi, tizimda esa og'zaki topshiriq qabul qilinmagan — saqlangan videoni qayta yuborish yo'li.
+      const oral = vs.find((v) => v.next?.kind === "task");
+      if (oral?.next && SAYS_SENT_RE.test(latinize(text + " " + c.summary))) {
+        f.lines.push(`Tizimda ${quoteTitle(oral.next.title)} hali qabul qilinmagan. Yozilgan video telefoningizda saqlanadi — topshiriqni qayta oching va «Saqlangan videoni yuborish» tugmasini bosing.`);
+        f.escalate = { category: "bug", summary: `Og'zaki topshiriq yuborilmagan (${oral.pos}-dars, ${oral.next.title}): ${c.summary}` };
+      }
       break;
+    }
     case "kamera":
+      if (PROCTOR_RE.test(latinize(c.screenshot_text || "")) && !/(ruxsat|ochilma|ishlama)/.test(latinize(text))) {
+        f.lines.push(PROCTOR_HELP);
+        add(pick().slice(-1));
+        break;
+      }
       f.lines.push(...CAMERA_HELP);
       add(pick().slice(-1));
       f.lines.push("Shunda ham ishlamasa, qaysi telefon va brauzerdan kirayotganingizni yozing — ustozga yetkazaman.");
@@ -204,7 +286,10 @@ export async function buildFacts(groupId: string, userId: string, c: Classified,
       const v = vs.find((x) => x.video) || views.filter((x) => x.video && !x.allDone).slice(-1)[0];
       if (v?.video) {
         f.lessons.add(v.pos);
-        if (v.video.pct >= 90) f.lines.push(`${v.pos}-dars video darsi ${v.video.pct}% ko'rilgan — shart bajarilgan.`);
+        if (v.video.pct >= 90) {
+          f.lines.push(`${v.pos}-dars video darsi ${v.video.pct}% ko'rilgan — shart bajarilgan.`);
+          if (!v.allDone) add([v]); // video emas, keyingi topshiriq muammo bo'lishi mumkin — navbatdagisini ayt
+        }
         else if (v.video.pct >= 50) {
           f.restore = v.pos;
           f.lines.push(`${v.pos}-dars video darsini ${v.video.pct}% ko'rgansiz. Video muammosi sababli ko'rishingizni to'liq deb belgiladim — asosiy topshiriqlar ochildi.`);
@@ -237,8 +322,9 @@ export async function buildFacts(groupId: string, userId: string, c: Classified,
     case "rahmat":
       break;
     default:
-      f.escalate = { category: c.emotional ? "personal" : "unknown", summary: c.summary };
+      f.escalate = { category: c.emotional || /^SABABLI/.test(c.summary) ? "personal" : "unknown", summary: c.summary };
   }
+  if (/^SABABLI/.test(c.summary) && !f.escalate) f.escalate = { category: "personal", summary: c.summary };
   if (c.emotional && !f.escalate) f.escalate = { category: "personal", summary: c.summary };
   return f;
 }

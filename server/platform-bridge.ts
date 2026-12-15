@@ -1,5 +1,5 @@
 import type { Express, Request, Response, NextFunction } from 'express';
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
 import { pool } from './db';
 import { storage } from './storage';
 import { canSignIn, hashPassword, verifyPassword } from './auth';
@@ -193,6 +193,94 @@ export function registerPlatformBridge(app: Express) {
       if (!passcodeOk(req.body?.next)) return res.status(400).json({ message: 'Yangi kod kamida 4 ta belgidan iborat bo‘lsin' });
       if (!verifyPassword(String(req.body?.current || ''), user.passwordHash)) return res.status(400).json({ message: 'Joriy kirish kodi noto‘g‘ri' });
       await pool.query('UPDATE users SET password_hash=$1,updated_at=now() WHERE id=$2', [hashPassword(req.body.next), user.id]);
+      res.json({ success: true });
+    } catch (error) { next(error); }
+  });
+  // ── Telefon + Telegram kodi (mobil ilova va sayt) ──
+  // 1) Qurilma so'rov ochadi (start): nonce faqat shu qurilmada turadi va botga havola bo'lib ketadi.
+  // 2) O'quvchi botda o'z kontaktini yuboradi (confirm — sayt serveridagi bot chaqiradi): raqam Telegram tomonidan tasdiqlangan.
+  //    Hisob topilsa, 6 xonali bir martalik kod Telegram'ga yuboriladi (5 daqiqa).
+  // 3) Kod shu qurilmada kiritiladi yoki botdagi «Ilovaga qaytish» tugmasi bilan ochiladi (exchange) → 90 kunlik sessiya.
+  // Kod faqat nonce egasi bo'lgan qurilmada ishlaydi; begona havolani tasdiqlagan odam o'z kodini boshqa qurilmaga bermaydi.
+  const NONCE = /^[A-Za-z0-9_-]{32}$/;
+  app.post('/api/platform/auth/tg/start', requireService, async (req, res, next) => {
+    try {
+      const phone = normPhone(req.body?.phone);
+      if (!phone) return res.status(400).json({ message: 'Telefon raqamni to‘liq yozing, masalan +998 90 123 45 67' });
+      await pool.query("DELETE FROM tg_login_requests WHERE expires_at < now() - interval '1 day'");
+      const recent = await pool.query("SELECT count(*)::int AS n FROM tg_login_requests WHERE phone=$1 AND created_at > now() - interval '15 minutes'", [phone]);
+      if (recent.rows[0].n >= 5) {
+        res.set('Retry-After', '900');
+        return res.status(429).json({ message: 'Ko‘p urinish bo‘ldi. 15 daqiqadan keyin qayta urinib ko‘ring.' });
+      }
+      const nonce = randomBytes(24).toString('base64url');
+      await pool.query("INSERT INTO tg_login_requests(nonce_hash,phone,expires_at) VALUES($1,$2,now()+interval '10 minutes')", [hash(nonce), phone]);
+      res.json({ nonce, phone });
+    } catch (error) { next(error); }
+  });
+  app.post('/api/platform/auth/tg/confirm', requireService, async (req, res, next) => {
+    try {
+      const nonce = String(req.body?.nonce || '');
+      const telegramId = String(req.body?.telegramId || '');
+      const phone = normPhone(req.body?.phone);
+      if (!NONCE.test(nonce) || !/^\d{3,20}$/.test(telegramId)) return res.status(400).json({ reason: 'bad', message: 'So‘rov noto‘g‘ri' });
+      const row = (await pool.query('SELECT phone,status FROM tg_login_requests WHERE nonce_hash=$1 AND expires_at>now()', [hash(nonce)])).rows[0];
+      if (!row) return res.status(410).json({ reason: 'expired', message: 'So‘rov eskirgan. Ilovada qaytadan «Kod olish»ni bosing.' });
+      if (!phone || phone !== row.phone) return res.status(409).json({ reason: 'phone_mismatch', message: 'Ilovaga yozilgan raqam Telegram raqamingizga mos emas.' });
+      let found = await pool.query('SELECT id FROM users WHERE phone=$1', [phone]);
+      if (!found.rowCount) found = await pool.query('SELECT id FROM users WHERE telegram_id=$1', [telegramId]);
+      const user = found.rowCount ? await storage.getUser(found.rows[0].id) : undefined;
+      if (!user || !user.isActive || user.isGuest || !canSignIn(user)) {
+        await pool.query("UPDATE tg_login_requests SET status='unknown',telegram_id=$2 WHERE nonce_hash=$1", [hash(nonce), telegramId]);
+        return res.status(404).json({ reason: 'not_found', message: 'Bu raqam bilan hisob topilmadi.' });
+      }
+      // Telegram orqali kirgan, lekin raqami yozilmagan hisobga tasdiqlangan raqam va Telegram ID bog'lanadi.
+      if (!user.phone) await pool.query('UPDATE users SET phone=$2,updated_at=now() WHERE id=$1 AND phone IS NULL AND NOT EXISTS (SELECT 1 FROM users u WHERE u.phone=$2)', [user.id, phone]);
+      if (!user.telegramId) await pool.query('UPDATE users SET telegram_id=$2 WHERE id=$1 AND telegram_id IS NULL AND NOT EXISTS (SELECT 1 FROM users u WHERE u.telegram_id=$2)', [user.id, telegramId]);
+      const code = String(randomInt(0, 1000000)).padStart(6, '0');
+      await pool.query(
+        "UPDATE tg_login_requests SET status='approved',user_id=$2,code_hash=$3,attempts=0,telegram_id=$4,expires_at=now()+interval '5 minutes' WHERE nonce_hash=$1",
+        [hash(nonce), user.id, hash(nonce + ':' + code), telegramId],
+      );
+      res.json({ code, fullName: user.fullName });
+    } catch (error) { next(error); }
+  });
+  app.post('/api/platform/auth/tg/exchange', requireService, async (req, res, next) => {
+    try {
+      const nonce = String(req.body?.nonce || '');
+      const code = String(req.body?.code || '').replace(/\D/g, '');
+      if (!NONCE.test(nonce) || !/^\d{6}$/.test(code)) return res.status(400).json({ message: 'Kodni tekshiring: 6 ta raqam' });
+      const row = (await pool.query("SELECT user_id,code_hash,attempts,phone FROM tg_login_requests WHERE nonce_hash=$1 AND expires_at>now()", [hash(nonce)])).rows[0];
+      if (!row || !row.code_hash) return res.status(410).json({ message: 'Kod eskirgan yoki hali tasdiqlanmagan. Telegram’dagi botda kontaktingizni yuboring.' });
+      if (hash(nonce + ':' + code) !== row.code_hash) {
+        if (row.attempts + 1 >= 5) await pool.query('DELETE FROM tg_login_requests WHERE nonce_hash=$1', [hash(nonce)]);
+        else await pool.query('UPDATE tg_login_requests SET attempts=attempts+1 WHERE nonce_hash=$1', [hash(nonce)]);
+        return res.status(401).json({ message: row.attempts + 1 >= 5 ? 'Ko‘p marta noto‘g‘ri. Qaytadan kod oling.' : 'Kod noto‘g‘ri' });
+      }
+      await pool.query('DELETE FROM tg_login_requests WHERE nonce_hash=$1', [hash(nonce)]);
+      const user = await storage.getUser(row.user_id);
+      if (!user?.isActive) return res.status(403).json({ message: 'Hisob bloklangan' });
+      await pool.query('UPDATE users SET last_login_at=now() WHERE id=$1', [user.id]);
+      await pool.query('DELETE FROM phone_login_attempts WHERE phone=$1', [row.phone]);
+      res.json(await sessionFor(user));
+    } catch (error) { next(error); }
+  });
+  // ── O'quvchi o'z hisobini o'chiradi (App Store / Play Market talabi) ──
+  // Shaxsiy ma'lumotlar (ism, telefon, email, Google/Telegram bog'lanishi, kod) o'chiriladi, hisob o'chiq bo'ladi,
+  // barcha sessiyalar yopiladi. Natijalar ismsiz qoladi. O'qituvchi va admin hisoblari admin orqali o'chiriladi.
+  app.post('/api/platform/me/delete', requireService, async (req, res, next) => {
+    try {
+      const user = res.locals.validatedUser as User | undefined;
+      if (!user || res.locals.viewAs) return res.status(401).json({ message: 'Hisobga qayta kiring' });
+      if (user.role !== 'student' || user.isTest) return res.status(403).json({ message: 'O‘qituvchi va admin hisoblari admin orqali o‘chiriladi' });
+      if (String(req.body?.confirm || '').trim().toUpperCase() !== 'O‘CHIRISH') return res.status(400).json({ message: 'Tasdiqlash so‘zini yozing' });
+      await pool.query(
+        `UPDATE users SET full_name='O‘chirilgan hisob', username='deleted_'||id, email=NULL, google_id=NULL, telegram_id=NULL, phone=NULL,
+           password_hash=$2, is_active=false, session_version=session_version+1, updated_at=now() WHERE id=$1`,
+        [user.id, hashPassword(randomBytes(32).toString('hex'))],
+      );
+      await pool.query('UPDATE platform_sessions SET revoked_at=now() WHERE user_id=$1 AND revoked_at IS NULL', [user.id]);
+      await pool.query('DELETE FROM tg_login_requests WHERE user_id=$1', [user.id]);
       res.json({ success: true });
     } catch (error) { next(error); }
   });

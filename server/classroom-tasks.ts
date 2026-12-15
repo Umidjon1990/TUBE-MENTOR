@@ -272,6 +272,12 @@ export async function submitRecitation(input: { groupId: string; taskId: string;
   const state = (await lessonStates(input.groupId, input.userId, teacher)).find((s) => s.id === task.lesson_id) || fail(404, "Vazifa bu guruhga tegishli emas");
   if (!state.unlocked) fail(403, "Bu dars hali ochilmagan");
   // Topshiriqlar zanjiri: oldingi topshiriqlar bajarilmaguncha video qabul qilinmaydi.
+  // Oraliq nazorat og'zaki savoli: faqat tizim bergan savolga, nazorat yopilgunicha (yuborish uchun 15 daqiqa qo'shimcha).
+  if (task.pool && !teacher && !(await pool.query("SELECT is_test FROM users WHERE id=$1", [input.userId])).rows[0]?.is_test) {
+    const pick = (await pool.query("SELECT task_id,starts FROM cls_task_picks WHERE lesson_id=$1 AND group_id=$2 AND user_id=$3", [task.lesson_id, input.groupId, input.userId])).rows[0];
+    if (!pick || pick.task_id !== task.id || pick.starts < 1) fail(403, "Bu savol sizga berilmagan. Sahifani yangilang");
+    if (state.due_at && Date.now() > new Date(state.due_at).getTime() + 15 * 60_000) fail(403, "Nazorat vaqti tugagan");
+  }
   const blocked = await (await import("./classroom-chain")).chainGate(input.groupId, task.lesson_id, input.userId, `task:${task.id}`, teacher);
   if (blocked) fail(403, blocked);
   if (!input.audio.length || input.audio.length > MAX_AUDIO) fail(413, "Audio hajmi juda katta");

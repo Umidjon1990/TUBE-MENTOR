@@ -410,7 +410,9 @@ export async function lessonFlow(groupId: string, userId: string, teacher: boole
   const excuses = new Map<string, string>((await pool.query("SELECT session_id,status FROM cls_excuses WHERE user_id=$1 AND session_id = ANY($2::uuid[])", [userId, sessionIds])).rows.map((r: any) => [r.session_id, r.status]));
   const late = new Set((await pool.query("SELECT DISTINCT lesson_id FROM cls_attempts WHERE group_id=$1 AND user_id=$2 AND submitted_at IS NOT NULL AND NOT late", [groupId, userId])).rows.map((r: any) => r.lesson_id));
   const tasks = new Map<string, { total: number; done: number }>((await pool.query(
-    `SELECT t.lesson_id, count(*)::int AS total, count(*) FILTER (WHERE EXISTS(SELECT 1 FROM cls_submissions s WHERE s.task_id=t.id AND s.group_id=$1 AND s.user_id=$2 AND s.status IN ('submitted','graded')))::int AS done
+    `SELECT t.lesson_id, (count(*) FILTER (WHERE NOT t.pool) + COALESCE(bool_or(t.pool),false)::int)::int AS total,
+            (count(*) FILTER (WHERE NOT t.pool AND EXISTS(SELECT 1 FROM cls_submissions s WHERE s.task_id=t.id AND s.group_id=$1 AND s.user_id=$2 AND s.status IN ('submitted','graded')))
+             + COALESCE(bool_or(t.pool AND EXISTS(SELECT 1 FROM cls_submissions s WHERE s.task_id=t.id AND s.group_id=$1 AND s.user_id=$2 AND s.status IN ('submitted','graded'))),false)::int)::int AS done
        FROM cls_tasks t JOIN cls_lessons l ON l.id=t.lesson_id JOIN cls_groups g ON g.course_id=l.course_id WHERE g.id=$1 GROUP BY t.lesson_id`,
     [groupId, userId],
   )).rows.map((r: any) => [r.lesson_id, { total: r.total, done: r.done }]));

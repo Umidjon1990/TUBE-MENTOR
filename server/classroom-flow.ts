@@ -212,7 +212,7 @@ type Timing = { sessionId: string | null; finalized: boolean; recordingReady: bo
 /** Har dars uchun: bog'langan jonli dars, tezkor topshiriq ochilishi/muddati, asosiy topshiriq muddati. */
 async function timings(groupId: string) {
   const rows = (await pool.query(
-    `SELECT l.id, l.position, gl.opens_at, gl.due_at, g.task_hours,
+    `SELECT l.id, l.position, gl.opens_at, gl.due_at, gl.tasks_due_at, g.task_hours,
             (SELECT row_to_json(s) FROM (SELECT id,starts_at,started_at,ended_at,duration_minutes,status,finalized_at,recording_state FROM cls_live_sessions s
                WHERE s.group_id=COALESCE(g.video_of,g.id) AND s.lesson_id=l.id AND s.status<>'cancelled' ORDER BY s.starts_at DESC LIMIT 1) s) AS session
        FROM cls_groups g JOIN cls_lessons l ON l.course_id=g.course_id LEFT JOIN cls_group_lessons gl ON gl.group_id=COALESCE(g.video_of,g.id) AND gl.lesson_id=l.id
@@ -230,8 +230,11 @@ async function timings(groupId: string) {
       ? rows.slice(i + 1).find((x: any) => x.opens_at)
       : rows.filter((x: any) => x.opens_at && new Date(x.opens_at).getTime() > at).sort((a: any, b: any) => new Date(a.opens_at).getTime() - new Date(b.opens_at).getTime())[0];
     // Jonli darsdan keyin: tezkor topshiriq ham, qolgan vazifalar ham — guruh muddati (task_hours, standart 48 soat).
-    const mainDue = s && quickOpens ? quickOpens + (r.task_hours || 48) * H : next ? new Date(next.opens_at).getTime() : r.due_at ? new Date(r.due_at).getTime() : quickOpens ? quickOpens + 7 * 24 * H : null;
-    map.set(r.id, { sessionId: s?.id || null, finalized: !!s?.finalized_at, recordingReady: s?.recording_state === "ready", quickOpens, quickDue: quickOpens ? quickOpens + (r.task_hours || 48) * H : null, mainDue, ended });
+    // O'qituvchi shu dars uchun muddatni o'zi belgilagan bo'lsa (masalan uzaytirgan) — tezkor va asosiy topshiriq muddati shu.
+    const override = r.tasks_due_at ? new Date(r.tasks_due_at).getTime() : null;
+    const mainDue = override ?? (s && quickOpens ? quickOpens + (r.task_hours || 48) * H : next ? new Date(next.opens_at).getTime() : r.due_at ? new Date(r.due_at).getTime() : quickOpens ? quickOpens + 7 * 24 * H : null);
+    const quickDue = override ?? (quickOpens ? quickOpens + (r.task_hours || 48) * H : null);
+    map.set(r.id, { sessionId: s?.id || null, finalized: !!s?.finalized_at, recordingReady: s?.recording_state === "ready", quickOpens, quickDue, mainDue, ended });
   });
   return map;
 }
@@ -336,7 +339,7 @@ export async function penalizeOverdue(now = Date.now()) {
              AND NOT EXISTS(SELECT 1 FROM cls_quick_attempts a WHERE a.group_id=$1 AND a.lesson_id=$2 AND a.user_id=m.user_id AND a.submitted_at <= $3)`,
           [g.id, lessonId, new Date(x.quickDue), x.sessionId],
         )).rows;
-        for (const r of late) await addPenalty(g.id, r.user_id, "quick", lessonId, "Tezkor topshiriq muddatida (dars tugagach 48 soat ichida) bajarilmadi", now);
+        for (const r of late) await addPenalty(g.id, r.user_id, "quick", lessonId, "Tezkor topshiriq muddatida bajarilmadi", now);
       }
       if (main.has(lessonId) && x.mainDue && x.mainDue < now && x.mainDue > now - 48 * H) {
         const late = (await pool.query(

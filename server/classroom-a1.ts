@@ -245,7 +245,15 @@ export const importSchema = z.object({
   kind: z.enum(["lesson", "midterm", "final"]).default("lesson"),
   body: z.string().max(50000).default(""),
   passPercent: z.number().int().min(0).max(100).default(80),
-  quiz: z.object({ questions: z.array(questionSchema).min(1).max(100), maxAttempts: z.number().int().min(1).max(20).default(3), timeLimitMinutes: z.number().int().min(1).max(240).nullable().default(null) }).nullable().default(null),
+  quiz: z.object({
+    questions: z.array(questionSchema).min(1).max(400),
+    maxAttempts: z.number().int().min(1).max(20).default(3),
+    timeLimitMinutes: z.number().int().min(1).max(240).nullable().default(null),
+    /** Oraliq nazorat: bankdan har bo'lim (savoldagi pool) bo'yicha nechta savol tanlanadi. */
+    draw: z.record(z.string().max(40), z.number().int().min(0).max(100)).nullable().default(null),
+    /** Imtihon rejimi: 1 urinish, mashq yo'q, yopilish vaqti, natija e'lon qilinadi. */
+    exam: z.boolean().default(false),
+  }).nullable().default(null),
   quick: z.object({ questions: z.array(questionSchema).min(1).max(100) }).nullable().default(null),
   parts: z.array(partSchema).max(10).default([]),
   tasks: z.array(z.object({
@@ -267,7 +275,11 @@ export const importSchema = z.object({
     mode: z.enum(["recite", "speak"]).default("recite"),
     /** Eng kam davomiylik, soniya (speak uchun, masalan 50). */
     minSeconds: z.number().int().min(0).max(300).default(0),
-  })).max(10).default([]),
+    /** Oraliq nazorat: savollar to'plami — o'quvchiga bittasi tasodifiy beriladi. */
+    pool: z.boolean().default(false),
+    /** Savol ko'rsatilgach tayyorgarlik (soniya), so'ng yozish o'zi boshlanadi. */
+    prepSeconds: z.number().int().min(0).max(60).default(0),
+  })).max(30).default([]),
 });
 
 type ImportLesson = z.infer<typeof importSchema>;
@@ -337,9 +349,9 @@ async function importLesson(c: Db, courseId: string, b: ImportLesson) {
   }
   if (b.quiz) {
     await c.query(
-      `INSERT INTO cls_quizzes(lesson_id,questions,time_limit_minutes,max_attempts) VALUES($1,$2,$3,$4)
-       ON CONFLICT(lesson_id) DO UPDATE SET questions=EXCLUDED.questions,time_limit_minutes=EXCLUDED.time_limit_minutes,max_attempts=EXCLUDED.max_attempts,updated_at=now()`,
-      [lessonId, JSON.stringify(b.quiz.questions), b.quiz.timeLimitMinutes, b.quiz.maxAttempts],
+      `INSERT INTO cls_quizzes(lesson_id,questions,time_limit_minutes,max_attempts,draw,exam) VALUES($1,$2,$3,$4,$5,$6)
+       ON CONFLICT(lesson_id) DO UPDATE SET questions=EXCLUDED.questions,time_limit_minutes=EXCLUDED.time_limit_minutes,max_attempts=EXCLUDED.max_attempts,draw=EXCLUDED.draw,exam=EXCLUDED.exam,updated_at=now()`,
+      [lessonId, JSON.stringify(b.quiz.questions), b.quiz.timeLimitMinutes, b.quiz.maxAttempts, b.quiz.draw ? JSON.stringify(b.quiz.draw) : null, b.quiz.exam],
     );
   }
   if (b.quick) {
@@ -385,12 +397,12 @@ async function importLesson(c: Db, courseId: string, b: ImportLesson) {
         )
       ).rows[0];
     if (ex) {
-      await c.query("UPDATE cls_tasks SET title=$14,text_ar=$2,max_seconds=$3,max_score=$4,proctor=$5,pass_percent=$6,shadow=$7,prompt_ar=$8,prompt_uz=$9,text_uz=$10,video=$11,mode=$12,min_seconds=$13 WHERE id=$1", [ex.id, t.textAr, t.maxSeconds, t.maxScore, t.proctor, t.passPercent, t.shadow, t.promptAr || null, t.promptUz || null, JSON.stringify(t.textUz), t.video, t.mode, t.minSeconds, t.title]);
+      await c.query("UPDATE cls_tasks SET title=$14,text_ar=$2,max_seconds=$3,max_score=$4,proctor=$5,pass_percent=$6,shadow=$7,prompt_ar=$8,prompt_uz=$9,text_uz=$10,video=$11,mode=$12,min_seconds=$13,pool=$15,prep_seconds=$16 WHERE id=$1", [ex.id, t.textAr, t.maxSeconds, t.maxScore, t.proctor, t.passPercent, t.shadow, t.promptAr || null, t.promptUz || null, JSON.stringify(t.textUz), t.video, t.mode, t.minSeconds, t.title, t.pool, t.prepSeconds]);
       keepTasks.push(ex.id);
     } else
       keepTasks.push((await c.query(
-        "INSERT INTO cls_tasks(lesson_id,kind,title,text_ar,max_seconds,max_score,proctor,pass_percent,shadow,prompt_ar,prompt_uz,text_uz,video,mode,min_seconds) VALUES($1,'recitation',$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING id",
-        [lessonId, t.title, t.textAr, t.maxSeconds, t.maxScore, t.proctor, t.passPercent, t.shadow, t.promptAr || null, t.promptUz || null, JSON.stringify(t.textUz), t.video, t.mode, t.minSeconds],
+        "INSERT INTO cls_tasks(lesson_id,kind,title,text_ar,max_seconds,max_score,proctor,pass_percent,shadow,prompt_ar,prompt_uz,text_uz,video,mode,min_seconds,pool,prep_seconds) VALUES($1,'recitation',$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING id",
+        [lessonId, t.title, t.textAr, t.maxSeconds, t.maxScore, t.proctor, t.passPercent, t.shadow, t.promptAr || null, t.promptUz || null, JSON.stringify(t.textUz), t.video, t.mode, t.minSeconds, t.pool, t.prepSeconds],
       )).rows[0].id);
   }
   await c.query("DELETE FROM cls_tasks WHERE lesson_id=$1 AND NOT (id = ANY($2::uuid[]))", [lessonId, keepTasks]);

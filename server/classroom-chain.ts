@@ -13,6 +13,8 @@ export const QUICK_PASS = 80;
 
 export type ChainStep = {
   key: string; // quick | main | part:<id> | task:<id>
+  /** Oraliq nazorat og'zaki savoli (bir nechta savoldan bittasi). */
+  pool?: boolean;
   title: string;
   kind: "quick" | "main" | "part" | "task";
   counted: number;
@@ -79,14 +81,23 @@ export async function lessonChain(groupId: string, lessonId: string, userId: str
        FROM cls_parts p WHERE p.lesson_id=$1 AND ${PREVIEW_OK("p", "$2", "$3")} ORDER BY p.position, p.created_at`,
     [lessonId, groupId, userId],
   )).rows;
-  const tasks = (await pool.query(
-    `SELECT t.id,t.title,t.mode,
+  const allTasks = (await pool.query(
+    `SELECT t.id,t.title,t.mode,t.pool,
             EXISTS(SELECT 1 FROM cls_submissions s WHERE s.task_id=t.id AND s.group_id=$2 AND s.user_id=$3 AND s.status IN ('submitted','graded','returned')) AS sent
        FROM cls_tasks t WHERE t.lesson_id=$1`,
     [lessonId, groupId, userId],
   )).rows.sort(taskOrder);
+  // Oraliq nazorat: og'zaki savollar to'plamidan o'quvchiga bittasi — zanjirda bitta qadam.
+  const tasks = allTasks.filter((t: any) => !t.pool);
+  const pooled = allTasks.filter((t: any) => t.pool);
+  if (pooled.length) {
+    const pick = (await pool.query("SELECT task_id FROM cls_task_picks WHERE lesson_id=$1 AND group_id=$2 AND user_id=$3", [lessonId, groupId, userId])).rows[0];
+    const sent = pooled.find((t: any) => t.sent);
+    const rep = sent || pooled.find((t: any) => t.id === pick?.task_id) || pooled[0];
+    tasks.push({ ...rep, title: "Og‘zaki savol", sent: !!sent, pool: true });
+  }
   const part = (p: any) => add(`part:${p.id}`, "part", p.title, p.counted, p.best, p.pass_percent, Math.min(COUNTED, p.max_attempts || COUNTED));
-  const task = (t: any) => steps.push({ key: `task:${t.id}`, kind: "task", title: t.title, counted: t.sent ? 1 : 0, max: 1, best: null, pass: 0, passed: t.sent, exhausted: false, done: t.sent });
+  const task = (t: any) => steps.push({ key: `task:${t.id}`, kind: "task", title: t.title, counted: t.sent ? 1 : 0, max: 1, best: null, pass: 0, passed: t.sent, exhausted: false, done: t.sent, ...(t.pool ? { pool: true } : {}) });
 
   // Tartib o'quvchi sahifasidagi bo'limlar tartibi bilan bir xil.
   if (parts.some((p: any) => p.section)) {

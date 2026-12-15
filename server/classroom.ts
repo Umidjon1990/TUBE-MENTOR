@@ -650,6 +650,20 @@ export function registerClassroom(app: Express) {
     if (!r.rowCount) fail(404, "A’zo topilmadi");
   }));
   /** Jadval: har bir dars uchun ochilish va muddat; yoki boshlanish sanasi + hafta kunlari bilan avtomatik. */
+  /** Bitta dars topshiriqlari muddatini belgilash/uzaytirish (null — odatdagi muddatga qaytarish). */
+  app.put(P + "/admin/groups/:id/lessons/:lessonId/deadline", requireStaff, route(async (req) => {
+    const id = uuid.parse(req.params.id), lessonId = uuid.parse(req.params.lessonId);
+    await needGroup(id, userOf(req));
+    const b = z.object({ tasksDueAt: z.string().datetime({ offset: true }).nullable() }).parse(req.body);
+    const r = await pool.query(
+      `INSERT INTO cls_group_lessons(group_id,lesson_id,tasks_due_at)
+         SELECT g.id,l.id,$3 FROM cls_groups g JOIN cls_lessons l ON l.course_id=g.course_id WHERE g.id=$1 AND l.id=$2
+       ON CONFLICT(group_id,lesson_id) DO UPDATE SET tasks_due_at=EXCLUDED.tasks_due_at RETURNING tasks_due_at`,
+      [id, lessonId, b.tasksDueAt],
+    );
+    if (!r.rowCount) fail(404, "Dars bu guruh kursida topilmadi");
+    return { tasksDueAt: r.rows[0].tasks_due_at };
+  }));
   app.put(P + "/admin/groups/:id/schedule", requireStaff, route(async (req) => {
     const id = uuid.parse(req.params.id);
     await needGroup(id, userOf(req));

@@ -576,7 +576,19 @@ export function registerClassroomA1(app: Express) {
     const groupId = uuid.parse(req.params.id), uid = userOf(req);
     if (!(await isTestUser(uid))) fail(403, "Faqat sinov hisobi uchun");
     await membership(groupId, uid);
+    // Faqat bitta dars (masalan, oraliq nazoratni qayta sinash) — shu darsning natijalari va og'zaki savol tanlovi.
+    const lessonId = req.body?.lessonId ? uuid.parse(req.body.lessonId) : null;
+    if (lessonId) {
+      for (const sql of [
+        "DELETE FROM cls_attempts WHERE group_id=$1 AND user_id=$2 AND lesson_id=$3",
+        "DELETE FROM cls_quick_attempts WHERE group_id=$1 AND user_id=$2 AND lesson_id=$3",
+        "DELETE FROM cls_submissions WHERE group_id=$1 AND user_id=$2 AND task_id IN (SELECT id FROM cls_tasks WHERE lesson_id=$3)",
+        "DELETE FROM cls_task_picks WHERE group_id=$1 AND user_id=$2 AND lesson_id=$3",
+      ]) await pool.query(sql, [groupId, uid, lessonId]);
+      return { reset: true };
+    }
     for (const sql of [
+      "DELETE FROM cls_task_picks WHERE group_id=$1 AND user_id=$2",
       "DELETE FROM cls_attempts WHERE group_id=$1 AND user_id=$2",
       "DELETE FROM cls_quick_attempts WHERE group_id=$1 AND user_id=$2",
       "DELETE FROM cls_part_attempts WHERE group_id=$1 AND user_id=$2",

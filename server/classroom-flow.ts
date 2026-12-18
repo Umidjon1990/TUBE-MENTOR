@@ -212,7 +212,9 @@ export async function warnLateJoiners(now = Date.now()) {
 /* ---------------- Dars bosqichlari ---------------- */
 const TZ_OFFSET = 5 * H; // Toshkent (UTC+5, yozgi vaqt yo'q)
 /** Juma kuni (Toshkent vaqti) o'tgan jonli dars → vazifalar keyingi dushanba 23:00 gacha; boshqa kunlar — null. */
+const FRIDAY_RULE_FROM = Date.parse("2026-12-18T00:00:00+05:00"); // qoida shu kundan; oldingi darslar muddati (va jarimalari) o'zgarmaydi
 export function fridayDue(startsAt: number | string | Date): number | null {
+  if (new Date(startsAt).getTime() < FRIDAY_RULE_FROM) return null;
   const local = new Date(new Date(startsAt).getTime() + TZ_OFFSET);
   if (local.getUTCDay() !== 5) return null;
   local.setUTCDate(local.getUTCDate() + 3);

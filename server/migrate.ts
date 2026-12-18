@@ -81,6 +81,7 @@ export async function migrateDatabase() {
       "0066_midterm_exam.sql",
       "0067_tg_login.sql",
       "0068_test_midterm_reset.sql",
+      "0069_first_attempt.sql",
     ]) {
       const exists = await client.query(
         "SELECT 1 FROM tube_migrations WHERE name=$1",

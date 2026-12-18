@@ -63,7 +63,8 @@ export function choosePaper(bank: any[], draw: Record<string,number> | null, see
   if (sections) {
     let pos = 0;
     return sections.flatMap(({count}) => {
-      const group = bank.slice(pos,pos+=count);
+      const group = bank.slice(pos,pos+count);
+      pos+=count;
       const selected = new Set(pick(group,paperSize(count,source)));
       return group.filter(q=>selected.has(q));
     });
@@ -81,7 +82,7 @@ export function choosePaper(bank: any[], draw: Record<string,number> | null, see
     const count = Math.floor(exact);
     const spare = pick(items,items.length);
     return {spare,count,remainder:exact-count,seen:seen.get(identity(spare[count]).version)||0,tie:randomInt(2**30)};
-  }).sort((a,b)=>b.remainder-a.remainder || a.seen-b.seen || a.tie-b.tie);
+  }).sort((a,b)=>a.seen-b.seen || b.remainder-a.remainder || a.tie-b.tie);
   const left = n-plan.reduce((sum,x)=>sum+x.count,0);
   return plan.flatMap((x,i)=>x.spare.slice(0,x.count+Number(i<left)));
 }
@@ -121,7 +122,7 @@ export async function startPaper(kind: Kind, group: string, target: string, uid:
       }
       const edited = bank.map(q=>{
         const edit = edits.get(fingerprint(q));
-        return edit ? {...edit, pool:q.pool, ...(q.img ? {img:q.img} : {})} : q;
+        return edit ? {...edit, topic:q.topic ?? edit.topic, pool:q.pool, ...(q.img ? {img:q.img} : {})} : q;
       });
       const {questions,layout,media} = build(practice,exposure(history),edited,source);
       const part = kind === "part";

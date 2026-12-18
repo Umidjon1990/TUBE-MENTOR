@@ -1,3 +1,4 @@
+import { startPaper, choosePaper, paperSize } from "./classroom-bank";
 // A1 kursi (kitob asosidagi darslar): asosiy topshiriqning qo'shimcha qismlari, so'z boyligi, ovoz va import.
 // • Qism (cls_parts): kind "quiz" — mustahkamlash yoki tarjima testi (savollar data.questions da);
 //   kind "vocab" — so'zlar (data.words). O'quvchi avval so'zlarni yodlaydi, keyin so'z imtihoni ochiladi.
@@ -153,7 +154,8 @@ export async function partsFor(lessonId: string, groupId: string, userId: string
   const rows = (
     await pool.query(
       `SELECT p.id,p.kind,p.title,p.pass_percent,p.max_attempts,
-              CASE WHEN p.kind='vocab' THEN jsonb_array_length(p.data->'words') ELSE jsonb_array_length(p.data->'questions') END AS count,
+              CASE WHEN p.kind='vocab' THEN COALESCE(NULLIF(jsonb_array_length(p.data->'exam'),0),jsonb_array_length(p.data->'words')) ELSE jsonb_array_length(p.data->'questions') END AS count,
+              (SELECT source_key FROM cls_lessons WHERE id=p.lesson_id) AS source_key, p.data->'sections' AS sections,
               COALESCE((p.data->>'previewOnly')::boolean,false) AS preview_only,
               (SELECT max(a.percent) FROM cls_part_attempts a WHERE a.part_id=p.id AND a.group_id=$2 AND a.user_id=$3 AND a.submitted_at IS NOT NULL)::int AS best,
               (SELECT count(*) FROM cls_part_attempts a WHERE a.part_id=p.id AND a.group_id=$2 AND a.user_id=$3 AND a.submitted_at IS NOT NULL AND NOT a.practice)::int AS attempts,
@@ -164,7 +166,7 @@ export async function partsFor(lessonId: string, groupId: string, userId: string
     )
   ).rows;
   return rows.map((r: any) => ({
-    id: r.id, kind: r.kind, title: r.title, passPercent: r.pass_percent, maxAttempts: r.max_attempts, count: r.count,
+    id: r.id, kind: r.kind, title: r.title, passPercent: r.pass_percent, maxAttempts: 1, count: r.kind==="listening" && r.sections ? r.sections.reduce((n:number,s:any)=>n+paperSize(s.count,r.source_key),0) : paperSize(r.count,r.source_key),
     best: r.best, attempts: r.attempts, passed: r.best !== null && r.best >= r.pass_percent, learned: r.learned, videos: r.videos,
     section: r.section || null, hasText: !!r.has_text, seconds: r.kind === "vocab" ? vocabBase(r.seconds) : null, preview: !!r.preview_only,
   }));
@@ -464,7 +466,7 @@ export function registerClassroomA1(app: Express) {
     };
     if ((part.kind === "quiz" || part.kind === "listening") && !teacher && !test) {
       const gate = await mainGate(groupId, part.lesson_id, uid);
-      if (!gate.ok) why(gate.reason === "video" ? "Avval video darsni oxirigacha ko‘ring" : "Avval dars yozuvini ko‘ring (yoki tezkor topshiriqdan 85% oling)");
+      if (!gate.ok) why(gate.reason === "video" ? "Avval video darsni oxirigacha ko‘ring" : "Avval dars yozuvini ko‘ring (yoki tezkor topshiriqdan 80% oling)");
     }
     const blocked = await chainGate(groupId, part.lesson_id, uid, `part:${part.id}`, teacher);
     if (blocked) why(blocked);
@@ -472,7 +474,6 @@ export function registerClassroomA1(app: Express) {
       const learned = (await pool.query("SELECT 1 FROM cls_vocab_progress WHERE part_id=$1 AND group_id=$2 AND user_id=$3", [part.id, groupId, uid])).rowCount;
       if (!learned) why("Avval so‘zlarni yodlash bo‘limidan o‘ting");
     }
-    const open = (await pool.query("SELECT * FROM cls_part_attempts WHERE part_id=$1 AND group_id=$2 AND user_id=$3 AND submitted_at IS NULL ORDER BY started_at DESC LIMIT 1", [part.id, groupId, uid])).rows[0];
     const timing = (q: any[], l: any[]) => ({
       ...(part.kind === "vocab" ? { perQuestion: l.map((x: any) => questionSeconds(q[x.q], vocabBase(part.data.seconds))) } : {}),
       ...(part.data.text ? { text: part.data.text, textTitle: part.data.textTitle || "" } : {}),
@@ -482,44 +483,50 @@ export function registerClassroomA1(app: Express) {
         ? { plays: part.data.plays || 2, sections: part.data.sections.map((s: any) => ({ title: s.title, count: s.count, audio: s.audio ? `${P}/media/${s.audio}` : null })) }
         : {}),
     });
-    const st = (await pool.query("SELECT count(*) FILTER (WHERE NOT practice)::int AS n, max(percent)::int AS best FROM cls_part_attempts WHERE part_id=$1 AND group_id=$2 AND user_id=$3 AND submitted_at IS NOT NULL", [part.id, groupId, uid])).rows[0];
-    const max = Math.min(COUNTED, part.max_attempts || COUNTED);
-    const info = { attemptsMax: max, counted: st.n, bestPassed: (st.best ?? -1) >= part.pass_percent };
-    if (open) return { attemptId: open.id, title: part.title, kind: part.kind, questions: present(open.layout.q, open.layout.l), startedAt: open.started_at, practice: !!open.practice, ...info, ...timing(open.layout.q, open.layout.l) };
-    // 3 ta hisobli urinish; keyin — mashq (cheksiz, natija hisoblanmaydi, to'g'ri javoblar ko'rsatiladi).
-    const practice = st.n >= max;
-    const questions = part.kind === "vocab" ? vocabExam(part.data) : part.data.questions;
-    // Tinglashda savollar tartibi saqlanadi (audio tartibida), faqat variantlar aralashtiriladi.
-    const layout = part.kind === "listening" ? makeLayout(questions).sort((x, y) => x.q - y.q) : makeLayout(questions);
-    const a = (await pool.query(
-      "INSERT INTO cls_part_attempts(part_id,group_id,user_id,layout,max_score,practice) VALUES($1,$2,$3,$4,$5,$6) RETURNING id,started_at",
-      [part.id, groupId, uid, JSON.stringify({ q: questions, l: layout }), layout.length, practice],
-    )).rows[0];
-    return { attemptId: a.id, title: part.title, kind: part.kind, questions: present(questions, layout), startedAt: a.started_at, practice, ...info, ...timing(questions, layout) };
+    const listening = part.kind==="listening";
+    const raw = part.kind==="vocab" ? vocabExam(part.data) : part.data.questions;
+    const {row:a,questions,layout,counted,best} = await startPaper("part",groupId,part.id,uid,raw,(_,seen,bank,source)=>{
+      const questions = choosePaper(bank,null,seen,source,listening ? part.data.sections : undefined);
+      const layout = makeLayout(questions);
+      if (listening) layout.sort((x,y)=>x.q-y.q);
+      const media = timing(questions,layout);
+      if (media.sections) media.sections = media.sections.map((s:any)=>({...s,count:paperSize(s.count,source)}));
+      return {questions,layout,media};
+    });
+    return { attemptId:a.id,title:part.title,kind:part.kind,questions:present(questions,layout), startedAt:a.started_at, draft:a.draft,
+      practice:a.practice,attemptsMax:1,counted,bestPassed:(best ?? -1)>=part.pass_percent, ...(a.layout.media ?? timing(questions,layout)) };
+  }));
+  app.post(P + "/part-attempts/:id/progress", requireAuth, route(async req => {
+    const id = uuid.parse(req.params.id), uid = userOf(req);
+    const {answers} = answersSchema.parse(req.body);
+    const a = (await pool.query("SELECT a.layout,p.kind FROM cls_part_attempts a JOIN cls_parts p ON p.id=a.part_id WHERE a.id=$1 AND a.user_id=$2 AND a.submitted_at IS NULL",[id,uid])).rows[0];
+    if (!a) return {saved:false};
+    const seconds = a.kind === "vocab" ? a.layout.l.reduce((n:number,x:any)=>n+questionSeconds(a.layout.q[x.q]),0) : null;
+    const r = await pool.query(`UPDATE cls_part_attempts SET draft=$3 WHERE id=$1 AND user_id=$2 AND submitted_at IS NULL
+      AND ($4::int IS NULL OR clock_timestamp() <= started_at + $4::int * interval '1 second')`,[id,uid,JSON.stringify(answers),seconds]);
+    return {saved:!!r.rowCount};
   }));
   app.post(P + "/part-attempts/:id/submit", requireAuth, route(async (req) => {
     const id = uuid.parse(req.params.id), uid = userOf(req);
     const answers = answersSchema.parse(req.body).answers;
     const a = (await pool.query("SELECT a.*, p.pass_percent, p.kind, p.max_attempts, p.lesson_id, p.title FROM cls_part_attempts a JOIN cls_parts p ON p.id=a.part_id WHERE a.id=$1 AND a.user_id=$2", [id, uid])).rows[0] || fail(404, "Urinish topilmadi");
     if (a.submitted_at) fail(409, "Bu urinish allaqachon yuborilgan");
-    // So'z testi: umumiy vaqt (savollar vaqti yig'indisi + 30 soniya) o'tib yuborilsa — javoblar hisoblanmaydi.
+    // So'z testi: umumiy vaqt (savollar vaqti yig'indisi + 30 soniya) o'tib yuborilsa — muddat ichida saqlangan javoblar olinadi.
     const base = a.kind === "vocab" ? vocabBase((await pool.query("SELECT data->>'seconds' AS s FROM cls_parts WHERE id=$1", [a.part_id])).rows[0]?.s) : VOCAB_SECONDS;
     const limit = a.kind === "vocab" ? a.layout.l.reduce((t: number, x: any) => t + questionSeconds(a.layout.q[x.q], base) * 1000, 0) + GRACE_MS : null;
     const overtime = limit !== null && Date.now() - new Date(a.started_at).getTime() > limit;
-    const g = grade(a.layout.q, a.layout.l, a.layout.l.map((_: unknown, i: number) => (overtime ? null : answers[i] ?? null)));
+    const given = overtime ? (a.draft ?? []) : answers;
+    const g = grade(a.layout.q, a.layout.l, a.layout.l.map((_: unknown, i: number) => given[i] ?? null));
     const percent = Math.round((g.score / Math.max(1, g.max)) * 100);
     const prev = (await pool.query("SELECT count(*)::int AS n, max(percent)::int AS best FROM cls_part_attempts WHERE part_id=$1 AND group_id=$2 AND user_id=$3 AND submitted_at IS NOT NULL AND NOT practice", [a.part_id, a.group_id, uid])).rows[0];
     // Mashq urinishi: natija ko'rsatiladi, lekin percent bo'sh — eng yaxshi natija va reytingga kirmaydi.
     const r = a.practice
-      ? await pool.query("UPDATE cls_part_attempts SET answers=$2,score=$3,practice_percent=$4,submitted_at=now() WHERE id=$1 AND submitted_at IS NULL", [id, JSON.stringify(answers), g.score, percent])
-      : await pool.query("UPDATE cls_part_attempts SET answers=$2,score=$3,percent=$4,submitted_at=now() WHERE id=$1 AND submitted_at IS NULL", [id, JSON.stringify(answers), g.score, percent]);
+      ? await pool.query("UPDATE cls_part_attempts SET answers=$2,score=$3,practice_percent=$4,submitted_at=now() WHERE id=$1 AND submitted_at IS NULL", [id, JSON.stringify(given), g.score, percent])
+      : await pool.query("UPDATE cls_part_attempts SET answers=$2,score=$3,percent=$4,submitted_at=now() WHERE id=$1 AND submitted_at IS NULL", [id, JSON.stringify(given), g.score, percent]);
     if (!r.rowCount) fail(409, "Bu urinish allaqachon yuborilgan");
     if (a.practice) return { score: g.score, max: g.max, percent, passed: percent >= a.pass_percent, passPercent: a.pass_percent, review: g.review, overtime, practice: true, nextOpen: true };
     const max = Math.min(COUNTED, a.max_attempts || COUNTED);
     const info = attemptInfo(prev.n + 1, Math.max(prev.best ?? -1, percent), a.pass_percent, max, stepState(prev.n, prev.best, a.pass_percent, max).done);
-    // Tinglash: 3 urinish qoladi, lekin jarima balli yozilmaydi (o'quvchilar uchun og'ir).
-    if (info.penalty && a.kind !== "listening") await chainPenalty(a.group_id, uid, a.lesson_id, `part-${a.part_id}`, a.title);
-    if (a.kind === "listening") (info as any).penalty = false;
     // Hisobli urinishda to'g'ri javoblar ko'rsatilmaydi — faqat ball.
     return { score: g.score, max: g.max, percent, passed: percent >= a.pass_percent, passPercent: a.pass_percent, review: null, overtime, practice: false, ...info };
   }));

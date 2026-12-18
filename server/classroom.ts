@@ -1,3 +1,5 @@
+import { registerQuestionTools } from "./classroom-questions";
+import { startPaper, choosePaper, paperSize } from "./classroom-bank";
 // Sinfxona (online kurs): kurs → darslar (+test), guruh → a'zolar, jadval, e'lonlar, natijalar.
 // Rollar: admin (hamma narsa), o'qituvchi (o'z guruhlari va kurslari), yordamchi (biriktirilgan guruhda chat va
 // vazifalarni ko'radi, sozlamalarni o'zgartirmaydi). O'quvchi guruhga taklif havolasi orqali qo'shiladi.
@@ -249,7 +251,7 @@ export async function lessonStates(groupId: string, userId: string, teacher = fa
   const lessons: (LessonRow & { recording_ready?: boolean })[] = (
     await pool.query(
       `SELECT l.id,l.position,l.kind,l.title,l.pass_percent,(q.lesson_id IS NOT NULL) AS has_quiz,
-              COALESCE((SELECT sum(d.value::int) FROM jsonb_each_text(q.draw) d), jsonb_array_length(q.questions),0)::int AS question_count, q.max_attempts,
+              COALESCE((SELECT sum(d.value::int) FROM jsonb_each_text(q.draw) d), jsonb_array_length(q.questions),0)::int AS question_count, 1 AS max_attempts,
               gl.opens_at, gl.due_at,
               (SELECT (count(*) FILTER (WHERE NOT t.pool) + COALESCE(bool_or(t.pool),false)::int)::int FROM cls_tasks t WHERE t.lesson_id=l.id) AS task_count,
               EXISTS(SELECT 1 FROM cls_video_files vf WHERE vf.source_key=l.source_key) AS has_video,
@@ -300,7 +302,7 @@ export async function lessonStates(groupId: string, userId: string, teacher = fa
     }
     const unlocked = reason === "open";
     // Oraliq nazorat zanjirni to'smaydi: keyingi darslar unga qaramaydi (o'tish bali yo'q, natija e'lon qilinadi).
-    if (l.kind !== "midterm") previousPassed = videoDone ? unlocked && videoDone.has(l.id) : unlocked && passed;
+    if (l.kind !== "midterm") previousPassed = videoDone ? unlocked && videoDone.has(l.id) : unlocked && (passed || (b?.attempts ?? 0) > 0);
     return { ...l, unlocked, reason, best: b?.best ?? null, attempts: b?.attempts ?? 0, passed };
   });
 }
@@ -360,10 +362,10 @@ export function grade(questions: any[], layout: { q: number; o: number[] }[], an
       const said = seq.length === q.words.length && new Set(seq).size === seq.length ? seq.map((k) => q.words[k]).join(" ") : null;
       const right = said !== null && [q.words, ...((q.alts as string[][]) || [])].some((w) => w.join(" ") === said);
       if (right) score++;
-      return { type: "order", q: q.q, words: l.o.map((j) => q.words[j]), chosen, answer: q.words.join(" "), right, explanation: q.explanation || "", topic: q.topic || null };
+      return { type: "order", q: q.q, words: l.o.map((j) => q.words[j]), chosen, answer: q.words.join(" "), alternatives:q.alts?.map((w:string[])=>w.join(" ")), right, explanation: q.explanation || "", topic: q.topic || null };
     }
     const original = typeof chosen === "number" ? l.o[chosen] : null;
-    const right = original === q.correct;
+    const right = typeof original==="number" && original === q.correct;
     if (right) score++;
     return { q: q.q, options: l.o.map((j) => q.options[j]), chosen, correct: l.o.indexOf(q.correct), right, explanation: q.explanation || "", topic: q.topic || null };
   });
@@ -386,7 +388,7 @@ function examInfo(quiz: any, a: { started_at: Date | string }, dueAt?: Date | st
 }
 /** Vaqti tugagan, yuborilmagan imtihon urinishini serverdagi javoblar (draft) bilan yakunlaydi. */
 export async function finalizeExam(attemptId: string) {
-  const a = (await pool.query("SELECT a.*, q.questions FROM cls_attempts a JOIN cls_quizzes q ON q.lesson_id=a.lesson_id WHERE a.id=$1 AND a.submitted_at IS NULL", [attemptId])).rows[0];
+  const a = (await pool.query("SELECT a.*, COALESCE(a.question_snapshot,q.questions) AS questions FROM cls_attempts a JOIN cls_quizzes q ON q.lesson_id=a.lesson_id WHERE a.id=$1 AND a.submitted_at IS NULL AND NOT a.practice", [attemptId])).rows[0];
   if (!a) return;
   const given = Array.isArray(a.draft) ? a.draft : [];
   const g = grade(a.questions, a.layout, a.layout.map((_: unknown, i: number) => given[i] ?? null));
@@ -470,15 +472,15 @@ export async function leaderboard(groupId: string, onlyUser?: string) {
     await pool.query(
       `WITH best AS (
          SELECT user_id, max(effective_percent) AS p FROM cls_attempts
-          WHERE group_id=$1 AND submitted_at IS NOT NULL GROUP BY user_id, lesson_id),
+          WHERE group_id=$1 AND submitted_at IS NOT NULL AND NOT practice GROUP BY user_id, lesson_id),
        quick AS (
-         SELECT user_id, max(percent) AS p FROM cls_quick_attempts WHERE group_id=$1 AND submitted_at IS NOT NULL GROUP BY user_id, lesson_id),
+         SELECT user_id, max(percent) AS p FROM cls_quick_attempts WHERE group_id=$1 AND submitted_at IS NOT NULL AND NOT practice GROUP BY user_id, lesson_id),
        parts AS (
          SELECT a.user_id, max(a.percent) AS p,
                 min(CASE WHEN pt.kind='listening' THEN 'listening' WHEN pt.kind='vocab' THEN 'vocab'
                          WHEN pt.title ~* '^(tarjima|matn)' THEN 'text' ELSE 'grammar' END) AS sec
            FROM cls_part_attempts a JOIN cls_parts pt ON pt.id=a.part_id
-          WHERE a.group_id=$1 AND a.submitted_at IS NOT NULL GROUP BY a.user_id, a.part_id),
+          WHERE a.group_id=$1 AND a.submitted_at IS NOT NULL AND NOT a.practice GROUP BY a.user_id, a.part_id),
        tasks AS (
          SELECT user_id, max(COALESCE(score,0)) AS p FROM cls_submissions
           WHERE group_id=$1 AND status='graded' GROUP BY user_id, task_id),
@@ -536,6 +538,7 @@ async function teachersCourse(): Promise<string> {
 /* Routes                                                              */
 /* ------------------------------------------------------------------ */
 export function registerClassroom(app: Express) {
+  registerQuestionTools(app);
   const P = "/api/platform/class";
 
   /* ---------- Admin: kurslar va darslar ---------- */
@@ -615,7 +618,7 @@ export function registerClassroom(app: Express) {
     const q = (await pool.query(
       `INSERT INTO cls_quizzes(lesson_id,questions,time_limit_minutes,max_attempts) SELECT $1,$2,$3,$4 WHERE EXISTS(SELECT 1 FROM cls_lessons WHERE id=$1)
        ON CONFLICT(lesson_id) DO UPDATE SET questions=EXCLUDED.questions,time_limit_minutes=EXCLUDED.time_limit_minutes,max_attempts=EXCLUDED.max_attempts,updated_at=now() RETURNING *`,
-      [id, JSON.stringify(b.questions), b.timeLimitMinutes ?? null, b.maxAttempts ?? 2],
+      [id, JSON.stringify(b.questions), b.timeLimitMinutes ?? null, 1],
     )).rows[0];
     return q ? { quiz: q } : fail(404, "Dars topilmadi");
   }));
@@ -829,7 +832,7 @@ export function registerClassroom(app: Express) {
     ).rows;
     const cells = (
       await pool.query(
-        `SELECT user_id, lesson_id AS id, max(effective_percent)::int AS value FROM cls_attempts WHERE group_id=$1 AND submitted_at IS NOT NULL GROUP BY user_id, lesson_id
+        `SELECT user_id, lesson_id AS id, max(effective_percent)::int AS value FROM cls_attempts WHERE group_id=$1 AND submitted_at IS NOT NULL AND NOT practice GROUP BY user_id, lesson_id
          UNION ALL SELECT user_id, task_id, max(score)::int FROM cls_submissions WHERE group_id=$1 AND status='graded' GROUP BY user_id, task_id`,
         [id],
       )
@@ -981,10 +984,10 @@ export function registerClassroom(app: Express) {
       chain: Object.fromEntries(chain.map((c) => [c.key, { open: c.open, done: c.done, passed: c.passed, exhausted: c.exhausted, counted: c.counted, max: c.max, best: c.best, pass: c.pass, title: c.title }])),
       chainOrder: chain.map((c) => c.key),
       parts: await (await import("./classroom-a1")).partsFor(lessonId, id, uid), // aylanma importdan qochish
-      lesson: { ...l, dueAt: state.due_at },
+      lesson: { ...l, body: l.body?.replace(/3 ta urinish/g,"1 ta baholanadigan urinish").replace(/60 savol/g, q && q.n===60 ? paperSize(q.n,l.source_key)+" savol" : "60 savol"), dueAt: state.due_at },
       quiz: q
         ? {
-            questions: q.n, timeLimitMinutes: q.time_limit_minutes, maxAttempts: q.max_attempts, attempts: state.attempts, best: state.best, passed: state.passed,
+            questions: paperSize(q.n,l.source_key), timeLimitMinutes: q.time_limit_minutes, maxAttempts: 1, attempts: state.attempts, best: state.best, passed: state.passed,
             ...(q.exam ? { exam: true, opensAt: state.opens_at, closesAt: state.due_at, ...(await examAttemptState(id, lessonId, uid)) } : {}),
           }
         : null,
@@ -1009,38 +1012,26 @@ export function registerClassroom(app: Express) {
     if (!state.unlocked) fail(403, "Bu dars hali ochilmagan");
     if (!teacher && !(await isTestUser(uid))) {
       const gate = await mainGate(id, lessonId, uid);
-      if (!gate.ok) fail(403, gate.reason === "live" ? "Asosiy topshiriq jonli darsdan keyin ochiladi" : gate.reason === "video" ? "Avval video darsni oxirigacha ko‘ring" : "Avval dars yozuvini ko‘ring (yoki tezkor topshiriqdan 85% oling)");
+      if (!gate.ok) fail(403, gate.reason === "live" ? "Asosiy topshiriq jonli darsdan keyin ochiladi" : gate.reason === "video" ? "Avval video darsni oxirigacha ko‘ring" : "Avval dars yozuvini ko‘ring (yoki tezkor topshiriqdan 80% oling)");
     }
     const quiz = (await pool.query("SELECT * FROM cls_quizzes WHERE lesson_id=$1", [lessonId])).rows[0] || fail(404, "Bu darsda test yo‘q");
     const chain = await import("./classroom-chain");
     const blocked = await chain.chainGate(id, lessonId, uid, "main", teacher);
     if (blocked) fail(403, blocked);
-    const max = Math.min(chain.COUNTED, quiz.max_attempts || chain.COUNTED);
-    const counted = (await pool.query("SELECT count(*)::int AS n FROM cls_attempts WHERE group_id=$1 AND lesson_id=$2 AND user_id=$3 AND submitted_at IS NOT NULL AND NOT practice", [id, lessonId, uid])).rows[0].n;
-    const info = { attemptsMax: max, counted, bestPassed: state.passed, ...(quiz.exam ? { exam: true } : {}) };
-    const test = await isTestUser(uid);
-    const open = (await pool.query("SELECT * FROM cls_attempts WHERE group_id=$1 AND lesson_id=$2 AND user_id=$3 AND submitted_at IS NULL ORDER BY started_at DESC LIMIT 1", [id, lessonId, uid])).rows[0];
-    if (open) {
-      if (quiz.exam && !teacher && !test && Date.now() > examEnds(quiz, open.started_at, state.due_at) + EXAM_GRACE) {
-        // Vaqt tugagan, javob yuborilmagan (internet uzilgan, sahifa yopilgan): serverdagi javoblar bilan yakunlanadi.
-        await finalizeExam(open.id);
-        fail(409, "Nazorat vaqti tugagan. Javoblaringiz qabul qilindi — natijani dars sahifasida ko‘ring");
-      }
-      return { attemptId: open.id, questions: present(quiz.questions, open.layout), timeLimitMinutes: quiz.time_limit_minutes, startedAt: open.started_at, practice: !!open.practice, ...examInfo(quiz, open, state.due_at), ...info };
+    const timed = quiz.exam && !teacher && !(await isTestUser(uid));
+    const {row:a,questions,layout,counted} = await startPaper("main",id,lessonId,uid,quiz.questions,(practice,seen,bank,source)=>{
+      if (!practice && timed && state.due_at && Date.now() > new Date(state.due_at).getTime()) fail(403,"Nazorat vaqti tugagan");
+      const questions = choosePaper(bank,quiz.draw,seen,source);
+      return {questions,layout:makeLayout(questions)};
+    });
+    if (timed && !a.practice && Date.now() > examEnds(quiz,a.started_at,state.due_at) + EXAM_GRACE) {
+      await finalizeExam(a.id);
+      fail(409,"Nazorat vaqti tugagan. Javoblaringiz qabul qilindi. Natijani dars sahifasida ko‘ring.");
     }
-    // Imtihon rejimi (oraliq nazorat): bitta urinish, mashq yo'q, yopilish vaqtidan keyin boshlab bo'lmaydi.
-    if (quiz.exam && !teacher && !test) {
-      if (counted >= max) fail(409, "Siz bu nazoratni topshirgansiz. Natijangiz dars sahifasida");
-      if (state.due_at && Date.now() > new Date(state.due_at).getTime()) fail(403, "Nazorat vaqti tugagan");
-    }
-    // 3 ta hisobli urinish; undan keyin — mashq (cheksiz, natija hisoblanmaydi, to'g'ri javoblar ko'rsatiladi).
-    const practice = counted >= max;
-    const layout = makeLayout(quiz.questions, quiz.draw ? drawIndexes(quiz.questions, quiz.draw) : undefined);
-    const a = (await pool.query(
-      "INSERT INTO cls_attempts(group_id,lesson_id,user_id,layout,max_score,practice) VALUES($1,$2,$3,$4,$5,$6) RETURNING id,started_at",
-      [id, lessonId, uid, JSON.stringify(layout), layout.length, practice],
-    )).rows[0];
-    return { attemptId: a.id, questions: present(quiz.questions, layout), timeLimitMinutes: quiz.time_limit_minutes, startedAt: a.started_at, practice, ...examInfo(quiz, a, state.due_at), ...info };
+    return { attemptId:a.id, questions:present(questions,layout), draft:a.draft, startedAt:a.started_at,
+      practice:a.practice, attemptsMax:1, counted, bestPassed:state.passed,
+      timeLimitMinutes:a.practice ? null : quiz.time_limit_minutes,
+      ...(!a.practice && quiz.exam ? {exam:true,...examInfo(quiz,a,state.due_at)} : {}) };
   }));
   // Oraliq nazorat og'zaki savoli: «Boshlash» — tizim savolni tasodifiy tanlaydi (bir marta, keyin o'zgarmaydi).
   // Urinish bitta; internet uzilib yoki sahifa yopilib yozuv yuborilmay qolsa — yana 1 marta qayta boshlash mumkin (o'sha savol).
@@ -1095,7 +1086,7 @@ export function registerClassroom(app: Express) {
     const { group: g } = await needGroup(id, userOf(req), "view");
     await finalizeExpiredExams(id);
     const lessons = (await pool.query(
-      `SELECT l.id,l.title,l.position,q.time_limit_minutes,COALESCE((SELECT sum(d.value::int) FROM jsonb_each_text(q.draw) d), jsonb_array_length(q.questions))::int AS questions,
+      `SELECT l.id,l.title,l.position,l.source_key,q.time_limit_minutes,COALESCE((SELECT sum(d.value::int) FROM jsonb_each_text(q.draw) d), jsonb_array_length(q.questions))::int AS questions,
               gl.opens_at, gl.due_at
          FROM cls_lessons l JOIN cls_quizzes q ON q.lesson_id=l.id AND q.exam
          LEFT JOIN cls_group_lessons gl ON gl.group_id=COALESCE($2::uuid,$1::uuid) AND gl.lesson_id=l.id
@@ -1118,7 +1109,7 @@ export function registerClassroom(app: Express) {
           ORDER BY a.percent DESC NULLS LAST, name`,
         [id, l.id],
       )).rows;
-      out.push({ ...l, students: rows });
+      out.push({ ...l, questions:paperSize(l.questions,l.source_key), students: rows });
     }
     return { midterms: out };
   }));
@@ -1127,7 +1118,7 @@ export function registerClassroom(app: Express) {
     const id = uuid.parse(req.params.id), uid = userOf(req);
     const answers = answersSchema.parse(req.body).answers;
     const a = (await pool.query(
-      `SELECT a.id,a.started_at,q.time_limit_minutes,q.exam,gl.due_at FROM cls_attempts a JOIN cls_quizzes q ON q.lesson_id=a.lesson_id
+      `SELECT a.id,a.started_at,q.time_limit_minutes,(q.exam AND NOT a.practice) AS exam,gl.due_at FROM cls_attempts a JOIN cls_quizzes q ON q.lesson_id=a.lesson_id
          JOIN cls_groups g ON g.id=a.group_id LEFT JOIN cls_group_lessons gl ON gl.group_id=COALESCE(g.video_of,g.id) AND gl.lesson_id=a.lesson_id
         WHERE a.id=$1 AND a.user_id=$2 AND a.submitted_at IS NULL`,
       [id, uid],
@@ -1156,15 +1147,15 @@ export function registerClassroom(app: Express) {
         const due = (await c.query("SELECT gl.due_at FROM cls_groups g LEFT JOIN cls_group_lessons gl ON gl.group_id=COALESCE(g.video_of,g.id) AND gl.lesson_id=$2 WHERE g.id=$1", [a.group_id, a.lesson_id])).rows[0]?.due_at;
         if (Date.now() > examEnds(quiz, a.started_at, due) + EXAM_GRACE) given = Array.isArray(a.draft) ? a.draft : [];
       }
-      const g = grade(quiz.questions, a.layout, a.layout.map((_: unknown, i: number) => given[i] ?? null));
+      const g = grade(a.question_snapshot ?? quiz.questions, a.layout, a.layout.map((_: unknown, i: number) => given[i] ?? null));
       const percent = Math.round((g.score / Math.max(1, g.max)) * 100);
       const late = dueMs != null && dueMs < Date.now();
-      // Kechikkan ish uchun ball KAMAYTIRILMAYDI: natija haqiqiy foiz. Jarima — faqat jarima ballari (muddatda topshirilmasa yoki 3 urinishda 80% ga yetmasa).
+      // Kechikkan ish uchun ball KAMAYTIRILMAYDI: natija haqiqiy foiz. Jarima — faqat jarima ballari (muddatda topshirilmasa).
       const effective = percent;
       const pass = (await c.query("SELECT pass_percent FROM cls_lessons WHERE id=$1", [a.lesson_id])).rows[0].pass_percent;
       if (a.practice) {
         // Mashq: natija ko'rsatiladi, lekin hisobga olinmaydi (percent bo'sh — eng yaxshi natija va reytingga kirmaydi).
-        await c.query("UPDATE cls_attempts SET answers=$2,score=$3,practice_percent=$4,late=true,submitted_at=now() WHERE id=$1", [id, JSON.stringify(answers), g.score, percent]);
+        await c.query("UPDATE cls_attempts SET answers=$2,score=$3,practice_percent=$4,late=false,submitted_at=now() WHERE id=$1", [id, JSON.stringify(answers), g.score, percent]);
         await c.query("COMMIT");
         return { score: g.score, max: g.max, percent, effectivePercent: percent, late: false, passed: percent >= pass, passPercent: pass, review: g.review, practice: true, nextOpen: true };
       }

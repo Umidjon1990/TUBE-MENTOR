@@ -1,3 +1,4 @@
+import {createHmac,timingSafeEqual} from "node:crypto";
 import type { Express, Request } from "express";
 import { z } from "zod";
 import { pool } from "./db";
@@ -49,7 +50,11 @@ export function registerQuestionTools(app: Express) {
   // The private site holds the course bank. Only signed server-to-server imports are
   // accepted here. The browser proxy cannot forward the second, dedicated header.
   app.post("/api/internal/sinfxona-edits",route(async req=>{
-    if (!platformKeyMatches(req.get("x-platform-key")) || !platformKeyMatches(req.get("x-bank-key")))
+    const secret=req.get("x-platform-key");
+    if (!secret || !platformKeyMatches(secret)) throw new ClassError(403,"Ruxsat yo‘q");
+    const signature = req.get("x-bank-signature") || "";
+    const expected = createHmac("sha256",secret).update("sinfxona-edits:"+JSON.stringify(req.body)).digest("hex");
+    if (!/^[a-f0-9]{64}$/.test(signature) || !timingSafeEqual(Buffer.from(expected),Buffer.from(signature)))
       throw new ClassError(403,"Ruxsat yo‘q");
     const {revision,edits} = z.object({revision:z.number().int().positive(),edits:z.array(z.object({
       fingerprint:z.string().regex(/^[0-9a-f]{32}$/),replacement:questionSchema
@@ -59,6 +64,16 @@ export function registerQuestionTools(app: Express) {
       ON CONFLICT(fingerprint) DO UPDATE SET replacement=excluded.replacement,revision=excluded.revision
       WHERE cls_question_edits.revision < excluded.revision`,[revision,JSON.stringify(edits)]);
     return {received:edits.length,revision};
+  }));
+  app.get(P+"/groups/:id/test-status/:kind/:target",requireAuth,route(async req=>{
+    const id=uuid.parse(req.params.id), uid=user(req);
+    const kind=z.enum(["main","quick","part"]).parse(req.params.kind);
+    const [table,field] = sources[kind];
+    await membership(id,uid);
+    const state=(await pool.query(`SELECT count(*) FILTER(WHERE submitted_at IS NOT NULL AND NOT practice)::int AS marked,
+      count(*) FILTER(WHERE submitted_at IS NULL)::int AS opened FROM ${table}
+      WHERE group_id=$1 AND user_id=$2 AND ${field}=$3`,[id,uid,uuid.parse(req.params.target)])).rows[0];
+    return {practice:state.marked>0, resume:state.opened>0};
   }));
   app.post(P+"/question-reports",requireAuth,route(async req=>{
     const {attemptId,kind,position,reason,comment} = z.object({

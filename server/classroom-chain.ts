@@ -1,14 +1,12 @@
 // Dars topshiriqlari zanjiri: topshiriqlar navbat bilan ochiladi.
-// • Har bir test (tezkor, asosiy, qo'shimcha qismlar, so'zlar, tinglash): 3 ta hisobli urinish — eng yaxshisi baho.
-//   Hisobli urinishlarda faqat ball ko'rsatiladi (to'g'ri javoblar yo'q); 3 tadan keyin — mashq: cheksiz,
-//   natija hisoblanmaydi, to'g'ri javoblar ko'rsatiladi.
-// • Keyingi topshiriq ochiladi: o'tish bali (80%) olinsa yoki 3 hisobli urinish tugasa (bu holda 1 jarima balli).
+// • Birinchi topshirish baholanadi. Mashqlar cheksiz va javoblari ochiq.
+// • Topshirish keyingi bosqichni ochadi. Past ball uchun jarima yo‘q.
 // • Og'zaki videolar zanjir oxirida: bittasi yuborilgach keyingisi ochiladi.
 // O'qituvchi, sinov hisobi (O'quvchi rejimi) va sinov havolasi uchun zanjir qulflanmaydi.
 import { pool } from "./db";
 import { PREVIEW_OK, demoOf, isTestUser } from "./classroom";
 
-export const COUNTED = 3;
+export const COUNTED: number = 1;
 export const QUICK_PASS = 80;
 
 export type ChainStep = {
@@ -22,7 +20,7 @@ export type ChainStep = {
   best: number | null;
   pass: number;
   passed: boolean;
-  exhausted: boolean; // 3 hisobli urinish tugagan, o'tilmagan
+  exhausted: boolean; // hisobli urinish tugagan, o'tilmagan
   done: boolean;
   open: boolean;
 };
@@ -133,7 +131,7 @@ export async function chainGate(groupId: string, lessonId: string, userId: strin
   const i = steps.findIndex((s) => s.key === key);
   if (i < 0 || steps[i].open) return null;
   const blocker = steps.slice(0, i).find((s) => !s.done)!;
-  return `Avval «${blocker.title}» topshirig‘ini bajaring: ${blocker.kind === "task" ? "videoni yuboring" : `${blocker.pass}% oling yoki ${blocker.max} ta urinishni ishlating`}.`;
+  return `Avval «${blocker.title}» topshirig‘ini bajaring: ${blocker.kind === "task" ? "videoni yuboring" : "testni bir marta topshiring"}.`;
 }
 
 /** Hisobli urinish yuborilgandan keyingi javob qismi (o'quvchiga xabarlar uchun). */
@@ -148,6 +146,6 @@ export function attemptInfo(counted: number, best: number | null, pass: number, 
     bestPassed: s.passed,
     exhausted: s.exhausted,
     nextOpen: s.done,
-    penalty: s.exhausted && !wasDone,
+    penalty: false,
   };
 }

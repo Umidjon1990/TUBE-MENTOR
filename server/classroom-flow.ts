@@ -1,3 +1,5 @@
+import { choosePaper, startPaper, paperSize } from "./classroom-bank";
+import { registerQuestionReports } from "./classroom-reports";
 // Dars jarayoni va o'quv yo'li (oferta shartlari bo'yicha):
 // • Zoom'dagi haqiqiy qatnashish (kirish-chiqish webhooklari) → yakuniy davomat: Keldi (vaqtning ≥70%),
 //   Kechikdi (15 daqiqadan keyin kirgan), Uzrli, Kelmadi.
@@ -8,7 +10,7 @@
 //   (o'qituvchi ochadi). 10-dekabrgacha sinov haftasi: ball yozilmaydi, faqat "ehtimoliy jarima" ogohlantirishi.
 // • Dars bosqichlari: oldindan → jonli dars → tezkor topshiriq (24 soat) → yozuvni ko'rish (≥90%) → asosiy topshiriq.
 //   Darsda qatnashgan (keldi / kechikdi / sababli) o'quvchi yozuvni ko'rmasdan asosiy topshiriqqa o'tadi;
-//   davomati hali qo'yilmagan bo'lsa — tezkor topshiriqdan ≥80% (QUICK_PASS) yetarli. Tezkor: 3 hisobli urinish, o'tmasa 1 jarima.
+//   davomati hali qo'yilmagan bo'lsa — tezkor topshiriqdan ≥80% (QUICK_PASS) yetarli. Tezkor: faqat birinchi urinish baholanadi.
 import type { Express, Request } from "express";
 import { z } from "zod";
 import { pool } from "./db";
@@ -16,7 +18,7 @@ import { requireAuth } from "./auth";
 import { platformKeyMatches } from "./platform-bridge";
 import { videoSourceOf } from "./classroom-videocourse";
 import { COUNTED, QUICK_PASS, attemptInfo, lessonChain, stepState } from "./classroom-chain";
-import { ClassError, PREVIEW_OK, chainPenalty, SECTIONS, answersSchema, courseSections, demoOf, grade, groupStaff, isTestUser, leaderboard, lessonStates, makeLayout, membership, needGroup, notifyUsers, present, questionSchema, requireStaff, route, uuid } from "./classroom";
+import { ClassError, PREVIEW_OK, reviewTopics, SECTIONS, answersSchema, courseSections, demoOf, grade, groupStaff, isTestUser, leaderboard, lessonStates, makeLayout, membership, needGroup, notifyUsers, present, questionSchema, requireStaff, route, uuid } from "./classroom";
 
 const P = "/api/platform/class";
 const userOf = (req: Request) => String(req.session.userId);
@@ -256,7 +258,7 @@ export async function mainDueFor(groupId: string, lessonId: string, userId: stri
 }
 async function quickBest(groupId: string, userId: string) {
   return new Map<string, number>((await pool.query(
-    "SELECT lesson_id, max(percent)::int AS p FROM cls_quick_attempts WHERE group_id=$1 AND user_id=$2 AND submitted_at IS NOT NULL GROUP BY lesson_id",
+    "SELECT lesson_id, max(percent)::int AS p FROM cls_quick_attempts WHERE group_id=$1 AND user_id=$2 AND submitted_at IS NOT NULL AND NOT practice GROUP BY lesson_id",
     [groupId, userId],
   )).rows.map((r: any) => [r.lesson_id, r.p]));
 }
@@ -310,7 +312,7 @@ export async function mainGate(groupId: string, lessonId: string, userId: string
   // Video darslik: vazifalar faqat yozuvni ≥90% ko'rgach.
   if (await videoSourceOf(groupId)) {
     const w = (await pool.query("SELECT percent FROM cls_watch WHERE session_id=$1 AND user_id=$2", [t.sessionId, userId])).rows[0]?.percent || 0;
-    return w >= 90 ? { ok: true, reason: "watched" } : { ok: false, reason: "watch" };
+    return w >= 90 ? { ok: true, reason: "watched" } : { ok: false, reason: "absent" };
   }
   const watched = (await pool.query("SELECT percent FROM cls_watch WHERE session_id=$1 AND user_id=$2", [t.sessionId, userId])).rows[0]?.percent || 0;
   if (watched >= 90) return { ok: true, reason: "watched" };
@@ -318,7 +320,7 @@ export async function mainGate(groupId: string, lessonId: string, userId: string
   if (ab.attended) return { ok: true, reason: "attended" };
   if (!ab.absent && ((await quickBest(groupId, userId)).get(lessonId) ?? 0) >= QUICK_PASS) return { ok: true, reason: "skip" };
   if (t.ended && !t.recordingReady && t.quickOpens && Date.now() > t.quickOpens + 24 * H) return { ok: true, reason: "no-recording" };
-  return { ok: false, reason: t.ended ? "watch" : "live" };
+  return { ok: false, reason: !t.ended ? "live" : ab.absent ? "absent" : "watch" };
 }
 
 /** Muddati o'tgan tezkor va asosiy topshiriqlar uchun ball (faqat yangi tizimda yakunlangan darslar, 48 soat ichida). */
@@ -336,7 +338,7 @@ export async function penalizeOverdue(now = Date.now()) {
           `SELECT m.user_id FROM cls_members m WHERE m.group_id=$1 AND m.status='active' AND NOT EXISTS(${excused})
              AND m.joined_at <= $3::timestamptz - interval '1 hour'
              AND NOT EXISTS(SELECT 1 FROM cls_marks mk WHERE mk.session_id=$4 AND mk.user_id=m.user_id AND mk.status='absent')
-             AND NOT EXISTS(SELECT 1 FROM cls_quick_attempts a WHERE a.group_id=$1 AND a.lesson_id=$2 AND a.user_id=m.user_id AND a.submitted_at <= $3)`,
+             AND NOT EXISTS(SELECT 1 FROM cls_quick_attempts a WHERE a.group_id=$1 AND a.lesson_id=$2 AND a.user_id=m.user_id AND a.submitted_at <= $3 AND NOT a.practice)`,
           [g.id, lessonId, new Date(x.quickDue), x.sessionId],
         )).rows;
         for (const r of late) await addPenalty(g.id, r.user_id, "quick", lessonId, "Tezkor topshiriq muddatida bajarilmadi", now);
@@ -345,7 +347,7 @@ export async function penalizeOverdue(now = Date.now()) {
         const late = (await pool.query(
           `SELECT m.user_id FROM cls_members m WHERE m.group_id=$1 AND m.status='active' AND NOT EXISTS(${excused})
              AND m.joined_at <= $3::timestamptz - interval '48 hours'
-             AND NOT EXISTS(SELECT 1 FROM cls_attempts a WHERE a.group_id=$1 AND a.lesson_id=$2 AND a.user_id=m.user_id AND a.submitted_at <= $3)`,
+             AND NOT EXISTS(SELECT 1 FROM cls_attempts a WHERE a.group_id=$1 AND a.lesson_id=$2 AND a.user_id=m.user_id AND a.submitted_at <= $3 AND NOT a.practice)`,
           [g.id, lessonId, new Date(x.mainDue), x.sessionId],
         )).rows;
         for (const r of late) await addPenalty(g.id, r.user_id, "main", lessonId, "Asosiy topshiriq muddatida topshirilmadi", now);
@@ -353,10 +355,9 @@ export async function penalizeOverdue(now = Date.now()) {
         const partial = (await pool.query(
           `SELECT m.user_id FROM cls_members m WHERE m.group_id=$1 AND m.status='active' AND NOT EXISTS(${excused})
              AND m.joined_at <= $3::timestamptz - interval '48 hours'
-             AND EXISTS(SELECT 1 FROM cls_attempts a WHERE a.group_id=$1 AND a.lesson_id=$2 AND a.user_id=m.user_id AND a.submitted_at <= $3)
-             AND EXISTS(SELECT 1 FROM cls_parts p WHERE p.lesson_id=$2 AND NOT COALESCE((p.data->>'previewOnly')::boolean,false) AND NOT (
-                   COALESCE((SELECT max(pa.percent) FROM cls_part_attempts pa WHERE pa.part_id=p.id AND pa.group_id=$1 AND pa.user_id=m.user_id AND pa.submitted_at <= $3), -1) >= p.pass_percent)
-                 AND (SELECT count(*) FROM cls_part_attempts pa WHERE pa.part_id=p.id AND pa.group_id=$1 AND pa.user_id=m.user_id AND pa.submitted_at <= $3 AND NOT pa.practice) < LEAST(p.max_attempts, 3))`,
+             AND EXISTS(SELECT 1 FROM cls_attempts a WHERE a.group_id=$1 AND a.lesson_id=$2 AND a.user_id=m.user_id AND a.submitted_at <= $3 AND NOT a.practice)
+             AND EXISTS(SELECT 1 FROM cls_parts p WHERE p.lesson_id=$2 AND NOT COALESCE((p.data->>'previewOnly')::boolean,false)
+               AND NOT EXISTS (SELECT 1 FROM cls_part_attempts pa WHERE pa.part_id=p.id AND pa.group_id=$1 AND pa.user_id=m.user_id AND pa.submitted_at <= $3 AND NOT pa.practice))`,
           [g.id, lessonId, new Date(x.mainDue), x.sessionId],
         )).rows;
         for (const r of partial) await addPenalty(g.id, r.user_id, "incomplete", lessonId, "Dars topshiriqlari muddatgacha to‘liq bajarilmadi", now);
@@ -375,7 +376,7 @@ export async function runClassFlow(now = Date.now()) {
 async function partProgress(groupId: string, userId: string) {
   return new Map<string, { total: number; done: number }>((await pool.query(
     `SELECT p.lesson_id, count(*)::int AS total,
-            count(*) FILTER (WHERE (SELECT max(a.percent) FROM cls_part_attempts a WHERE a.part_id=p.id AND a.group_id=$1 AND a.user_id=$2 AND a.submitted_at IS NOT NULL) >= p.pass_percent)::int AS done
+            count(*) FILTER (WHERE EXISTS(SELECT 1 FROM cls_part_attempts a WHERE a.part_id=p.id AND a.group_id=$1 AND a.user_id=$2 AND a.submitted_at IS NOT NULL AND NOT a.practice))::int AS done
        FROM cls_parts p JOIN cls_lessons l ON l.id=p.lesson_id JOIN cls_groups g ON g.course_id=l.course_id
       WHERE g.id=$1 AND ${PREVIEW_OK("p", "$1", "$2")} GROUP BY p.lesson_id`,
     [groupId, userId],
@@ -400,15 +401,15 @@ export async function lessonFlow(groupId: string, userId: string, teacher: boole
     return { ...x, quickDue: Math.max(x.quickDue ?? 0, due), mainDue: Math.max(x.mainDue ?? 0, due) };
   };
   const quickQ = new Map<string, number>((await pool.query(
-    "SELECT q.lesson_id, jsonb_array_length(q.questions)::int AS n FROM cls_quick_quizzes q JOIN cls_lessons l ON l.id=q.lesson_id JOIN cls_groups g ON g.course_id=l.course_id WHERE g.id=$1",
+    "SELECT q.lesson_id,l.source_key, jsonb_array_length(q.questions)::int AS n FROM cls_quick_quizzes q JOIN cls_lessons l ON l.id=q.lesson_id JOIN cls_groups g ON g.course_id=l.course_id WHERE g.id=$1",
     [groupId],
-  )).rows.map((r: any) => [r.lesson_id, r.n]));
+  )).rows.map((r: any) => [r.lesson_id, paperSize(r.n,r.source_key)]));
   const quick = await quickBest(groupId, userId);
   const sessionIds = [...t.values()].map((x) => x.sessionId).filter(Boolean);
   const marks = new Map<string, string>((await pool.query("SELECT session_id,status FROM cls_marks WHERE user_id=$1 AND session_id = ANY($2::uuid[])", [userId, sessionIds])).rows.map((r: any) => [r.session_id, r.status]));
   const watch = new Map<string, number>((await pool.query("SELECT session_id,percent FROM cls_watch WHERE user_id=$1 AND session_id = ANY($2::uuid[])", [userId, sessionIds])).rows.map((r: any) => [r.session_id, r.percent]));
   const excuses = new Map<string, string>((await pool.query("SELECT session_id,status FROM cls_excuses WHERE user_id=$1 AND session_id = ANY($2::uuid[])", [userId, sessionIds])).rows.map((r: any) => [r.session_id, r.status]));
-  const late = new Set((await pool.query("SELECT DISTINCT lesson_id FROM cls_attempts WHERE group_id=$1 AND user_id=$2 AND submitted_at IS NOT NULL AND NOT late", [groupId, userId])).rows.map((r: any) => r.lesson_id));
+  const late = new Set((await pool.query("SELECT DISTINCT lesson_id FROM cls_attempts WHERE group_id=$1 AND user_id=$2 AND submitted_at IS NOT NULL AND NOT practice AND NOT late", [groupId, userId])).rows.map((r: any) => r.lesson_id));
   const tasks = new Map<string, { total: number; done: number }>((await pool.query(
     `SELECT t.lesson_id, (count(*) FILTER (WHERE NOT t.pool) + COALESCE(bool_or(t.pool),false)::int)::int AS total,
             (count(*) FILTER (WHERE NOT t.pool AND EXISTS(SELECT 1 FROM cls_submissions s WHERE s.task_id=t.id AND s.group_id=$1 AND s.user_id=$2 AND s.status IN ('submitted','graded')))
@@ -440,7 +441,7 @@ export async function lessonFlow(groupId: string, userId: string, teacher: boole
     const absent = mark === "absent" || (video && !!x.sessionId);
     const quickOpen = test || (!!x.quickOpens && x.quickOpens <= now && s.unlocked && (!absent || watched >= 90));
     const quickDue = absent ? x.mainDue : x.quickDue;
-    const quickItem = hasQuick ? { key: "quick", state: state(quickPct !== null, quickOpen, quickDue), percent: quickPct, opensAt: x.quickOpens, dueAt: quickDue, afterWatch: absent && watched < 90 } : null;
+    const quickItem = hasQuick ? { key: "quick", pass: QUICK_PASS, state: state(quickPct !== null, quickOpen, quickDue), percent: quickPct, opensAt: x.quickOpens, dueAt: quickDue, afterWatch: absent && watched < 90 } : null;
     const isVideo = videoLessons.has(s.id);
     const vpct = vwatch.get(s.id) || 0;
     const watchItem = isVideo ? { key: "watch", video: true, state: state(vpct >= 90, s.unlocked, x.mainDue), percent: vpct, ready: true, attended: false, skipped: false } : x.sessionId ? { key: "watch", state: state(watched >= 90 || skip, x.ended && x.recordingReady, x.mainDue), percent: watched, skipped: skip && watched < 90, attended, ready: x.recordingReady } : null;
@@ -457,6 +458,7 @@ export async function lessonFlow(groupId: string, userId: string, teacher: boole
 
 /* ---------------- Marshrutlar ---------------- */
 export function registerClassroomFlow(app: Express) {
+  registerQuestionReports(app);
   // Xizmat kaliti bilan: o'quvchi bo'yicha dars holati (diagnostika; faqat o'qish).
   app.get(P + "/service/student-diag", async (req, res, next) => {
     try {
@@ -472,8 +474,8 @@ export function registerClassroomFlow(app: Express) {
       for (const u of users.slice(0, 3)) {
         const flow = (await lessonFlow(g.id, u.user_id, false)).filter((l: any) => l.position === 4 || l.position === 3);
         const watch = (await pool.query("SELECT lesson_id,percent,updated_at FROM cls_video_watch WHERE group_id=$1 AND user_id=$2", [g.id, u.user_id])).rows;
-        const qa = (await pool.query("SELECT lesson_id,count(*)::int n,max(percent)::int best FROM cls_quick_attempts WHERE group_id=$1 AND user_id=$2 AND submitted_at IS NOT NULL GROUP BY lesson_id", [g.id, u.user_id])).rows;
-        const ma = (await pool.query("SELECT lesson_id,count(*)::int n,max(effective_percent)::int best FROM cls_attempts WHERE group_id=$1 AND user_id=$2 AND submitted_at IS NOT NULL GROUP BY lesson_id", [g.id, u.user_id])).rows;
+        const qa = (await pool.query("SELECT lesson_id,count(*)::int n,max(percent)::int best FROM cls_quick_attempts WHERE group_id=$1 AND user_id=$2 AND submitted_at IS NOT NULL AND NOT practice GROUP BY lesson_id", [g.id, u.user_id])).rows;
+        const ma = (await pool.query("SELECT lesson_id,count(*)::int n,max(effective_percent)::int best FROM cls_attempts WHERE group_id=$1 AND user_id=$2 AND submitted_at IS NOT NULL AND NOT practice GROUP BY lesson_id", [g.id, u.user_id])).rows;
         const chain: any = {};
         for (const l of flow) chain[l.id] = (await lessonChain(g.id, l.id, u.user_id)).map((c) => ({ k: c.key.slice(0, 13), t: c.title, open: c.open, done: c.done, n: c.counted, best: c.best }));
         const mem = (await pool.query("SELECT status,discipline_blocked FROM cls_members WHERE group_id=$1 AND user_id=$2", [g.id, u.user_id])).rows[0];
@@ -566,23 +568,26 @@ export function registerClassroomFlow(app: Express) {
     const ab = await absentInfo(t?.sessionId || null, uid);
     if (!teacher && !test && ab.absent && ab.watched < 90) fail(403, "Darsga kirmagansiz: avval dars yozuvini oxirigacha ko‘ring, so‘ng tezkor topshiriq ochiladi");
     if (!teacher && !test && t?.sessionId && ab.watched < 90 && (await videoSourceOf(id))) fail(403, "Avval dars yozuvini oxirigacha (kamida 90%) ko‘ring, so‘ng tezkor topshiriq ochiladi");
-    // 3 ta hisobli urinish (eng yaxshisi hisoblanadi), keyin — mashq: natija hisoblanmaydi, to'g'ri javoblar ko'rsatiladi.
-    const st = (await pool.query("SELECT count(*) FILTER (WHERE NOT practice)::int AS n, max(percent)::int AS best FROM cls_quick_attempts WHERE group_id=$1 AND lesson_id=$2 AND user_id=$3 AND submitted_at IS NOT NULL", [id, lessonId, uid])).rows[0];
-    const info = { attemptsMax: COUNTED, counted: st.n, bestPassed: (st.best ?? -1) >= QUICK_PASS };
-    const open = (await pool.query("SELECT * FROM cls_quick_attempts WHERE group_id=$1 AND lesson_id=$2 AND user_id=$3 AND submitted_at IS NULL ORDER BY started_at DESC LIMIT 1", [id, lessonId, uid])).rows[0];
-    if (open) return { attemptId: open.id, questions: present(quiz.questions, open.layout), dueAt: t?.quickDue, practice: !!open.practice, ...info };
-    const practice = st.n >= COUNTED;
-    const layout = makeLayout(quiz.questions);
-    const a = (await pool.query("INSERT INTO cls_quick_attempts(group_id,lesson_id,user_id,layout,max_score,practice) VALUES($1,$2,$3,$4,$5,$6) RETURNING id", [id, lessonId, uid, JSON.stringify(layout), layout.length, practice])).rows[0];
-    return { attemptId: a.id, questions: present(quiz.questions, layout), dueAt: t?.quickDue, practice, ...info };
+    const {row:a,questions,layout,best,counted} = await startPaper("quick",id,lessonId,uid,quiz.questions,(_,seen,bank,source) => {
+      const questions = choosePaper(bank,null,seen,source);
+      return {questions,layout:makeLayout(questions)};
+    });
+    return {attemptId:a.id,questions:present(questions,layout),draft:a.draft,dueAt:t?.quickDue,practice:a.practice,
+      attemptsMax:COUNTED,counted,bestPassed:(best ?? -1)>=QUICK_PASS};
+  }));
+  app.post(P + "/quick-attempts/:id/progress", requireAuth, route(async req => {
+    const {answers} = answersSchema.parse(req.body);
+    const r = await pool.query("UPDATE cls_quick_attempts SET draft=$3 WHERE id=$1 AND user_id=$2 AND submitted_at IS NULL",
+      [uuid.parse(req.params.id),userOf(req),JSON.stringify(answers)]);
+    return {saved:!!r.rowCount};
   }));
   app.post(P + "/quick-attempts/:id/submit", requireAuth, route(async (req) => {
     const id = uuid.parse(req.params.id), uid = userOf(req);
     const answers = answersSchema.parse(req.body).answers;
     const a = (await pool.query("SELECT * FROM cls_quick_attempts WHERE id=$1 AND user_id=$2", [id, uid])).rows[0] || fail(404, "Urinish topilmadi");
     if (a.submitted_at) fail(409, "Allaqachon yuborilgan");
-    const quiz = (await pool.query("SELECT questions FROM cls_quick_quizzes WHERE lesson_id=$1", [a.lesson_id])).rows[0] || fail(404, "Topshiriq topilmadi");
-    const g = grade(quiz.questions, a.layout, a.layout.map((_: unknown, i: number) => answers[i] ?? null));
+    const quiz = (await pool.query("SELECT COALESCE(b.questions,q.questions) AS questions FROM cls_quick_quizzes q LEFT JOIN cls_previous_banks b ON b.lesson_id=q.lesson_id AND b.kind='quick' WHERE q.lesson_id=$1", [a.lesson_id])).rows[0] || fail(404, "Topshiriq topilmadi");
+    const g = grade(a.question_snapshot ?? quiz.questions, a.layout, a.layout.map((_: unknown, i: number) => answers[i] ?? null));
     const percent = Math.round((g.score / Math.max(1, g.max)) * 100);
     if (a.practice) {
       const r = await pool.query("UPDATE cls_quick_attempts SET answers=$2,score=$3,practice_percent=$4,submitted_at=now() WHERE id=$1 AND submitted_at IS NULL", [id, JSON.stringify(answers), g.score, percent]);
@@ -594,9 +599,8 @@ export function registerClassroomFlow(app: Express) {
     if (!r.rowCount) fail(409, "Allaqachon yuborilgan");
     const best = Math.max(prev.best ?? -1, percent);
     const info = attemptInfo(prev.n + 1, best, QUICK_PASS, COUNTED, stepState(prev.n, prev.best, QUICK_PASS).done);
-    if (info.penalty) await chainPenalty(a.group_id, uid, a.lesson_id, `quick-${a.lesson_id}`, "Tezkor topshiriq");
     // Hisobli urinishda to'g'ri javoblar ko'rsatilmaydi.
-    return { score: g.score, max: g.max, percent, passPercent: QUICK_PASS, passed: percent >= QUICK_PASS, skip: best >= QUICK_PASS, review: null, ...info };
+    return { score: g.score, max: g.max, percent, passPercent: QUICK_PASS, passed: percent >= QUICK_PASS, skip: best >= QUICK_PASS, review: null, revise: reviewTopics(g.review), ...info };
   }));
 
   /* ---------- O'qituvchi ---------- */
@@ -936,32 +940,4 @@ export function registerClassroomFlow(app: Express) {
     return { position: picked, lessons, groups: out, allGroups: students.map((g: any) => ({ id: g.id, name: g.name })) };
   }));
 
-  // Mavzu bo'yicha xatolar: guruhning yarmidan ko'pi xato qilgan mavzular — qayta tushuntirish kerak.
-  app.get(P + "/admin/groups/:id/topics", requireStaff, route(async (req) => {
-    const id = uuid.parse(req.params.id);
-    await needGroup(id, userOf(req), "view");
-    const attempts = (await pool.query(
-      `SELECT a.lesson_id, a.layout, a.answers, q.questions, l.title FROM cls_attempts a JOIN cls_quizzes q ON q.lesson_id=a.lesson_id JOIN cls_lessons l ON l.id=a.lesson_id
-        WHERE a.group_id=$1 AND a.submitted_at IS NOT NULL AND NOT a.practice
-       UNION ALL
-       SELECT a.lesson_id, a.layout, a.answers, q.questions, l.title FROM cls_quick_attempts a JOIN cls_quick_quizzes q ON q.lesson_id=a.lesson_id JOIN cls_lessons l ON l.id=a.lesson_id
-        WHERE a.group_id=$1 AND a.submitted_at IS NOT NULL AND NOT a.practice`,
-      [id],
-    )).rows;
-    const stat = new Map<string, { topic: string; lesson: string; wrong: number; total: number }>();
-    for (const a of attempts) {
-      const g = grade(a.questions, a.layout, a.layout.map((_: unknown, i: number) => a.answers?.[i] ?? null));
-      g.review.forEach((r: any) => {
-        if (!r.topic) return;
-        const k = a.lesson_id + "|" + r.topic;
-        const v = stat.get(k) || { topic: r.topic, lesson: a.title, wrong: 0, total: 0 };
-        v.total++;
-        if (!r.right) v.wrong++;
-        stat.set(k, v);
-      });
-    }
-    return {
-      topics: [...stat.values()].map((v) => ({ ...v, errorPercent: Math.round((v.wrong / v.total) * 100), reexplain: v.total >= 3 && v.wrong / v.total > 0.5 })).sort((a, b) => b.errorPercent - a.errorPercent),
-    };
-  }));
 }

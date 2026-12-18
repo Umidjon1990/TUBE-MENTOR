@@ -177,7 +177,7 @@ export function registerClassStaff(app: Express) {
            JOIN cls_group_lessons gl ON gl.group_id=m.group_id AND gl.due_at < now()
            JOIN cls_lessons l ON l.id=gl.lesson_id JOIN cls_quizzes q ON q.lesson_id=l.id
           WHERE m.group_id = ANY($1::uuid[]) AND m.status='active'
-            AND NOT EXISTS(SELECT 1 FROM cls_attempts a WHERE a.group_id=m.group_id AND a.user_id=m.user_id AND a.lesson_id=l.id AND a.submitted_at IS NOT NULL AND a.effective_percent >= l.pass_percent)
+            AND NOT EXISTS(SELECT 1 FROM cls_attempts a WHERE a.group_id=m.group_id AND a.user_id=m.user_id AND a.lesson_id=l.id AND a.submitted_at IS NOT NULL AND NOT a.practice)
           GROUP BY m.group_id, g.name, m.user_id, m.display_name, u.full_name ORDER BY n DESC LIMIT 20`,
         [ids],
       )

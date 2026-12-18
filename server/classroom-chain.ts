@@ -1,14 +1,11 @@
 // Dars topshiriqlari zanjiri: topshiriqlar navbat bilan ochiladi.
-// • Har bir test (tezkor, asosiy, qo'shimcha qismlar, so'zlar, tinglash): 3 ta hisobli urinish — eng yaxshisi baho.
-//   Hisobli urinishlarda faqat ball ko'rsatiladi (to'g'ri javoblar yo'q); 3 tadan keyin — mashq: cheksiz,
-//   natija hisoblanmaydi, to'g'ri javoblar ko'rsatiladi.
-// • Keyingi topshiriq ochiladi: o'tish bali (80%) olinsa yoki 3 hisobli urinish tugasa (bu holda 1 jarima balli).
+// • Birinchi topshirish baholanadi. Keyingi mashqlar baho va jarimaga ta’sir qilmaydi.
 // • Og'zaki videolar zanjir oxirida: bittasi yuborilgach keyingisi ochiladi.
 // O'qituvchi, sinov hisobi (O'quvchi rejimi) va sinov havolasi uchun zanjir qulflanmaydi.
 import { pool } from "./db";
 import { PREVIEW_OK, demoOf, isTestUser } from "./classroom";
 
-export const COUNTED = 3;
+export const COUNTED: number = 1;
 export const QUICK_PASS = 80;
 
 export type ChainStep = {
@@ -22,7 +19,7 @@ export type ChainStep = {
   best: number | null;
   pass: number;
   passed: boolean;
-  exhausted: boolean; // 3 hisobli urinish tugagan, o'tilmagan
+  exhausted: boolean; // hisobli urinish tugagan, o'tilmagan
   done: boolean;
   open: boolean;
 };
@@ -54,12 +51,12 @@ export async function lessonChain(groupId: string, lessonId: string, userId: str
   const steps: Omit<ChainStep, "open">[] = [];
   const add = (key: string, kind: ChainStep["kind"], title: string, counted: number, best: number | null, pass: number, max = COUNTED) => {
     const s = stepState(counted, best, pass, max);
-    steps.push({ key, kind, title, counted, max, best, pass, passed: s.passed, exhausted: s.exhausted, done: s.done });
+    steps.push({ key, kind, title, counted: Math.min(counted,max), max, best, pass, passed: s.passed, exhausted: s.exhausted, done: s.done });
   };
 
   const quick = (await pool.query(
     `SELECT (SELECT count(*) FROM cls_quick_attempts a WHERE a.group_id=$1 AND a.lesson_id=$2 AND a.user_id=$3 AND a.submitted_at IS NOT NULL AND NOT a.practice)::int AS counted,
-            (SELECT max(percent) FROM cls_quick_attempts a WHERE a.group_id=$1 AND a.lesson_id=$2 AND a.user_id=$3 AND a.submitted_at IS NOT NULL)::int AS best
+            (SELECT max(percent) FROM cls_quick_attempts a WHERE a.group_id=$1 AND a.lesson_id=$2 AND a.user_id=$3 AND a.submitted_at IS NOT NULL AND NOT a.practice)::int AS best
        FROM cls_quick_quizzes q WHERE q.lesson_id=$2 AND jsonb_array_length(q.questions)>0`,
     [groupId, lessonId, userId],
   )).rows[0];
@@ -68,7 +65,7 @@ export async function lessonChain(groupId: string, lessonId: string, userId: str
   const main = (await pool.query(
     `SELECT q.max_attempts,
             (SELECT count(*) FROM cls_attempts a WHERE a.group_id=$1 AND a.lesson_id=$2 AND a.user_id=$3 AND a.submitted_at IS NOT NULL AND NOT a.practice)::int AS counted,
-            (SELECT max(effective_percent) FROM cls_attempts a WHERE a.group_id=$1 AND a.lesson_id=$2 AND a.user_id=$3 AND a.submitted_at IS NOT NULL)::int AS best
+            (SELECT max(effective_percent) FROM cls_attempts a WHERE a.group_id=$1 AND a.lesson_id=$2 AND a.user_id=$3 AND a.submitted_at IS NOT NULL AND NOT a.practice)::int AS best
        FROM cls_quizzes q WHERE q.lesson_id=$2`,
     [groupId, lessonId, userId],
   )).rows[0];
@@ -77,7 +74,7 @@ export async function lessonChain(groupId: string, lessonId: string, userId: str
   const parts = (await pool.query(
     `SELECT p.id,p.kind,p.title,p.pass_percent,p.max_attempts,p.data->>'section' AS section,
             (SELECT count(*) FROM cls_part_attempts a WHERE a.part_id=p.id AND a.group_id=$2 AND a.user_id=$3 AND a.submitted_at IS NOT NULL AND NOT a.practice)::int AS counted,
-            (SELECT max(a.percent) FROM cls_part_attempts a WHERE a.part_id=p.id AND a.group_id=$2 AND a.user_id=$3 AND a.submitted_at IS NOT NULL)::int AS best
+            (SELECT max(a.percent) FROM cls_part_attempts a WHERE a.part_id=p.id AND a.group_id=$2 AND a.user_id=$3 AND a.submitted_at IS NOT NULL AND NOT a.practice)::int AS best
        FROM cls_parts p WHERE p.lesson_id=$1 AND ${PREVIEW_OK("p", "$2", "$3")} ORDER BY p.position, p.created_at`,
     [lessonId, groupId, userId],
   )).rows;
@@ -133,7 +130,7 @@ export async function chainGate(groupId: string, lessonId: string, userId: strin
   const i = steps.findIndex((s) => s.key === key);
   if (i < 0 || steps[i].open) return null;
   const blocker = steps.slice(0, i).find((s) => !s.done)!;
-  return `Avval «${blocker.title}» topshirig‘ini bajaring: ${blocker.kind === "task" ? "videoni yuboring" : `${blocker.pass}% oling yoki ${blocker.max} ta urinishni ishlating`}.`;
+  return `Avval «${blocker.title}» topshirig‘ini bajaring: ${blocker.kind === "task" ? "videoni yuboring" : "testni topshiring"}.`;
 }
 
 /** Hisobli urinish yuborilgandan keyingi javob qismi (o'quvchiga xabarlar uchun). */
@@ -148,6 +145,6 @@ export function attemptInfo(counted: number, best: number | null, pass: number, 
     bestPassed: s.passed,
     exhausted: s.exhausted,
     nextOpen: s.done,
-    penalty: s.exhausted && !wasDone,
+    penalty: false,
   };
 }

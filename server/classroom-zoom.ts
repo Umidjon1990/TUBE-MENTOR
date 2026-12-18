@@ -226,6 +226,71 @@ export function registerClassZoom(app: Express) {
     if (notify) await notifyGroup(id, { title: "Jonli dars rejalashtirildi", body: `${b.title} — ${localTime(b.startsAt)}`, path: "jonli", ref: `live-new-${s.id}` });
     return s;
   }
+  /**
+   * Bir martalik reja (18-dekabr, juma): A1/A2 — 19:00, B1/B2 — 20:30 jonli dars (80 daqiqa), 6-darsdan keyingi dars bilan.
+   * Takror ishga tushsa ham qayta yaratmaydi: shu kuni guruhda dars bo'lsa — faqat vaqtini to'g'rilaydi yoki tegmaydi.
+   * Sana o'tgach hech narsa qilmaydi (keyingi o'zgarishda olib tashlanadi).
+   */
+  async function planToday() {
+    const DAY = "2026-12-18";
+    const plan = [
+      { group: "a46168f2-51d0-4dbf-93c1-3fab2ecc8929", after: "1c8437e4-b96b-4aea-85f5-25478d77d2c1" },
+      { group: "b1b22972-1919-46f3-9ac7-65f913b26b05", after: "0b97dcfe-4afa-4a6a-ad53-208bd9693ff5" },
+    ];
+    const log = (...a: any[]) => console.log("[bugungi-dars]", ...a);
+    if (!zoomConfig().api) return log("Zoom ulanmagan — o'tkazib yuborildi");
+    const lock = await pool.connect();
+    try {
+      if (!(await lock.query("SELECT pg_try_advisory_lock(771218)")).rows[0].pg_try_advisory_lock) return log("boshqa nusxa bajaryapti");
+      for (const p of plan) {
+        const g = (await pool.query("SELECT * FROM cls_groups WHERE id=$1", [p.group])).rows[0];
+        if (!g) { log("guruh topilmadi", p.group); continue; }
+        const time = /A1/i.test(g.name) ? "19:00" : /B1/i.test(g.name) ? "20:30" : null;
+        if (!time) { log("guruh nomi kutilmagan:", g.name); continue; }
+        const startsAt = new Date(`${DAY}T${time}:00+05:00`).toISOString();
+        if (Date.parse(startsAt) < Date.now()) { log(g.name, "vaqti o'tgan"); continue; }
+        const move = async (s: any, why: string) => {
+          if (s.zoom_meeting_id) await api("PATCH", `/meetings/${s.zoom_meeting_id}`, { start_time: zoomTime(startsAt), timezone: "Asia/Tashkent", duration: 80 });
+          await pool.query("UPDATE cls_live_sessions SET starts_at=$2, duration_minutes=80, reminded_at=NULL WHERE id=$1", [s.id, startsAt]);
+          await pool.query("DELETE FROM cls_live_reminders WHERE session_id=$1", [s.id]);
+          await notifyGroup(p.group, { title: "Jonli dars vaqti o‘zgardi", body: `${s.title} — ${localTime(startsAt)}`, path: "jonli", ref: `live-move-${s.id}-${Date.now()}` });
+          log(g.name, why, "→", s.title, localTime(startsAt));
+        };
+        const today = (await pool.query(
+          `SELECT * FROM cls_live_sessions WHERE group_id=$1 AND status<>'cancelled'
+              AND starts_at >= $2::timestamptz AND starts_at < $2::timestamptz + interval '1 day' ORDER BY starts_at LIMIT 1`,
+          [p.group, `${DAY}T00:00:00+05:00`],
+        )).rows[0];
+        if (today) {
+          if (new Date(today.starts_at).toISOString() === startsAt) log(g.name, "bugungi dars allaqachon bor:", today.title, localTime(startsAt));
+          else if (today.status === "scheduled") await move(today, "bugungi dars vaqti to'g'rilandi");
+          else log(g.name, "bugungi dars boshqa holatda:", today.status, today.title);
+          continue;
+        }
+        const l = (await pool.query(
+          `SELECT l.id,l.title,l.position,l.kind FROM cls_lessons l, cls_lessons a
+            WHERE a.id=$2 AND l.course_id=a.course_id AND l.course_id=$3 AND l.position>a.position AND l.kind<>'midterm'
+              AND NOT EXISTS(SELECT 1 FROM cls_live_sessions s WHERE s.group_id=$1 AND s.lesson_id=l.id AND s.status IN ('live','ended'))
+            ORDER BY l.position, l.created_at LIMIT 1`,
+          [p.group, p.after, g.course_id],
+        )).rows[0];
+        if (!l) { log(g.name, "keyingi dars topilmadi"); continue; }
+        const planned = (await pool.query(
+          "SELECT * FROM cls_live_sessions WHERE group_id=$1 AND lesson_id=$2 AND status='scheduled' ORDER BY starts_at LIMIT 1",
+          [p.group, l.id],
+        )).rows[0];
+        if (planned) { await move(planned, "rejadagi dars bugunga ko'chirildi"); continue; }
+        const s = await createSession(p.group, g, { title: l.title, startsAt, durationMinutes: 80, lessonId: l.id });
+        log(g.name, "yaratildi:", s.title, localTime(startsAt), "dars o'rni", l.position, "turi", l.kind);
+      }
+    } catch (e: any) {
+      console.error("[bugungi-dars] xato", e?.message || e);
+    } finally {
+      await lock.query("SELECT pg_advisory_unlock(771218)").catch(() => {});
+      lock.release();
+    }
+  }
+  if (process.env.NODE_ENV === "production") setTimeout(() => void planToday(), 15_000);
   app.post(P + "/admin/groups/:id/live", requireStaff, route(async (req) => {
     const id = uuid.parse(req.params.id);
     const b = liveSchema.parse(req.body);

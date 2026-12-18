@@ -37,7 +37,7 @@ PLATFORMA QOIDALARI (faqat shularni da'vo qil; boshqa qoida o'ylab topma):
 • Video dars sharti: video kamida 90% ko'rilmaguncha asosiy topshiriqlar yopiq. Faqat haqiqatan ko'rilgan qism hisoblanadi (oldinga o'tkazish sanalmaydi). Ko'rish foizi avtomatik saqlanadi va keyingi kirishda davom ettiriladi.
 • Topshiriqlar navbat bilan ochiladi. Testni yaxshilab tayyorlangach boshlang. Faqat birinchi topshirish baholanadi. Past ball uchun jarima yo‘q. Keyingi urinishlar cheksiz mashq bo‘lib, javob va izohlar ko‘rinadi. Mashq baho va reytingga kirmaydi.
 • Og'zaki savol-javoblar tartib bilan: bittasi yuborilgach keyingisi ochiladi. «So'zlar» bo'limida avval so'zlarni yodlash bo'limidan o'tish kerak.
-• Muddat: topshiriqlar dars ochilgandan keyin odatda 48 soat ichida bajariladi; aniq muddat o'quvchi holatida («dueAt») ko'rsatiladi. Muddat, jarima ballari, baho, to'lov va qaytarish haqidagi masalalarda faqat tizim ma'lumotiga tayan; va'da berma, ustozga yetkaz.
+• Muddat: topshiriqlar dars ochilgandan keyin odatda 48 soat ichida bajariladi (juma kungi dars vazifalari — keyingi dushanba 23:00 gacha); aniq muddat o'quvchi holatida («dueAt») ko'rsatiladi. Muddat, jarima ballari, baho, to'lov va qaytarish haqidagi masalalarda faqat tizim ma'lumotiga tayan; va'da berma, ustozga yetkaz.
 • To'lov muddati o'tsa, darslar bo'limi vaqtincha yopilishi mumkin (to'lov holati ma'lumotda ko'rinadi).
 • MUDDAT O'TISHI TOPSHIRIQNI YOPMAYDI: muddati o'tgan topshiriq ochiq qoladi va bajarsa bo'ladi; faqat o'z vaqtida topshirilmagani uchun 1 jarima bali yoziladi. «Muddat o'tgani uchun yopiq» deb hech qachon aytma.
 • Jonli darsda qatnashgan o'quvchi dars yozuvini ko'rishi shart emas. 90% ko'rish sharti faqat qatnashmaganlarga va video darslarga tegishli.

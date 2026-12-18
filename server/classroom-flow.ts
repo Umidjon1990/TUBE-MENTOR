@@ -210,6 +210,15 @@ export async function warnLateJoiners(now = Date.now()) {
 }
 
 /* ---------------- Dars bosqichlari ---------------- */
+const TZ_OFFSET = 5 * H; // Toshkent (UTC+5, yozgi vaqt yo'q)
+/** Juma kuni (Toshkent vaqti) o'tgan jonli dars → vazifalar keyingi dushanba 23:00 gacha; boshqa kunlar — null. */
+export function fridayDue(startsAt: number | string | Date): number | null {
+  const local = new Date(new Date(startsAt).getTime() + TZ_OFFSET);
+  if (local.getUTCDay() !== 5) return null;
+  local.setUTCDate(local.getUTCDate() + 3);
+  local.setUTCHours(23, 0, 0, 0);
+  return local.getTime() - TZ_OFFSET;
+}
 type Timing = { sessionId: string | null; finalized: boolean; recordingReady: boolean; quickOpens: number | null; quickDue: number | null; mainDue: number | null; ended: boolean };
 /** Har dars uchun: bog'langan jonli dars, tezkor topshiriq ochilishi/muddati, asosiy topshiriq muddati. */
 async function timings(groupId: string) {
@@ -231,11 +240,14 @@ async function timings(groupId: string) {
     const next = at == null
       ? rows.slice(i + 1).find((x: any) => x.opens_at)
       : rows.filter((x: any) => x.opens_at && new Date(x.opens_at).getTime() > at).sort((a: any, b: any) => new Date(a.opens_at).getTime() - new Date(b.opens_at).getTime())[0];
-    // Jonli darsdan keyin: tezkor topshiriq ham, qolgan vazifalar ham — guruh muddati (task_hours, standart 48 soat).
+    // Jonli darsdan keyin: tezkor topshiriq ham, qolgan vazifalar ham — guruh muddati (task_hours, standart 48 soat); juma darsi — dushanba 23:00.
     // O'qituvchi shu dars uchun muddatni o'zi belgilagan bo'lsa (masalan uzaytirgan) — tezkor va asosiy topshiriq muddati shu.
     const override = r.tasks_due_at ? new Date(r.tasks_due_at).getTime() : null;
-    const mainDue = override ?? (s && quickOpens ? quickOpens + (r.task_hours || 48) * H : next ? new Date(next.opens_at).getTime() : r.due_at ? new Date(r.due_at).getTime() : quickOpens ? quickOpens + 7 * 24 * H : null);
-    const quickDue = override ?? (quickOpens ? quickOpens + (r.task_hours || 48) * H : null);
+    // Juma darsi: tezkor va asosiy topshiriqlar dushanba 23:00 gacha (48 soatdan kechroq bo'lsa).
+    const friday = s ? fridayDue(s.starts_at) : null;
+    const later = (x: number | null) => (x != null && friday != null ? Math.max(x, friday) : x);
+    const mainDue = override ?? later(s && quickOpens ? quickOpens + (r.task_hours || 48) * H : next ? new Date(next.opens_at).getTime() : r.due_at ? new Date(r.due_at).getTime() : quickOpens ? quickOpens + 7 * 24 * H : null);
+    const quickDue = override ?? later(quickOpens ? quickOpens + (r.task_hours || 48) * H : null);
     map.set(r.id, { sessionId: s?.id || null, finalized: !!s?.finalized_at, recordingReady: s?.recording_state === "ready", quickOpens, quickDue, mainDue, ended });
   });
   return map;

@@ -21,11 +21,16 @@ export function exposure(history: any[]) {
   const seen = new Map<string,number>();
   for (const a of history) {
     const { questions, layout } = unpack(a);
-    for (const item of layout) {
+    for (const [i,item] of layout.entries()) {
       const q = questions[item.q];
       if (q) {
         const key = identity(q).version;
-        seen.set(key, (seen.get(key) || 0) + 1);
+        // Newest exposure comes first. At equal frequencies revisit missed
+        // vocabulary and multiple-choice items before a correct answer.
+        const last = a.answers?.[i];
+        const mastered = typeof last==="number" && typeof q.correct==="number" && item.o[last]===q.correct;
+        const weight = !seen.has(key) && mastered ? 0.25 : 0;
+        seen.set(key,(seen.get(key) || 0)+1+weight);
       }
     }
   }
@@ -111,7 +116,7 @@ export async function startPaper(kind: Kind, group: string, target: string, uid:
       row.practice=true;
     }
     if (!row) {
-      const history = practice ? (await c.query(`SELECT a.layout${kind === "part" ? "" : ",a.question_snapshot"}${previous}
+      const history = practice ? (await c.query(`SELECT a.layout,a.answers${kind === "part" ? "" : ",a.question_snapshot"}${previous}
         FROM ${table} a WHERE ${where} AND a.submitted_at IS NOT NULL ORDER BY a.submitted_at DESC LIMIT 20`,params)).rows : [];
       const lesson = kind === "part" ? "(SELECT lesson_id FROM cls_parts WHERE id=$1)" : "$1";
       const source = (await c.query(`SELECT source_key FROM cls_lessons WHERE id=${lesson}`,[target])).rows[0]?.source_key;

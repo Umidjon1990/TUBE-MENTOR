@@ -23,7 +23,7 @@ test("A single mark survives reload, concurrent starts, a zero and repeated prac
       CREATE TABLE cls_quizzes(lesson_id uuid PRIMARY KEY,questions jsonb);
       CREATE TABLE cls_quick_quizzes(LIKE cls_quizzes);
       CREATE TABLE cls_attempts(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), group_id uuid,user_id varchar,lesson_id uuid,part_id uuid,
-      started_at timestamptz DEFAULT now(),submitted_at timestamptz,layout jsonb, practice boolean NOT NULL DEFAULT false,
+      answers jsonb, started_at timestamptz DEFAULT now(),submitted_at timestamptz,layout jsonb, practice boolean NOT NULL DEFAULT false,
       percent integer, effective_percent integer,max_score integer);
       CREATE TABLE cls_quick_attempts(LIKE cls_attempts INCLUDING ALL);
       CREATE TABLE cls_part_attempts(LIKE cls_attempts INCLUDING ALL);
@@ -53,6 +53,8 @@ test("A single mark survives reload, concurrent starts, a zero and repeated prac
       await pool.query(`UPDATE ${table} SET submitted_at=now() WHERE id=$1`,[again.row.id]);
       assert.equal((await start()).row.practice,true);
     }
+    const learning = exposure([{layout:[{q:0,o:[1,0]},{q:1,o:[1,0]}],question_snapshot:bank,answers:[1,0]}]);
+    assert(learning.get(identity(bank[1]).version)! < learning.get(identity(bank[0]).version)!);
     const audio=choosePaper(bank,null,new Map(),"b1-08",Array(4).fill({count:5}));
     assert.deepEqual(audio.map(q=>Math.floor(bank.indexOf(q)/5)),Array.from({length:16},(_,i)=>Math.floor(i/4)));
     assert.equal(choosePaper(bank.map(q=>({...q,pool:q.topic})),{"0":2,"1":3},new Map()).length,5);

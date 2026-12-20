@@ -116,6 +116,7 @@ function ai() {
   return openai;
 }
 export const TRANSCRIBE_MODEL = () => process.env.CLASS_TRANSCRIBE_MODEL || "gpt-transcribe";
+const plainOnly = new Set<string>();
 /** gpt-transcribe (so'z vaqtlari bilan, bo'lmasa — oddiy). Model ishlamasa — whisper-1 (2027-yil fevralgacha). */
 const realTranscriber: Transcriber = async (audio, mime) => {
   const client = ai();
@@ -134,10 +135,11 @@ const realTranscriber: Transcriber = async (audio, mime) => {
   };
   const model = TRANSCRIBE_MODEL();
   try {
-    return await call(model, true);
+    return await call(model, !plainOnly.has(model));
   } catch (e: any) {
     const msg = String(e?.message || e);
-    if (e?.status === 400 && /response_format|timestamp|verbose/i.test(msg)) return call(model, false);
+    // gpt-transcribe so'z vaqtlarini bermaydi — keyingi safar to'g'ridan-to'g'ri oddiy javob so'raladi (pauzalar ovozdan o'lchanadi).
+    if (e?.status === 400 && /response_format|timestamp|verbose/i.test(msg)) return plainOnly.add(model), call(model, false);
     if (model !== "whisper-1" && (e?.status === 404 || e?.status === 400 || e?.status === 403)) {
       console.warn("[grade] transkripsiya modeli ishlamadi, whisper-1:", msg.slice(0, 160));
       return call("whisper-1", true);
@@ -491,12 +493,12 @@ async function pumpGrades() {
   }
 }
 
-/** Chegaradagi yoki shubhali ish — ikkinchi mustaqil tekshiruv. Imkon qadar kam: faqat shu uch holatda. */
-export function needsSecondCheck(v: Judge, final: number, pass: number, lcs: number | null) {
+/** Ikkinchi mustaqil tekshiruv — imkon qadar kam: faqat o'tish chegarasida (±5) yoki ishonch past va chegaraga yaqin (±15).
+ *  Arabcha so'zma-so'z solishtiruv imlo farqlari tufayli ko'p adashadi, shuning uchun mezon emas. */
+export function needsSecondCheck(v: Judge, final: number, pass: number) {
   if (!v.parts) return false;
-  if (v.confidence === "low") return true;
-  if (Math.abs(final - pass) <= 5) return true;
-  return lcs !== null && Math.abs(v.parts.content - lcs) > 35;
+  const gap = Math.abs(final - pass);
+  return gap <= 5 || (v.confidence === "low" && gap <= 15);
 }
 /** Mazmun 60%, grammatika 25%, pauzalar 15% (pauzalar o'lchanmagan bo'lsa — ikkisi o'z ulushida). */
 export function rubricPercent(parts: { content: number; grammar: number }, fluency: number | null) {
@@ -570,7 +572,7 @@ export async function gradeSubmission(id: string, inline?: { audio: Buffer; audi
     let disagree = false;
     if (verdictAi?.parts) {
       const first = rubricPercent(verdictAi.parts, fluencyOf(verdictAi));
-      if (needsSecondCheck(verdictAi, first, s.pass_percent, speak || sampled ? null : lcs)) {
+      if (needsSecondCheck(verdictAi, first, s.pass_percent)) {
         const second = await ask().catch(() => null);
         if (second?.parts) {
           checks = 2;

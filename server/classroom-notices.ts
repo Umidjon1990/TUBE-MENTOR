@@ -35,7 +35,7 @@ export function registerClassNotices(app: Express) {
     const rows = (
       await pool.query(
         `SELECT n.id, n.kind, n.created_at, t.id AS task_id, t.title, t.max_score, l.id AS lesson_id, l.title AS lesson_title,
-                s.score, s.final_percent, s.comment, s.status
+                s.id AS submission_id, s.score, s.final_percent, s.comment, s.status, s.integrity, s.integrity_shared, s.video_deleted_at
            FROM cls_student_notices n
            JOIN cls_submissions s ON s.id=n.submission_id
            JOIN cls_tasks t ON t.id=n.task_id JOIN cls_lessons l ON l.id=t.lesson_id
@@ -63,6 +63,11 @@ export function registerClassNotices(app: Express) {
           maxScore: r.max_score,
           percent: r.final_percent,
           comment: r.comment || "",
+          // O'qituvchi ko'rsatishga ruxsat bergan video tekshiruvi dalillari (skrinshotlar).
+          evidence:
+            r.integrity_shared && r.integrity?.suspicious && !r.video_deleted_at
+              ? { submissionId: r.submission_id, summary: String(r.integrity.summary || ""), frames: (r.integrity.frames || []).map((f: any) => ({ n: f.n, t: f.t, reason: f.reason })) }
+              : null,
           createdAt: r.created_at,
         })),
     };

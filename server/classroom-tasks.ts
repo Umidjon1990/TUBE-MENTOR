@@ -12,6 +12,7 @@ import { requireAuth } from "./auth";
 import { ClassError, groupStaff, lessonStates, membership, needLesson, notifyUsers, requireStaff, route, uuid } from "./classroom";
 import { addTaskNotice } from "./classroom-notices";
 import { classStore } from "./class-storage";
+import { analyzePauses, extractFrames, fluencyScore, frameTimes, prepareAudio } from "./classroom-grade";
 
 import { textModel, useTextModel } from "./ai-model";
 const fail = (status: number, message: string): never => {
@@ -105,98 +106,210 @@ export function compressAudio(input: Buffer, maxSeconds: number): Promise<{ data
 }
 
 /* ---------------- Audio: matnga aylantirish ---------------- */
-export type Transcript = { text: string; words?: { word: string; start: number; end: number }[] };
+export type Transcript = { text: string; words?: { word: string; start: number; end: number }[]; model?: string };
 type Transcriber = (audio: Buffer, mime: string) => Promise<Transcript>;
 let openai: OpenAI | undefined;
-const realTranscriber: Transcriber = async (audio, mime) => {
+function ai() {
   const key = process.env.OPENAI_API_KEY || process.env.AI_INTEGRATIONS_OPENAI_API_KEY;
   if (!key) throw new Error("OpenAI is not configured");
   openai ||= useTextModel(new OpenAI({ apiKey: key, ...(process.env.OPENAI_API_KEY ? {} : { baseURL: process.env.AI_INTEGRATIONS_OPENAI_BASE_URL }) }));
-  const ext = mime.includes("ogg") ? "ogg" : mime.includes("mp4") || mime.includes("m4a") || mime.includes("aac") ? "m4a" : mime.includes("mpeg") ? "mp3" : "webm";
-  // whisper-1 so'z vaqtlarini beradi — to'xtalishlar (eslay olmay qolish) shundan aniqlanadi.
-  const result: any = await openai.audio.transcriptions.create({
-    file: await toFile(audio, `recitation.${ext}`, { type: mime }),
-    model: process.env.CLASS_TRANSCRIBE_MODEL || "whisper-1",
-    language: "ar",
-    response_format: "verbose_json",
-    timestamp_granularities: ["word"],
-  } as any);
-  return { text: String(result?.text || ""), words: Array.isArray(result?.words) ? result.words : undefined };
+  return openai;
+}
+export const TRANSCRIBE_MODEL = () => process.env.CLASS_TRANSCRIBE_MODEL || "gpt-transcribe";
+/** gpt-transcribe (so'z vaqtlari bilan, bo'lmasa — oddiy). Model ishlamasa — whisper-1 (2027-yil fevralgacha). */
+const realTranscriber: Transcriber = async (audio, mime) => {
+  const client = ai();
+  const ext = mime.includes("flac") ? "flac" : mime.includes("ogg") ? "ogg" : mime.includes("mp4") || mime.includes("m4a") || mime.includes("aac") ? "m4a" : mime.includes("mpeg") ? "mp3" : mime.includes("wav") ? "wav" : "webm";
+  const call = async (model: string, verbose: boolean) => {
+    const r: any = await client.audio.transcriptions.create(
+      {
+        file: await toFile(audio, `recitation.${ext}`, { type: mime }),
+        model,
+        language: "ar",
+        ...(verbose ? { response_format: "verbose_json", timestamp_granularities: ["word"] } : { response_format: "json" }),
+      } as any,
+      { timeout: 120_000 },
+    );
+    return { text: String(r?.text || ""), words: Array.isArray(r?.words) ? r.words : undefined, model };
+  };
+  const model = TRANSCRIBE_MODEL();
+  try {
+    return await call(model, true);
+  } catch (e: any) {
+    const msg = String(e?.message || e);
+    if (e?.status === 400 && /response_format|timestamp|verbose/i.test(msg)) return call(model, false);
+    if (model !== "whisper-1" && (e?.status === 404 || e?.status === 400 || e?.status === 403)) {
+      console.warn("[grade] transkripsiya modeli ishlamadi, whisper-1:", msg.slice(0, 160));
+      return call("whisper-1", true);
+    }
+    throw e;
+  }
 };
 let transcriber: Transcriber = realTranscriber;
 
-/* ---------------- ChatGPT: so'zma-so'z hakamlik ---------------- */
-export type Judge = { percent: number; missing: string[]; wrong: { said: string; expected: string }[]; extra: string[]; note: string };
+/* ---------------- GPT-6.2 Sol: rubrika bo'yicha hakamlik ---------------- */
+// Ustoz tanlagan mezon: matn mazmuni, grammatika, pauzalar. Talaffuz va harakatlar baholanmaydi.
+export const GRADE_WEIGHTS = { content: 0.6, grammar: 0.25, fluency: 0.15 };
+export type Judge = {
+  percent: number;
+  missing: string[];
+  wrong: { said: string; expected: string }[];
+  extra: string[];
+  note: string;
+  /** 2-avlod: mazmun va grammatika (0–100). Bo'lmasa — eski usul (faqat percent). */
+  parts?: { content: number; grammar: number };
+  repeats?: number;
+  confidence?: "high" | "medium" | "low";
+};
 type Judger = (original: string, spoken: string, lcs: number, sampled?: boolean) => Promise<Judge>;
-const realJudge: Judger = async (original, spoken, lcs, sampled) => {
-  const key = process.env.OPENAI_API_KEY || process.env.AI_INTEGRATIONS_OPENAI_API_KEY;
-  if (!key) throw new Error("OpenAI is not configured");
-  openai ||= useTextModel(new OpenAI({ apiKey: key, ...(process.env.OPENAI_API_KEY ? {} : { baseURL: process.env.AI_INTEGRATIONS_OPENAI_BASE_URL }) }));
-  const r: any = await openai.chat.completions.create({
-    model: textModel(process.env.CLASS_JUDGE_MODEL),
-    response_format: { type: "json_object" },
-    messages: [
-      {
-        role: "system",
-        content:
-          "You grade an Arabic memorization (recitation) exam. ORIGINAL is the text the student had to memorize word for word. TRANSCRIPT is an automatic speech-to-text (Whisper) result of the student's recording. " +
-          "Compare them word by word, ignoring diacritics (harakat), punctuation, hamza/alif/ta-marbuta spelling variants and obvious speech-recognition spelling errors of the SAME word. " +
-          "Count as errors only words the student omitted, replaced with a different word, or added. Return JSON: {\"percent\": integer 0-100 = share of ORIGINAL words said correctly and in order, minus small penalty for added words, " +
-          "\"missing\": [original words not said], \"wrong\": [{\"said\": word, \"expected\": word}], \"extra\": [added words], \"note\": one short sentence in Uzbek (Latin script) for the teacher}. " +
-          "Be LENIENT and fair: the goal is to check that the text is memorized. Whisper often mishears Arabic (wrong letters, merged or split words, dropped short words, words cut at the start/end of the recording) — " +
-          "treat any word that is phonetically close to the expected word as CORRECT, and do not penalize pronunciation, accent, harakat, small slips that the student corrected, repetitions or hesitations. " +
-          "Only count a word as missing/wrong when it is clearly absent or clearly a different word. If the transcript clearly follows the whole text, the percent should be 85-100." +
-          (sampled
-            ? " IMPORTANT: to save cost, TRANSCRIPT contains only three short clips of the recording (from the beginning, the middle and the end), joined together. Do NOT count original words outside these clips as missing. percent = share of TRANSCRIPT words that match the ORIGINAL verbatim and in order (each clip must be a continuous fragment of the ORIGINAL; the last clip should come from the end of the ORIGINAL). \"missing\" lists only words skipped INSIDE a clip."
-            : ""),
+const RUBRIC_SCHEMA = {
+  type: "json_schema",
+  json_schema: {
+    name: "oral_grade",
+    strict: true,
+    schema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["content", "grammar", "repeats", "missing", "grammar_errors", "used", "confidence", "note"],
+      properties: {
+        content: { type: "integer" },
+        grammar: { type: "integer" },
+        repeats: { type: "integer" },
+        missing: { type: "array", items: { type: "string" } },
+        grammar_errors: { type: "array", items: { type: "object", additionalProperties: false, required: ["said", "correct"], properties: { said: { type: "string" }, correct: { type: "string" } } } },
+        used: { type: "array", items: { type: "string" } },
+        confidence: { type: "string", enum: ["high", "medium", "low"] },
+        note: { type: "string" },
       },
-      { role: "user", content: `ORIGINAL:\n${original}\n\nTRANSCRIPT${sampled ? " (three short clips: start, middle, end)" : ""}:\n${spoken}\n\nAutomatic word-match score for reference: ${lcs}%` },
-    ],
-  });
+    },
+  },
+} as const;
+const COMMON_RULES =
+  "TRANSCRIPT is an automatic speech-to-text result of the student's recording. Speech recognition often mishears Arabic learners: treat a word that is phonetically close to the expected word as that word. " +
+  "Do NOT grade pronunciation, accent, harakat (diacritics), hamza/alif/ta-marbuta spelling or recognition errors. " +
+  "grammar (0-100): grammatical correctness of what the student actually said — verb forms and conjugation, gender/number agreement, pronouns, prepositions, definite article, word order. If the student said very little, grammar may not exceed content. " +
+  "repeats: how many times the student restarted or repeated a phrase (self-correction loops), 0 if none. " +
+  "confidence: low if the transcript looks garbled, cut or unreliable, or you are unsure; otherwise medium/high. " +
+  "note: one or two short sentences in Uzbek (Latin script) for the teacher: main strengths and what to improve. Be fair, not harsh.";
+async function rubricCall(system: string, user: string): Promise<Judge> {
+  const r: any = await ai().chat.completions.create(
+    { model: textModel(process.env.CLASS_JUDGE_MODEL), reasoning_effort: "high", response_format: RUBRIC_SCHEMA as any, messages: [{ role: "system", content: system }, { role: "user", content: user }] },
+    { timeout: 180_000 },
+  );
   const j = JSON.parse(r?.choices?.[0]?.message?.content || "{}");
-  const list = (v: any) => (Array.isArray(v) ? v.map(String).slice(0, 60) : []);
+  const n = (v: any) => Math.max(0, Math.min(100, Math.round(Number(v) || 0)));
+  const list = (v: any, k = 20) => (Array.isArray(v) ? v.map(String).filter(Boolean).slice(0, k) : []);
+  const errs = Array.isArray(j.grammar_errors) ? j.grammar_errors.slice(0, 10).map((w: any) => ({ said: String(w?.said ?? ""), expected: String(w?.correct ?? "") })) : [];
   return {
-    percent: Math.max(0, Math.min(100, Math.round(Number(j.percent)))),
-    missing: list(j.missing),
-    wrong: Array.isArray(j.wrong) ? j.wrong.slice(0, 60).map((w: any) => ({ said: String(w?.said ?? ""), expected: String(w?.expected ?? "") })) : [],
-    extra: list(j.extra),
+    percent: n(j.content),
+    parts: { content: n(j.content), grammar: n(j.grammar) },
+    repeats: Math.max(0, Math.min(10, Math.round(Number(j.repeats) || 0))),
+    confidence: ["high", "medium", "low"].includes(j.confidence) ? j.confidence : "medium",
+    missing: list(j.missing, 15),
+    wrong: errs,
+    extra: list(j.used),
     note: String(j.note || "").slice(0, 400),
   };
-};
+}
+const realJudge: Judger = async (original, spoken, lcs, sampled) =>
+  rubricCall(
+    "You grade an Arabic oral task. The student memorized the MODEL ANSWER (ORIGINAL) and says it from memory. " +
+      "content (0-100): how much of the ORIGINAL's meaning the student conveyed — every sentence/idea counts; a reordered or lightly paraphrased sentence that keeps the meaning is correct; missing ideas, wrong facts or a different answer lower the score; extra words that do not change the meaning are fine. " +
+      "missing: ORIGINAL phrases (Arabic) the student did not say, at most 12. used: []. " +
+      COMMON_RULES +
+      (sampled ? " IMPORTANT: TRANSCRIPT contains only three short clips (start, middle, end); do not count ORIGINAL content outside these clips as missing." : ""),
+    `ORIGINAL:\n${original}\n\nTRANSCRIPT${sampled ? " (three short clips)" : ""}:\n${spoken}\n\nAutomatic word-match score for reference: ${lcs}%`,
+  );
 let judge: Judger | null = realJudge;
 
 /* ---------------- Erkin gapirish (B1: iboralar bilan 60 soniya) ---------------- */
 type SpeakJudger = (topic: string, phrases: string, spoken: string, sampled: boolean) => Promise<Judge>;
-const realSpeakJudge: SpeakJudger = async (topic, phrases, spoken, sampled) => {
-  const key = process.env.OPENAI_API_KEY || process.env.AI_INTEGRATIONS_OPENAI_API_KEY;
-  if (!key) throw new Error("OpenAI is not configured");
-  openai ||= useTextModel(new OpenAI({ apiKey: key, ...(process.env.OPENAI_API_KEY ? {} : { baseURL: process.env.AI_INTEGRATIONS_OPENAI_BASE_URL }) }));
-  const r: any = await openai.chat.completions.create({
-    model: textModel(process.env.CLASS_JUDGE_MODEL),
-    response_format: { type: "json_object" },
-    messages: [
-      {
-        role: "system",
-        content:
-          "You grade a B1-level Arabic speaking task. The student had to speak freely for about 60 seconds on TOPIC, using the TARGET PHRASES (Arabic discourse phrases). " +
-          "TRANSCRIPT is an automatic speech-to-text result" + (sampled ? " of only three short clips (beginning, middle, end) of the recording, joined together — judge only what is there, do not penalize for content outside the clips" : "") + ". " +
-          "Score 0-100: Arabic language actually spoken and mostly comprehensible (40), relevance to TOPIC (25), use of TARGET PHRASES (20, any phrase present in the clips counts), grammar and coherence (15). " +
-          "If the transcript is not Arabic, is empty, or is unrelated noise, give at most 10. Return JSON: {\"percent\": integer, \"used\": [target phrases heard], \"note\": one or two short sentences in Uzbek (Latin script) for the student: what was good and what to improve}.",
-      },
-      { role: "user", content: `TOPIC:\n${topic}\n\nTARGET PHRASES:\n${phrases}\n\nTRANSCRIPT:\n${spoken}` },
-    ],
-  });
-  const j = JSON.parse(r?.choices?.[0]?.message?.content || "{}");
-  return {
-    percent: Math.max(0, Math.min(100, Math.round(Number(j.percent)))),
-    missing: [], wrong: [], extra: Array.isArray(j.used) ? j.used.map(String).slice(0, 20) : [],
-    note: String(j.note || "").slice(0, 400),
-  };
-};
+const realSpeakJudge: SpeakJudger = async (topic, phrases, spoken, sampled) =>
+  rubricCall(
+    "You grade a B1-level Arabic speaking task: the student speaks freely for about 60 seconds on TOPIC, using the TARGET PHRASES (Arabic discourse phrases). " +
+      "content (0-100): Arabic actually spoken and understandable, relevance to TOPIC, natural use of the TARGET PHRASES, and enough coherent ideas for the time. If the transcript is not Arabic, empty or unrelated noise, content at most 10. " +
+      "used: TARGET PHRASES the student said. missing: TARGET PHRASES not used. " +
+      COMMON_RULES +
+      (sampled ? " IMPORTANT: TRANSCRIPT contains only three short clips (start, middle, end); judge only what is there." : ""),
+    `TOPIC:\n${topic}\n\nTARGET PHRASES:\n${phrases}\n\nTRANSCRIPT:\n${spoken}`,
+  );
 let speakJudge: SpeakJudger | null = realSpeakJudge;
 /** Testlar uchun: null — AI o'chiq (arabcha so'zlar soni bo'yicha taxminiy baho). */
 export function setSpeakJudge(fn: SpeakJudger | null | undefined) {
   speakJudge = fn === undefined ? realSpeakJudge : fn;
+}
+
+/* ---------------- Video: o'qib berish / ko'z olib qochish ---------------- */
+export type Integrity = {
+  suspicious: boolean;
+  kind: "reading" | "looking_away" | "other_person" | "none";
+  confidence: "high" | "medium" | "low";
+  summary: string;
+  frames: { n: number; t: number; reason: string }[];
+  at: string;
+};
+type IntegrityVerdict = Omit<Integrity, "frames" | "at"> & { picks: { index: number; reason: string }[] };
+type IntegrityJudger = (frames: { t: number; jpg: Buffer }[], duration: number) => Promise<IntegrityVerdict>;
+const INTEGRITY_SCHEMA = {
+  type: "json_schema",
+  json_schema: {
+    name: "integrity",
+    strict: true,
+    schema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["suspicious", "kind", "confidence", "frames", "summary"],
+      properties: {
+        suspicious: { type: "boolean" },
+        kind: { type: "string", enum: ["reading", "looking_away", "other_person", "none"] },
+        confidence: { type: "string", enum: ["high", "medium", "low"] },
+        frames: { type: "array", items: { type: "object", additionalProperties: false, required: ["index", "reason"], properties: { index: { type: "integer" }, reason: { type: "string" } } } },
+        summary: { type: "string" },
+      },
+    },
+  },
+} as const;
+const realIntegrityJudge: IntegrityJudger = async (frames, duration) => {
+  const content: any[] = [
+    {
+      type: "text",
+      text:
+        `Frames (in time order, ${frames.length} of a ${Math.round(duration)} s recording) from a student's front-camera video while answering an Arabic oral task FROM MEMORY. ` +
+        frames.map((f, i) => `#${i}=${f.t}s`).join(", "),
+    },
+    ...frames.map((f) => ({ type: "image_url", image_url: { url: `data:image/jpeg;base64,${f.jpg.toString("base64")}`, detail: "low" } })),
+  ];
+  const r: any = await ai().chat.completions.create(
+    {
+      model: textModel(process.env.CLASS_JUDGE_MODEL),
+      reasoning_effort: "medium",
+      response_format: INTEGRITY_SCHEMA as any,
+      messages: [
+        {
+          role: "system",
+          content:
+            "You check exam integrity from video frames. Decide whether the student is READING (from paper, a phone, another screen or text placed somewhere) instead of speaking from memory, " +
+            "REPEATEDLY LOOKING AWAY from the camera in a way consistent with reading, or whether ANOTHER PERSON is helping. Brief glances while thinking are normal and NOT suspicious. " +
+            "Reading usually shows the gaze fixed down or to one side for long stretches across many frames, or paper/phone/text visible. Be conservative: if the evidence is weak, suspicious=false. " +
+            "frames: up to 4 most telling frames (index from the list) with a short reason in Uzbek (Latin script). summary: one or two sentences in Uzbek (Latin script), neutral and factual, readable by the student.",
+        },
+        { role: "user", content },
+      ],
+    },
+    { timeout: 120_000 },
+  );
+  const j = JSON.parse(r?.choices?.[0]?.message?.content || "{}");
+  return {
+    suspicious: !!j.suspicious,
+    kind: ["reading", "looking_away", "other_person", "none"].includes(j.kind) ? j.kind : "none",
+    confidence: ["high", "medium", "low"].includes(j.confidence) ? j.confidence : "low",
+    summary: String(j.summary || "").slice(0, 400),
+    picks: Array.isArray(j.frames) ? j.frames.slice(0, 4).map((f: any) => ({ index: Math.round(Number(f?.index)), reason: String(f?.reason || "").slice(0, 200) })) : [],
+  };
+};
+let integrityJudge: IntegrityJudger | null = realIntegrityJudge;
+export function setIntegrityJudge(fn: IntegrityJudger | null | undefined) {
+  integrityJudge = fn === undefined ? realIntegrityJudge : fn;
 }
 /** AI'siz zaxira baho: bo'laklarda arabcha so'zlar soni (15 soniyada ~25 so'z — a'lo). */
 export function speakFallback(spoken: string) {
@@ -339,35 +452,10 @@ export async function submitRecitation(input: { groupId: string; taskId: string;
     [id, task.id, input.groupId, input.userId, key, Math.round(input.seconds), audioMime, late, proctor ? JSON.stringify(proctor) : null, snaps.length, videoKey, vMime, video?.length ?? null, sampled ? JSON.stringify(sampled) : null],
   );
   if (videoKey) enqueueReview(id);
-  let result: { accuracy: number; diff: DiffItem[] | null; pauses: number | null; final: number; score: number; judge: Judge | null } | null = null;
-  try {
-    const t = await transcriber(audio, audioMime);
-    const clipSeconds = sampled ? sampled.clips.reduce((sum, [a, b]) => sum + Math.max(0, b - a), 0) : 0;
-    const speak = task.mode === "speak";
-    const cmp = speak ? { percent: 0, diff: null } : compareRecitation(task.text_ar, t.text);
-    const lcs = speak ? speakFallback(t.text) : sampled ? compareSampled(task.text_ar, t.text, clipSeconds).percent : cmp.percent;
-    let verdictAi: Judge | null = null;
-    if (t.text.trim()) {
-      if (speak) verdictAi = speakJudge ? await speakJudge([task.prompt_ar, task.prompt_uz].filter(Boolean).join("\n"), task.text_ar, t.text, !!sampled).catch(() => null) : null;
-      else if (judge) verdictAi = await judge(task.text_ar, t.text, lcs, !!sampled).catch(() => null);
-    }
-    const accuracy = verdictAi ? verdictAi.percent : lcs;
-    // Bo'laklarda to'xtalishni o'lchab bo'lmaydi; to'liq matn farqi ham ko'rsatilmaydi (bo'laklardan tashqarisi aytilmagan bo'lib chiqadi).
-    const pauses = sampled || speak ? null : countPauses(t.words);
-    // AI bahosi faqat o'qituvchiga taklif: to'xtalishlar uchun ball kamaytirilmaydi (faqat ma'lumot), kamera — qat'iy rejimda.
-    const final = autoPercent(accuracy, null, verdict.warnings);
-    const diff = sampled || speak ? null : cmp.diff;
-    // O'qituvchi e'tiborini tortadi: past taklif yoki kamera ogohlantirishi ko'p.
-    const events = Array.isArray((proctor as any)?.events) ? (proctor as any).events.length : 0;
-    const flagged = final < task.pass_percent || events >= 3;
-    result = { accuracy, diff, pauses, final, score: Math.round((task.max_score * final) / 100), judge: verdictAi };
-    await pool.query(
-      `UPDATE cls_submissions SET transcript=$2, ai_percent=$3, ai_diff=$4, pauses=$5, final_percent=$6, suggested_score=$7, ai_judge=$8, flagged=$9, auto=true WHERE id=$1`,
-      [id, t.text.slice(0, 10000), accuracy, diff ? JSON.stringify(diff) : null, pauses, final, result.score, verdictAi ? JSON.stringify(verdictAi) : null, flagged],
-    );
-  } catch {
-    // Avtomatik taklif tayyorlanmadi — o'qituvchi baribir o'zi ko'rib baholaydi.
-  }
+  // AI tekshiruvi fonda: to'liq ovoz, tozalash, matnga o'girish, rubrika va video tekshiruvi 1–2 daqiqa olishi mumkin.
+  await pool.query("UPDATE cls_submissions SET ai_state='pending' WHERE id=$1", [id]);
+  if (process.env.NODE_ENV === "test") await gradeSubmission(id, { audio, audioMime, video, vMime }).catch(() => undefined);
+  else enqueueGrade(id);
   // Baho faqat o'qituvchi tasdiqlagach ko'rinadi. O'qituvchiga 15 daqiqada bitta umumiy eslatma.
   const staffIds = (await groupStaff(input.groupId)).filter((x: any) => x.role !== "assistant").map((x: any) => x.user_id);
   if (staffIds.length)
@@ -382,6 +470,181 @@ export async function submitRecitation(input: { groupId: string; taskId: string;
   };
 }
 
+/* ---------------- Og'zaki ishni baholash (fonda) ---------------- */
+const gradeQueue: string[] = [];
+let gradeActive = 0;
+export function enqueueGrade(id: string) {
+  if (gradeQueue.includes(id)) return;
+  gradeQueue.push(id);
+  void pumpGrades();
+}
+async function pumpGrades() {
+  while (gradeActive < 3 && gradeQueue.length) {
+    const id = gradeQueue.shift()!;
+    gradeActive++;
+    void gradeSubmission(id)
+      .catch((e) => console.error("[grade]", id, String(e?.message || e).slice(0, 300)))
+      .finally(() => {
+        gradeActive--;
+        void pumpGrades();
+      });
+  }
+}
+
+/** Chegaradagi yoki shubhali ish — ikkinchi mustaqil tekshiruv. Imkon qadar kam: faqat shu uch holatda. */
+export function needsSecondCheck(v: Judge, final: number, pass: number, lcs: number | null) {
+  if (!v.parts) return false;
+  if (v.confidence === "low") return true;
+  if (Math.abs(final - pass) <= 5) return true;
+  return lcs !== null && Math.abs(v.parts.content - lcs) > 35;
+}
+/** Mazmun 60%, grammatika 25%, pauzalar 15% (pauzalar o'lchanmagan bo'lsa — ikkisi o'z ulushida). */
+export function rubricPercent(parts: { content: number; grammar: number }, fluency: number | null) {
+  const W = GRADE_WEIGHTS;
+  if (fluency === null) return Math.round((W.content * parts.content + W.grammar * parts.grammar) / (W.content + W.grammar));
+  return Math.round(W.content * parts.content + W.grammar * parts.grammar + W.fluency * fluency);
+}
+
+export async function gradeSubmission(id: string, inline?: { audio: Buffer; audioMime: string; video: Buffer | null; vMime: string | null }) {
+  const s = (
+    await pool.query(
+      `SELECT s.*, t.text_ar, t.mode, t.prompt_ar, t.prompt_uz, t.max_score, t.pass_percent, g.camera_strict
+         FROM cls_submissions s JOIN cls_tasks t ON t.id=s.task_id JOIN cls_groups g ON g.id=s.group_id WHERE s.id=$1`,
+      [id],
+    )
+  ).rows[0];
+  if (!s || !["submitted", "graded"].includes(s.status)) return;
+  await pool.query("UPDATE cls_submissions SET ai_state='processing' WHERE id=$1", [id]);
+  try {
+    const store = classStore();
+    const video = inline ? inline.video : s.video_key && !s.video_deleted_at ? (await store.get(s.video_key).catch(() => null))?.data || null : null;
+    const vMime = inline ? inline.vMime : s.video_mime;
+    const uploaded = inline ? inline.audio : s.audio_key ? (await store.get(s.audio_key).catch(() => null))?.data || null : null;
+    const upMime = inline ? inline.audioMime : s.audio_mime || "audio/webm";
+    // 1) To'liq ovoz: video bo'lsa — videoning o'zidan (telefon AI uchun faqat qisqa bo'laklarni yuboradi).
+    let prep = video ? await prepareAudio(video, vMime) : null;
+    const fromVideo = !!prep;
+    if (!prep && uploaded) prep = await prepareAudio(uploaded, upMime);
+    const sampled = !fromVideo && !!s.sampled;
+    const source = prep ? { data: prep.data, mime: prep.mime } : uploaded ? { data: uploaded, mime: upMime } : null;
+    if (!source) throw new Error("yozuv topilmadi");
+    const speak = s.mode === "speak";
+    const pausesInfo = prep && !sampled ? analyzePauses(prep.silences, prep.duration) : null;
+    const duration = prep?.duration || Number(s.audio_seconds) || 0;
+    const events = Array.isArray(s.proctor?.events) ? s.proctor.events : [];
+
+    // Video tekshiruvi ovoz bilan parallel ishlaydi.
+    const integrityP: Promise<Integrity | null> =
+      video && integrityJudge && duration > 3
+        ? (async () => {
+            const frames = await extractFrames(video, vMime, frameTimes(duration, events));
+            if (frames.length < 3) return null;
+            const v = await integrityJudge!(frames, duration);
+            const picks = v.picks.filter((p) => frames[p.index]).slice(0, 4);
+            const saved: Integrity["frames"] = [];
+            if (v.suspicious && v.confidence !== "low")
+              for (const [n, p] of picks.entries()) {
+                await store.put(`class/evidence/${s.group_id}/${id}-${n}.jpg`, frames[p.index].jpg, "image/jpeg");
+                saved.push({ n, t: frames[p.index].t, reason: p.reason });
+              }
+            return { suspicious: v.suspicious, kind: v.kind, confidence: v.confidence, summary: v.summary, frames: saved, at: new Date().toISOString() };
+          })().catch((e) => (console.warn("[grade] video tekshiruvi:", String(e?.message || e).slice(0, 160)), null))
+        : Promise.resolve(null);
+
+    // 2) Matnga o'girish.
+    const t = await transcriber(source.data, source.mime);
+    const clipSeconds = sampled ? (s.sampled.clips as [number, number][]).reduce((sum, [a, b]) => sum + Math.max(0, b - a), 0) : 0;
+    const cmp = speak ? { percent: 0, diff: null } : compareRecitation(s.text_ar, t.text);
+    const lcs = speak ? speakFallback(t.text) : sampled ? compareSampled(s.text_ar, t.text, clipSeconds).percent : cmp.percent;
+    // 3) «Eshitilmadi» himoyasi: gapirilgan vaqtga nisbatan so'z juda kam — AI 0 qo'ymaydi, ustoz o'zi tinglaydi.
+    const words = normalizeArabic(t.text).length;
+    const unheard = !!pausesInfo && pausesInfo.speech >= 8 && words < pausesInfo.speech * 0.5;
+
+    // 4) Rubrika (GPT-6.2 Sol). Ikkinchi tekshiruv — faqat chegarada yoki ishonch past bo'lsa.
+    const topic = [s.prompt_ar, s.prompt_uz].filter(Boolean).join("\n");
+    const ask = () => (speak ? (speakJudge ? speakJudge(topic, s.text_ar, t.text, sampled) : Promise.resolve(null)) : judge ? judge(s.text_ar, t.text, lcs, sampled) : Promise.resolve(null));
+    let verdictAi: Judge | null = t.text.trim() && !unheard ? await ask().catch((e) => (console.warn("[grade] hakam:", String(e?.message || e).slice(0, 160)), null)) : null;
+    const wordPauses = sampled || speak ? null : countPauses(t.words);
+    const fluencyOf = (v: Judge) => fluencyScore(pausesInfo, v.repeats || 0) ?? (wordPauses === null ? null : Math.max(0, 100 - 15 * wordPauses));
+    let checks = verdictAi ? 1 : 0;
+    let disagree = false;
+    if (verdictAi?.parts) {
+      const first = rubricPercent(verdictAi.parts, fluencyOf(verdictAi));
+      if (needsSecondCheck(verdictAi, first, s.pass_percent, speak || sampled ? null : lcs)) {
+        const second = await ask().catch(() => null);
+        if (second?.parts) {
+          checks = 2;
+          const secondPct = rubricPercent(second.parts, fluencyOf(second));
+          disagree = Math.abs(first - secondPct) > 15;
+          verdictAi = {
+            ...verdictAi,
+            parts: { content: Math.round((verdictAi.parts.content + second.parts.content) / 2), grammar: Math.round((verdictAi.parts.grammar + second.parts.grammar) / 2) },
+            repeats: Math.round(((verdictAi.repeats || 0) + (second.repeats || 0)) / 2),
+            confidence: verdictAi.confidence === "low" && second.confidence === "low" ? "low" : "medium",
+          };
+        }
+      }
+    }
+    const fluency = verdictAi?.parts ? fluencyOf(verdictAi) : null;
+    const accuracy = unheard ? null : verdictAi?.parts ? rubricPercent(verdictAi.parts, fluency) : verdictAi ? verdictAi.percent : lcs;
+    const strict = !!s.camera_strict;
+    const warnings = strict ? proctorVerdict(s.proctor).warnings : 0;
+    const final = accuracy === null ? null : autoPercent(accuracy, null, warnings);
+    const integrity = await integrityP;
+    const suspicious = !!integrity?.suspicious && integrity.confidence !== "low";
+    const flagged = unheard || disagree || suspicious || (final !== null && final < s.pass_percent) || events.length >= 3;
+    const judgeJson = {
+      ...(verdictAi || { percent: null, missing: [], wrong: [], extra: [], note: "" }),
+      v: 2,
+      fluency,
+      pauses: pausesInfo,
+      checks,
+      disagree,
+      unheard,
+      source: fromVideo ? "video" : sampled ? "sample" : "audio",
+      stt: t.model || null,
+      ...(unheard ? { note: "AI ovozni aniq eshita olmadi — yozuvni tinglab baholang." } : {}),
+    };
+    const pauses = pausesInfo ? pausesInfo.long : wordPauses;
+    const diff = sampled || speak ? null : cmp.diff;
+    const score = final === null ? null : Math.round((s.max_score * final) / 100);
+    // O'qituvchi AI tugaguncha baholab qo'ygan bo'lsa — uning bahosiga tegilmaydi, faqat AI ma'lumoti saqlanadi.
+    await pool.query(
+      `UPDATE cls_submissions SET transcript=$2, ai_percent=$3, ai_diff=$4, pauses=$5, ai_judge=$8, integrity=$10, ai_state='done',
+              final_percent = CASE WHEN status='submitted' THEN $6 ELSE final_percent END,
+              suggested_score = CASE WHEN status='submitted' THEN $7 ELSE suggested_score END,
+              flagged = CASE WHEN status='submitted' THEN $9 ELSE flagged END,
+              auto = CASE WHEN status='submitted' THEN true ELSE auto END
+        WHERE id=$1`,
+      [id, t.text.slice(0, 10000), accuracy, diff ? JSON.stringify(diff) : null, pauses, final, score, JSON.stringify(judgeJson), flagged, integrity ? JSON.stringify(integrity) : null],
+    );
+  } catch (e) {
+    await pool.query("UPDATE cls_submissions SET ai_state='failed' WHERE id=$1", [id]).catch(() => undefined);
+    throw e;
+  }
+}
+
+/** Ishga tushganda: tugallanmagan AI tekshiruvlari va hali baholanmagan eski (1-avlod) takliflar qayta ko'riladi. */
+export function startGradeBackfill(delayMs = 45_000) {
+  if (process.env.NODE_ENV === "test") return;
+  setTimeout(async () => {
+    try {
+      const rows = (
+        await pool.query(
+          `SELECT id FROM cls_submissions WHERE status='submitted' AND source='web' AND (audio_key IS NOT NULL OR (video_key IS NOT NULL AND video_deleted_at IS NULL))
+              AND (ai_state IN ('pending','processing') OR ai_judge IS NULL OR COALESCE(ai_judge->>'v','1') <> '2')
+              AND created_at > now() - interval '30 days'
+            ORDER BY created_at DESC LIMIT 400`,
+        )
+      ).rows;
+      console.log(`[grade] navbat: ${rows.length} ta og'zaki ish qayta tekshiriladi`);
+      for (const r of rows) enqueueGrade(r.id);
+    } catch (e: any) {
+      console.error("[grade] backfill", e?.message || e);
+    }
+  }, delayMs).unref?.();
+}
+
 /** Videolarni saqlash muddati: almashtirilgan urinishlar — 7 kun, qolganlari baholangandan 60 kun keyin o'chiriladi (baho qoladi). */
 let lastPrune = 0;
 export async function pruneRecitationVideos(now = Date.now(), force = false) {
@@ -389,7 +652,7 @@ export async function pruneRecitationVideos(now = Date.now(), force = false) {
   lastPrune = now;
   const rows = (
     await pool.query(
-      `SELECT id, video_key, video_review_key, video_poster_key FROM cls_submissions WHERE video_key IS NOT NULL AND video_deleted_at IS NULL AND (
+      `SELECT id, group_id, integrity, video_key, video_review_key, video_poster_key FROM cls_submissions WHERE video_key IS NOT NULL AND video_deleted_at IS NULL AND (
          (status IN ('replaced','rejected','returned') AND created_at < $1::timestamptz - interval '7 days') OR
          (status='graded' AND COALESCE(graded_at,created_at) < $1::timestamptz - interval '60 days')) LIMIT 200`,
       [new Date(now).toISOString()],
@@ -400,6 +663,7 @@ export async function pruneRecitationVideos(now = Date.now(), force = false) {
       await classStore().remove(r.video_key);
       if (r.video_review_key) await classStore().remove(r.video_review_key).catch(() => undefined);
       if (r.video_poster_key) await classStore().remove(r.video_poster_key).catch(() => undefined);
+      for (const f of r.integrity?.frames || []) await classStore().remove(`class/evidence/${r.group_id}/${r.id}-${f.n}.jpg`).catch(() => undefined);
       await pool.query("UPDATE cls_submissions SET video_deleted_at=now() WHERE id=$1", [r.id]);
     } catch {
       // keyingi safar qayta urinadi
@@ -576,6 +840,23 @@ export function registerClassTasks(app: Express) {
   });
   /** Audio: o'quvchi o'zinikini, o'qituvchi hammasini. Kamera suratlari faqat o'qituvchiga. */
   app.get(P + "/submissions/:id/audio", requireAuth, sendFile("audio"));
+  /** Video tekshiruvi dalili (skrinshot): o'qituvchi — har doim, o'quvchi — faqat o'qituvchi ko'rsatishga ruxsat bergan bo'lsa. */
+  app.get(P + "/submissions/:id/evidence/:n", requireAuth, async (req, res, next) => {
+    try {
+      const id = uuid.parse(req.params.id), me = userOf(req), n = z.coerce.number().int().min(0).max(3).parse(req.params.n);
+      const s = (await pool.query("SELECT id,group_id,user_id,integrity,integrity_shared,video_deleted_at FROM cls_submissions WHERE id=$1", [id])).rows[0];
+      if (!s || !s.integrity || s.video_deleted_at) return res.status(404).json({ message: "Topilmadi" });
+      const { teacher } = await membership(s.group_id, me);
+      if (!teacher && !(s.user_id === me && s.integrity_shared)) return res.status(404).json({ message: "Topilmadi" });
+      if (!(s.integrity.frames || []).some((f: any) => f.n === n)) return res.status(404).json({ message: "Topilmadi" });
+      const file = await classStore().get(`class/evidence/${s.group_id}/${s.id}-${n}.jpg`);
+      if (!file) return res.status(404).json({ message: "Fayl topilmadi" });
+      res.set({ "Content-Type": "image/jpeg", "Cache-Control": "private, max-age=3600" }).end(file.data);
+    } catch (error) {
+      if (error instanceof ClassError) return res.status(error.status).json({ message: error.message });
+      next(error);
+    }
+  });
   app.get(P + "/submissions/:id/snap/:n", requireAuth, sendFile("snap"));
 
   /* ---------- O'qituvchi: natijalar (avtomatik baholangan) va zaxira navbati ---------- */
@@ -603,13 +884,14 @@ export function registerClassTasks(app: Express) {
   }));
   app.post(P + "/submissions/:id/grade", requireAuth, route(async (req) => {
     const id = uuid.parse(req.params.id), me = userOf(req);
-    const b = z.object({ score: z.number().int().min(0).max(100), comment: z.string().trim().max(1000).optional().default("") }).parse(req.body);
+    const b = z.object({ score: z.number().int().min(0).max(100), comment: z.string().trim().max(1000).optional().default(""), shareEvidence: z.boolean().optional() }).parse(req.body);
     const s = (await pool.query("SELECT s.*, t.max_score, t.title FROM cls_submissions s JOIN cls_tasks t ON t.id=s.task_id WHERE s.id=$1", [id])).rows[0] || fail(404, "Topilmadi");
     const { manage } = await membership(s.group_id, me);
     if (!manage) fail(403, "Bahoni faqat o‘qituvchi o‘zgartiradi");
     if (["rejected", "replaced", "returned"].includes(s.status)) fail(409, "Bu yozuvni baholab bo‘lmaydi");
     if (b.score > s.max_score) fail(400, `Ball ${s.max_score} dan oshmasin`);
     await pool.query("UPDATE cls_submissions SET score=$2, comment=$3, final_percent=$4, status='graded', auto=false, flagged=false, approved_by=$5, graded_at=now() WHERE id=$1", [id, b.score, b.comment, Math.round((b.score * 100) / Math.max(1, s.max_score)), me]);
+    if (b.shareEvidence !== undefined) await pool.query("UPDATE cls_submissions SET integrity_shared=$2 WHERE id=$1 AND integrity IS NOT NULL", [id, b.shareEvidence]);
     await addTaskNotice(s.user_id, s.group_id, id, "graded");
     await notifyUsers([s.user_id], s.group_id, { title: "Vazifangiz baholandi", body: `${s.title}: ${b.score}/${s.max_score}${b.comment ? " — " + b.comment.slice(0, 80) : ""}`, path: "natijalar", ref: `graded-${id}-${Date.now()}` });
     return { ok: true };

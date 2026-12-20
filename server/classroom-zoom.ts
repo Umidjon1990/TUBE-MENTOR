@@ -3,6 +3,7 @@
 // bizning bucket'ga ko'chiriladi va Zoom'dagi nusxa savatga tashlanadi (Zoom xotirasi to'lib qolmaydi).
 import { enqueueMobile, playableKey, startMobileBackfill } from "./classroom-recmobile";
 import { startReviewBackfill } from "./classroom-subreview";
+import { startGradeBackfill } from "./classroom-tasks";
 import type { Express, Request } from "express";
 import { createHmac, randomInt, timingSafeEqual } from "node:crypto";
 import { Readable } from "node:stream";
@@ -178,6 +179,7 @@ export function registerClassZoom(app: Express) {
   const P = "/api/platform/class";
   startMobileBackfill();
   startReviewBackfill();
+  startGradeBackfill();
 
   app.get(P + "/admin/zoom/status", requireStaff, route(async () => {
     const c = zoomConfig();

@@ -94,6 +94,22 @@ export function aiSelfTest(client: OpenAI | null, tag = "sinfxona-ai"): void {
       );
       const called = (b?.output || []).some((o: any) => o.type === "function_call");
       console.log(`[${tag}] ${TEXT_MODEL} vositalar: ${called ? "ishlayapti" : "chaqirilmadi"}`);
+      // Og'zaki baholash uchun matnga o'girish modeli (1 soniyalik jimlik — narxi sezilmaydi).
+      const stt = process.env.CLASS_TRANSCRIBE_MODEL || "gpt-transcribe";
+      const wav = Buffer.alloc(44 + 32000);
+      wav.write("RIFF", 0); wav.writeUInt32LE(36 + 32000, 4); wav.write("WAVEfmt ", 8); wav.writeUInt32LE(16, 16); wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22);
+      wav.writeUInt32LE(16000, 24); wav.writeUInt32LE(32000, 28); wav.writeUInt16LE(2, 32); wav.writeUInt16LE(16, 34); wav.write("data", 36); wav.writeUInt32LE(32000, 40);
+      const { toFile } = await import("openai");
+      try {
+        await client.audio.transcriptions.create({ file: await toFile(wav, "s.wav", { type: "audio/wav" }), model: stt, language: "ar", response_format: "verbose_json", timestamp_granularities: ["word"] } as any, { timeout: 60_000, maxRetries: 0 });
+        console.log(`[${tag}] ${stt} transkripsiya: ishlayapti (so'z vaqtlari bilan)`);
+      } catch (e: any) {
+        console.warn(`[${tag}] ${stt} so'z vaqtlari bilan: ${e?.status || ""} ${String(e?.message || e).slice(0, 200)}`);
+        await client.audio.transcriptions
+          .create({ file: await toFile(wav, "s.wav", { type: "audio/wav" }), model: stt, language: "ar", response_format: "json" } as any, { timeout: 60_000, maxRetries: 0 })
+          .then(() => console.log(`[${tag}] ${stt} transkripsiya: ishlayapti (oddiy)`))
+          .catch((e2: any) => console.error(`[${tag}] ${stt} transkripsiya xato: ${e2?.status || ""} ${String(e2?.message || e2).slice(0, 200)}`));
+      }
     } catch (e: any) {
       console.error(`[${tag}] ${TEXT_MODEL} xato: ${e?.status || ""} ${String(e?.message || e).slice(0, 300)}`);
     }

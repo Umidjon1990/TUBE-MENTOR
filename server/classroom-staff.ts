@@ -549,7 +549,7 @@ export function registerClassStaff(app: Express) {
     const status = view === "pending" ? "submitted" : view;
     const rows = (
       await pool.query(
-        `SELECT s.id, s.group_id, g.name AS group_name, s.user_id, COALESCE(NULLIF(m.display_name,''),u.full_name) AS name, s.audio_seconds, s.ai_percent, s.ai_judge,
+        `SELECT s.id, s.group_id, g.name AS group_name, s.user_id, COALESCE(NULLIF(m.display_name,''),u.full_name) AS name, s.audio_seconds, s.ai_percent, s.ai_judge, s.ai_state, s.integrity, s.integrity_shared,
                 s.final_percent, s.suggested_score, s.pauses, s.proctor, s.score, s.comment, s.status, s.late, s.created_at, s.graded_at, s.flagged, (s.sampled IS NOT NULL) AS sampled, s.source,
                 (s.video_key IS NOT NULL AND s.video_deleted_at IS NULL) AS video, (s.video_deleted_at IS NOT NULL) AS video_expired, (s.video_poster_key IS NOT NULL AND s.video_deleted_at IS NULL) AS poster, (s.video_review_state='ready') AS video_light,
                 t.id AS task_id, t.title, t.text_ar, t.prompt_ar, t.mode, t.max_score, t.pass_percent, l.id AS lesson_id, l.title AS lesson_title, l.position AS lesson_position
@@ -629,15 +629,15 @@ export function registerClassStaff(app: Express) {
 
   app.post(P + "/staff/submissions/approve", requireStaff, route(async (req) => {
     const b = z.object({
-      items: z.array(z.object({ id: uuid, score: z.number().int().min(0).max(100).optional(), comment: z.string().trim().max(1000).optional() })).min(1).max(200),
+      items: z.array(z.object({ id: uuid, score: z.number().int().min(0).max(100).optional(), comment: z.string().trim().max(1000).optional(), shareEvidence: z.boolean().optional() })).min(1).max(200),
     }).parse(req.body);
     return approveSubmissions(userOf(req), b.items);
   }));
 
   /** Qayta yozishga qaytarish: o'quvchi sababini ko'radi va yangi yozuv yubora oladi. */
   app.post(P + "/staff/submissions/:id/return", requireStaff, route(async (req) => {
-    const b = z.object({ comment: z.string().trim().min(3, "Sababini yozing").max(1000) }).parse(req.body);
-    await returnSubmission(userOf(req), uuid.parse(req.params.id), b.comment);
+    const b = z.object({ comment: z.string().trim().min(3, "Sababini yozing").max(1000), shareEvidence: z.boolean().optional() }).parse(req.body);
+    await returnSubmission(userOf(req), uuid.parse(req.params.id), b.comment, b.shareEvidence);
     return { ok: true };
   }));
 
@@ -684,7 +684,7 @@ export async function moveMember(fromId: string, toId: string, sid: string) {
 }
 
 /** Og'zaki vazifalarni tasdiqlash (sayt va Telegram bot). O'qituvchi yoki admin; yordamchi emas. */
-export async function approveSubmissions(me: string, items: { id: string; score?: number; comment?: string }[]) {
+export async function approveSubmissions(me: string, items: { id: string; score?: number; comment?: string; shareEvidence?: boolean }[]) {
   const rows = (
     await pool.query(
       `SELECT s.id, s.group_id, s.user_id, s.status, s.suggested_score, s.ai_percent, t.max_score, t.title
@@ -712,6 +712,8 @@ export async function approveSubmissions(me: string, items: { id: string; score?
       [r.id, score, Math.round((score * 100) / Math.max(1, r.max_score)), it.comment ?? null, me],
     );
     approved++;
+    // Video tekshiruvi dalillari: o'qituvchi belgilasa o'quvchi ham skrinshotlarni ko'radi.
+    if (it.shareEvidence !== undefined) await pool.query("UPDATE cls_submissions SET integrity_shared=$2 WHERE id=$1 AND integrity IS NOT NULL", [r.id, it.shareEvidence]);
     await addTaskNotice(r.user_id, r.group_id, r.id, "graded");
     await notifyUsers([r.user_id], r.group_id, { title: "Vazifangiz baholandi", body: `${r.title}: ${score}/${r.max_score}${it.comment ? " — " + it.comment.slice(0, 80) : ""}`, path: "natijalar", ref: `graded-${r.id}-${Date.now()}` });
     const { markBotCards } = await import("./class-bot");
@@ -721,12 +723,13 @@ export async function approveSubmissions(me: string, items: { id: string; score?
 }
 
 /** Qayta yozishga qaytarish: o'quvchi sababini ko'radi va yangi yozuv yubora oladi. */
-export async function returnSubmission(me: string, id: string, comment: string) {
+export async function returnSubmission(me: string, id: string, comment: string, shareEvidence?: boolean) {
   const s = (await pool.query("SELECT s.*, t.title FROM cls_submissions s JOIN cls_tasks t ON t.id=s.task_id WHERE s.id=$1", [id])).rows[0] || fail(404, "Topilmadi");
   const role = await groupRole(s.group_id, me);
   if (!role || role === "assistant") fail(403, "Faqat o‘qituvchi");
   if (!["submitted", "graded"].includes(s.status)) fail(409, "Bu yozuvni qaytarib bo‘lmaydi");
   await pool.query("UPDATE cls_submissions SET status='returned', comment=$2, score=NULL, approved_by=$3, graded_at=now() WHERE id=$1", [id, comment, me]);
+  if (shareEvidence !== undefined) await pool.query("UPDATE cls_submissions SET integrity_shared=$2 WHERE id=$1 AND integrity IS NOT NULL", [id, shareEvidence]);
   await addTaskNotice(s.user_id, s.group_id, id, "returned");
   await notifyUsers([s.user_id], s.group_id, { title: "Vazifani qayta yozing", body: `${s.title}: ${comment.slice(0, 120)}`, path: "darslar", ref: `returned-${id}`, urgent: true });
   const who = (await pool.query("SELECT full_name FROM users WHERE id=$1", [me])).rows[0]?.full_name || "";

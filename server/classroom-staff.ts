@@ -551,7 +551,7 @@ export function registerClassStaff(app: Express) {
       await pool.query(
         `SELECT s.id, s.group_id, g.name AS group_name, s.user_id, COALESCE(NULLIF(m.display_name,''),u.full_name) AS name, s.audio_seconds, s.ai_percent, s.ai_judge,
                 s.final_percent, s.suggested_score, s.pauses, s.proctor, s.score, s.comment, s.status, s.late, s.created_at, s.graded_at, s.flagged, (s.sampled IS NOT NULL) AS sampled, s.source,
-                (s.video_key IS NOT NULL AND s.video_deleted_at IS NULL) AS video, (s.video_deleted_at IS NOT NULL) AS video_expired,
+                (s.video_key IS NOT NULL AND s.video_deleted_at IS NULL) AS video, (s.video_deleted_at IS NOT NULL) AS video_expired, (s.video_poster_key IS NOT NULL AND s.video_deleted_at IS NULL) AS poster, (s.video_review_state='ready') AS video_light,
                 t.id AS task_id, t.title, t.text_ar, t.prompt_ar, t.mode, t.max_score, t.pass_percent, l.id AS lesson_id, l.title AS lesson_title, l.position AS lesson_position
            FROM cls_submissions s JOIN cls_tasks t ON t.id=s.task_id JOIN cls_lessons l ON l.id=t.lesson_id JOIN cls_groups g ON g.id=s.group_id
            JOIN users u ON u.id=s.user_id LEFT JOIN cls_members m ON m.group_id=s.group_id AND m.user_id=s.user_id

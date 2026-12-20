@@ -2,6 +2,7 @@
 // o'quvchi saytning o'zida (Meeting SDK) qo'shiladi, davomat yoziladi. Dars tugagach Zoom yozuvi
 // bizning bucket'ga ko'chiriladi va Zoom'dagi nusxa savatga tashlanadi (Zoom xotirasi to'lib qolmaydi).
 import { enqueueMobile, playableKey, startMobileBackfill } from "./classroom-recmobile";
+import { startReviewBackfill } from "./classroom-subreview";
 import type { Express, Request } from "express";
 import { createHmac, randomInt, timingSafeEqual } from "node:crypto";
 import { Readable } from "node:stream";
@@ -176,6 +177,7 @@ function publicSession(s: any) {
 export function registerClassZoom(app: Express) {
   const P = "/api/platform/class";
   startMobileBackfill();
+  startReviewBackfill();
 
   app.get(P + "/admin/zoom/status", requireStaff, route(async () => {
     const c = zoomConfig();

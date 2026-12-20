@@ -2,6 +2,7 @@
 // Telefon brauzerida yuz/ko'z nazorati (MediaPipe) ishlaydi; qoidabuzarlik ko'p bo'lsa yozuv qabul qilinmaydi
 // (qayta yozish so'raladi). Audio siqiladi, OpenAI orqali matnga aylantiriladi (so'z vaqtlari bilan), asl matn bilan
 // so'zma-so'z solishtiriladi va ball AVTOMATIK qo'yiladi. O'qituvchi xohlasa bahoni o'zgartira oladi.
+import { enqueueReview } from "./classroom-subreview";
 import type { Express, Request } from "express";
 import { spawn } from "node:child_process";
 import { z } from "zod";
@@ -338,6 +339,7 @@ export async function submitRecitation(input: { groupId: string; taskId: string;
      VALUES($1,$2,$3,$4,$5,$6,$7,'web',$8,'submitted',$9,$10,$11,$12,$13,$14)`,
     [id, task.id, input.groupId, input.userId, key, Math.round(input.seconds), audioMime, late, proctor ? JSON.stringify(proctor) : null, snaps.length, videoKey, vMime, video?.length ?? null, sampled ? JSON.stringify(sampled) : null],
   );
+  if (videoKey) enqueueReview(id);
   let result: { accuracy: number; diff: DiffItem[] | null; pauses: number | null; final: number; score: number; judge: Judge | null } | null = null;
   try {
     const t = await transcriber(audio, audioMime);
@@ -388,7 +390,7 @@ export async function pruneRecitationVideos(now = Date.now(), force = false) {
   lastPrune = now;
   const rows = (
     await pool.query(
-      `SELECT id, video_key FROM cls_submissions WHERE video_key IS NOT NULL AND video_deleted_at IS NULL AND (
+      `SELECT id, video_key, video_review_key, video_poster_key FROM cls_submissions WHERE video_key IS NOT NULL AND video_deleted_at IS NULL AND (
          (status IN ('replaced','rejected','returned') AND created_at < $1::timestamptz - interval '7 days') OR
          (status='graded' AND COALESCE(graded_at,created_at) < $1::timestamptz - interval '60 days')) LIMIT 200`,
       [new Date(now).toISOString()],
@@ -397,6 +399,8 @@ export async function pruneRecitationVideos(now = Date.now(), force = false) {
   for (const r of rows) {
     try {
       await classStore().remove(r.video_key);
+      if (r.video_review_key) await classStore().remove(r.video_review_key).catch(() => undefined);
+      if (r.video_poster_key) await classStore().remove(r.video_poster_key).catch(() => undefined);
       await pool.query("UPDATE cls_submissions SET video_deleted_at=now() WHERE id=$1", [r.id]);
     } catch {
       // keyingi safar qayta urinadi
@@ -530,7 +534,7 @@ export function registerClassTasks(app: Express) {
   /** Video: o'quvchi o'zinikini, o'qituvchi hammasini. Bucket bo'lsa — vaqtinchalik havola (fayl serverdan o'tmaydi, trafik bepul). */
   const videoAccess = async (req: Request) => {
     const id = uuid.parse(req.params.id), me = userOf(req);
-    const s = (await pool.query("SELECT id,group_id,user_id,video_key,video_mime,video_deleted_at FROM cls_submissions WHERE id=$1", [id])).rows[0] || fail(404, "Topilmadi");
+    const s = (await pool.query("SELECT id,group_id,user_id,video_key,video_mime,video_deleted_at,video_review_key,video_review_state,video_poster_key FROM cls_submissions WHERE id=$1", [id])).rows[0] || fail(404, "Topilmadi");
     const { teacher } = await membership(s.group_id, me);
     if (!teacher && s.user_id !== me) fail(404, "Topilmadi");
     if (!s.video_key) fail(404, "Bu topshiriqda video yo‘q");
@@ -540,14 +544,31 @@ export function registerClassTasks(app: Express) {
   app.get(P + "/submissions/:id/video", requireAuth, route(async (req) => {
     const s = await videoAccess(req);
     const store = classStore();
-    return { url: store.url ? store.url(s.video_key, 3 * 3600) : `${P}/submissions/${s.id}/video-file`, mime: s.video_mime };
+    // Yengil nusxa tayyor bo'lsa — u (tez ochiladi, hamma telefonda ishlaydi), aks holda asl video.
+    const light = s.video_review_state === "ready" && s.video_review_key;
+    const key = light ? s.video_review_key : s.video_key;
+    return { url: store.url ? store.url(key, 3 * 3600) : `${P}/submissions/${s.id}/video-file`, mime: light ? "video/mp4" : s.video_mime, light: !!light };
   }));
+  /** Muqova kadri (kichik JPEG): ro'yxatda videoni yuklamasdan ko'rsatish uchun. */
+  app.get(P + "/submissions/:id/poster", requireAuth, async (req, res, next) => {
+    try {
+      const s = await videoAccess(req);
+      const file = s.video_poster_key ? await classStore().get(s.video_poster_key) : null;
+      if (!file) return res.status(404).json({ message: "Muqova yo‘q" });
+      res.set({ "Content-Type": "image/jpeg", "Cache-Control": "private, max-age=86400" });
+      res.end(file.data);
+    } catch (error) {
+      if (error instanceof ClassError) return res.status(error.status).json({ message: error.message });
+      next(error);
+    }
+  });
   app.get(P + "/submissions/:id/video-file", requireAuth, async (req, res, next) => {
     try {
       const s = await videoAccess(req);
-      const file = await classStore().get(s.video_key);
+      const light = s.video_review_state === "ready" && s.video_review_key;
+      const file = await classStore().get(light ? s.video_review_key : s.video_key);
       if (!file) return res.status(404).json({ message: "Fayl topilmadi" });
-      res.set({ "Content-Type": s.video_mime || file.mime, "Cache-Control": "private, max-age=3600" });
+      res.set({ "Content-Type": light ? "video/mp4" : s.video_mime || file.mime, "Cache-Control": "private, max-age=3600" });
       sendRange(req, res, file.data);
     } catch (error) {
       if (error instanceof ClassError) return res.status(error.status).json({ message: error.message });

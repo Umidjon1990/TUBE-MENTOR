@@ -13,6 +13,7 @@ import { ClassError, groupStaff, lessonStates, membership, needLesson, notifyUse
 import { addTaskNotice } from "./classroom-notices";
 import { classStore } from "./class-storage";
 
+import { textModel, useTextModel } from "./ai-model";
 const fail = (status: number, message: string): never => {
   throw new ClassError(status, message);
 };
@@ -110,7 +111,7 @@ let openai: OpenAI | undefined;
 const realTranscriber: Transcriber = async (audio, mime) => {
   const key = process.env.OPENAI_API_KEY || process.env.AI_INTEGRATIONS_OPENAI_API_KEY;
   if (!key) throw new Error("OpenAI is not configured");
-  openai ||= new OpenAI({ apiKey: key, ...(process.env.OPENAI_API_KEY ? {} : { baseURL: process.env.AI_INTEGRATIONS_OPENAI_BASE_URL }) });
+  openai ||= useTextModel(new OpenAI({ apiKey: key, ...(process.env.OPENAI_API_KEY ? {} : { baseURL: process.env.AI_INTEGRATIONS_OPENAI_BASE_URL }) }));
   const ext = mime.includes("ogg") ? "ogg" : mime.includes("mp4") || mime.includes("m4a") || mime.includes("aac") ? "m4a" : mime.includes("mpeg") ? "mp3" : "webm";
   // whisper-1 so'z vaqtlarini beradi — to'xtalishlar (eslay olmay qolish) shundan aniqlanadi.
   const result: any = await openai.audio.transcriptions.create({
@@ -130,10 +131,9 @@ type Judger = (original: string, spoken: string, lcs: number, sampled?: boolean)
 const realJudge: Judger = async (original, spoken, lcs, sampled) => {
   const key = process.env.OPENAI_API_KEY || process.env.AI_INTEGRATIONS_OPENAI_API_KEY;
   if (!key) throw new Error("OpenAI is not configured");
-  openai ||= new OpenAI({ apiKey: key, ...(process.env.OPENAI_API_KEY ? {} : { baseURL: process.env.AI_INTEGRATIONS_OPENAI_BASE_URL }) });
+  openai ||= useTextModel(new OpenAI({ apiKey: key, ...(process.env.OPENAI_API_KEY ? {} : { baseURL: process.env.AI_INTEGRATIONS_OPENAI_BASE_URL }) }));
   const r: any = await openai.chat.completions.create({
-    model: process.env.CLASS_JUDGE_MODEL || "gpt-4o-mini",
-    temperature: 0,
+    model: textModel(process.env.CLASS_JUDGE_MODEL),
     response_format: { type: "json_object" },
     messages: [
       {
@@ -170,10 +170,9 @@ type SpeakJudger = (topic: string, phrases: string, spoken: string, sampled: boo
 const realSpeakJudge: SpeakJudger = async (topic, phrases, spoken, sampled) => {
   const key = process.env.OPENAI_API_KEY || process.env.AI_INTEGRATIONS_OPENAI_API_KEY;
   if (!key) throw new Error("OpenAI is not configured");
-  openai ||= new OpenAI({ apiKey: key, ...(process.env.OPENAI_API_KEY ? {} : { baseURL: process.env.AI_INTEGRATIONS_OPENAI_BASE_URL }) });
+  openai ||= useTextModel(new OpenAI({ apiKey: key, ...(process.env.OPENAI_API_KEY ? {} : { baseURL: process.env.AI_INTEGRATIONS_OPENAI_BASE_URL }) }));
   const r: any = await openai.chat.completions.create({
-    model: process.env.CLASS_JUDGE_MODEL || "gpt-4o-mini",
-    temperature: 0,
+    model: textModel(process.env.CLASS_JUDGE_MODEL),
     response_format: { type: "json_object" },
     messages: [
       {

@@ -17,6 +17,7 @@ import { classStore } from "./class-storage";
 import { ClassError, lessonStates, membership, notifyGroup, route, uuid } from "./classroom";
 import { ttsHashOf, ttsUrl } from "./classroom-a1";
 
+import { textModel, useTextModel } from "./ai-model";
 const P = "/api/platform/class";
 const ASK_LIMIT = 5; // mavzuga oid savollar soni (har o'quvchiga, har darsga)
 const ASK_TOTAL = 12; // mavzudan tashqari urinishlar bilan jami (suiiste'molga qarshi)
@@ -146,7 +147,7 @@ let openai: OpenAI | undefined;
 function client() {
   const key = process.env.OPENAI_API_KEY || process.env.AI_INTEGRATIONS_OPENAI_API_KEY;
   if (!key) fail(503, "AI hozircha sozlanmagan. Savolingizni o‘qituvchiga yozing.");
-  openai ||= new OpenAI({ apiKey: key!, ...(process.env.OPENAI_API_KEY ? {} : { baseURL: process.env.AI_INTEGRATIONS_OPENAI_BASE_URL }) });
+  openai ||= useTextModel(new OpenAI({ apiKey: key!, ...(process.env.OPENAI_API_KEY ? {} : { baseURL: process.env.AI_INTEGRATIONS_OPENAI_BASE_URL }) }));
   return openai;
 }
 function lessonContext(d: Stored) {
@@ -378,7 +379,7 @@ export function registerClassVideo(app: Express) {
     try {
       const call = (model: string) => client().chat.completions.create({
         model,
-        temperature: 0.2,
+        reasoning_effort: "medium",
         response_format: { type: "json_object" },
         messages: [
           {
@@ -402,11 +403,11 @@ export function registerClassVideo(app: Express) {
           { role: "user", content: b.question },
         ],
       });
-      // Aniqroq model; hisobda bo'lmasa — standart modelga qaytadi.
-      const primary = process.env.OPENAI_ASK_MODEL || "gpt-4.1";
+      // GPT-6.2 Sol; bir martalik uzilishda yana bir urinish.
+      const primary = textModel(process.env.OPENAI_ASK_MODEL);
       const r = await call(primary).catch((e: any) => {
         console.warn("[video-ask] model", primary, String(e?.message || e).slice(0, 120));
-        return call(process.env.OPENAI_MODEL || "gpt-4o");
+        return call(primary);
       });
       parsed = askSchema.parse(JSON.parse(r.choices[0]?.message?.content || "{}"));
     } catch (e: any) {

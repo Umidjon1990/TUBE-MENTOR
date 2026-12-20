@@ -14,15 +14,16 @@ import { lessonFlow } from "./classroom-flow";
 import { groupRole, groupStaff, notifyUsers, requireStaff, route, staffRole, ClassError } from "./classroom";
 import { CLASSIFY_PROMPT, CLASSIFY_SCHEMA, INTENTS, WRITE_PROMPT, assistEligible, buildFacts, checkReply, factsText, refineIntent, type Classified } from "./classroom-assist-facts";
 
+import { textModel, useTextModel, outputBudget, toResponsesInput, toResponsesTools, responseText, aiSelfTest } from "./ai-model";
 const OFF = () => process.env.CLASS_ASSIST === "off";
-const MODEL = () => process.env.OPENAI_MODEL || "gpt-4o";
+const MODEL = () => textModel(process.env.OPENAI_MODEL);
 const TZ = "Asia/Tashkent";
 
 let openai: OpenAI | undefined;
 function client() {
   const key = process.env.OPENAI_API_KEY || process.env.AI_INTEGRATIONS_OPENAI_API_KEY;
   if (!key) return null;
-  openai ||= new OpenAI({ apiKey: key, ...(process.env.OPENAI_API_KEY ? {} : { baseURL: process.env.AI_INTEGRATIONS_OPENAI_BASE_URL }) });
+  openai ||= useTextModel(new OpenAI({ apiKey: key, ...(process.env.OPENAI_API_KEY ? {} : { baseURL: process.env.AI_INTEGRATIONS_OPENAI_BASE_URL }) }));
   return openai;
 }
 
@@ -203,7 +204,7 @@ async function answer(m: any, kind: "dm" | "group") {
   const ctx: Ctx = { groupId: g, userId: student, messageId: Number(m.id), staffId, studentName, escalated: false, fixed: [] };
   // 1) Turini aniqlash (AI faqat turga ajratadi, hukm chiqarmaydi).
   const cr = await ai.chat.completions.create(
-    { model: MODEL(), temperature: 0, response_format: CLASSIFY_SCHEMA as any, messages: [{ role: "system", content: CLASSIFY_PROMPT + (kind === "group" ? "\nBu guruh chatidagi xabar." : "") }, ...messages.slice(1)] },
+    { model: MODEL(), reasoning_effort: "low", response_format: CLASSIFY_SCHEMA as any, messages: [{ role: "system", content: CLASSIFY_PROMPT + (kind === "group" ? "\nBu guruh chatidagi xabar." : "") }, ...messages.slice(1)] },
     { timeout: 60_000 },
   );
   let c: Classified;
@@ -224,25 +225,29 @@ async function answer(m: any, kind: "dm" | "group") {
   let reply = "";
   if (c.intent === "dars_mazmuni") {
     // Dars mazmuni: dars matniga tayanib javob; ishonch bo'lmasa — ustozga.
-    const tools = TOOLS.filter((t: any) => t.function.name === "get_lesson_text" || t.function.name === "escalate_to_teacher");
+    const tools = toResponsesTools(TOOLS.filter((t: any) => t.function.name === "get_lesson_text" || t.function.name === "escalate_to_teacher"));
+    // GPT-6.2 Sol vositalarni faqat Responses API orqali chaqiradi.
+    const input = toResponsesInput(messages);
     for (let i = 0; i < 5; i++) {
-      const r = await ai.chat.completions.create({ model: MODEL(), temperature: 0.2, tools, messages }, { timeout: 60_000 });
-      const msg = r.choices[0].message;
-      if (msg.tool_calls?.length) {
-        messages.push(msg);
-        for (const tc of msg.tool_calls) {
-          if (tc.type !== "function") continue;
+      const r: any = await (ai as any).responses.create(
+        { model: MODEL(), input, tools, reasoning: { effort: "low" }, max_output_tokens: outputBudget(1500) },
+        { timeout: 90_000 },
+      );
+      const calls = (r.output || []).filter((o: any) => o.type === "function_call");
+      if (calls.length) {
+        input.push(...r.output);
+        for (const tc of calls) {
           let out: unknown;
           try {
-            out = await runTool(tc.function.name, JSON.parse(tc.function.arguments || "{}"), ctx);
+            out = await runTool(tc.name, JSON.parse(tc.arguments || "{}"), ctx);
           } catch (e: any) {
             out = { error: String(e?.message || e).slice(0, 200) };
           }
-          messages.push({ role: "tool", tool_call_id: tc.id, content: JSON.stringify(out).slice(0, 12000) });
+          input.push({ type: "function_call_output", call_id: tc.call_id, output: JSON.stringify(out).slice(0, 12000) });
         }
         continue;
       }
-      reply = (msg.content || "").trim();
+      reply = responseText(r);
       break;
     }
     await log("content", { reply: reply.slice(0, 1500) });
@@ -269,7 +274,7 @@ async function answer(m: any, kind: "dm" | "group") {
     let bad: string[] = [];
     try {
       const w = await ai.chat.completions.create(
-        { model: MODEL(), temperature: 0, messages: [{ role: "system", content: WRITE_PROMPT }, { role: "user", content: `O'quvchi xabari: ${String(m.body || (m.kind === "image" ? "[skrinshot]" : "")).slice(0, 600)}\n\nFAKTLAR:\n${ft}` }] },
+        { model: MODEL(), reasoning_effort: "low", messages: [{ role: "system", content: WRITE_PROMPT }, { role: "user", content: `O'quvchi xabari: ${String(m.body || (m.kind === "image" ? "[skrinshot]" : "")).slice(0, 600)}\n\nFAKTLAR:\n${ft}` }] },
         { timeout: 60_000 },
       );
       reply = (w.choices[0].message.content || "").trim();
@@ -440,6 +445,7 @@ async function weeklyDigest() {
 }
 
 export function startClassAssist() {
+  aiSelfTest(client());
   const t = setInterval(() => {
     void weeklyDigest().catch(() => undefined);
     void assistSweep().catch((e) => console.error("[assist] sweep:", String(e?.message || e).slice(0, 200)));

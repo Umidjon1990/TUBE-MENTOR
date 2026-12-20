@@ -9,6 +9,7 @@ import { pool } from "./db";
 import { requireAuth } from "./auth";
 import { ClassError, route } from "./classroom";
 
+import { textModel, useTextModel } from "./ai-model";
 const fail = (status: number, message: string): never => {
   throw new ClassError(status, message);
 };
@@ -88,7 +89,7 @@ let openai: OpenAI | undefined;
 function ai() {
   const key = process.env.OPENAI_API_KEY || process.env.AI_INTEGRATIONS_OPENAI_API_KEY;
   if (!key) return null;
-  openai ||= new OpenAI({ apiKey: key, ...(process.env.OPENAI_API_KEY ? {} : { baseURL: process.env.AI_INTEGRATIONS_OPENAI_BASE_URL }) });
+  openai ||= useTextModel(new OpenAI({ apiKey: key, ...(process.env.OPENAI_API_KEY ? {} : { baseURL: process.env.AI_INTEGRATIONS_OPENAI_BASE_URL }) }));
   return openai;
 }
 
@@ -285,8 +286,8 @@ Talablar: har savolda 3 ta variant, faqat bittasi to'g'ri; savollar xalqaro test
 Arabcha so'z va gaplarni to'liq harakatlari bilan yoz. Savol matni o'zbek tilida (lotin). Grammatik atamalarni yoki arabcha, yoki oddiy o'zbekcha yoz (lotin transliteratsiyasisiz).
 Faqat JSON qaytar: {"title":"...","questions":[{"text":"savol (o'zbekcha)","ar":"arabcha gap yoki bo'sh","opts":["...","...","..."],"c":0}]}`;
     const r = await client.chat.completions.create(
-      { model: process.env.OPENAI_ASK_MODEL || "gpt-4.1", temperature: 0.4, response_format: { type: "json_object" }, messages: [{ role: "user", content: prompt }] },
-      { timeout: 90_000 },
+      { model: textModel(process.env.OPENAI_ASK_MODEL), reasoning_effort: "medium", response_format: { type: "json_object" }, messages: [{ role: "user", content: prompt }] },
+      { timeout: 180_000 },
     );
     let parsed: any;
     try {

@@ -1,18 +1,19 @@
 import OpenAI from "openai";
+import { textModel, useTextModel } from "../ai-model";
 import { contentSchema } from "@shared/content-validation";
 import { getLanguageConfig } from "@shared/languages";
 
 let _openai: OpenAI | null = null;
 function getOpenAI(): OpenAI {
   if (!_openai) {
-    _openai = new OpenAI({
+    _openai = useTextModel(new OpenAI({
       apiKey:
         process.env.OPENAI_API_KEY ||
         process.env.AI_INTEGRATIONS_OPENAI_API_KEY,
       ...(process.env.OPENAI_API_KEY
         ? {}
         : { baseURL: process.env.AI_INTEGRATIONS_OPENAI_BASE_URL }),
-    });
+    }));
   }
   return _openai;
 }
@@ -516,16 +517,15 @@ ${trimmedTranscript}`;
 
   const response = await getOpenAI().chat.completions.create(
     {
-      model: process.env.OPENAI_MODEL || "gpt-4o-mini",
+      model: textModel(process.env.OPENAI_MODEL),
       messages: [
         { role: "system", content: systemPrompt },
         { role: "user", content: userPrompt },
       ],
-      temperature: 0.3,
       max_tokens: 16384,
       response_format: { type: "json_object" },
     },
-    { timeout: 120000 },
+    { timeout: 300000 },
   );
 
   console.log(
@@ -660,7 +660,7 @@ ${trimmedTranscript}`;
     sentenceAnalysisJson,
     aiMetaJson: {
       provider: "openai",
-      model: process.env.OPENAI_MODEL || "gpt-4o-mini",
+      model: textModel(process.env.OPENAI_MODEL),
       targetLanguage,
       generatedAt: new Date().toISOString(),
       transcriptLength: transcript.length,

@@ -26,9 +26,9 @@ test("rubric: content 60 / grammar 25 / pauses 15; second check only when needed
   assert.equal(rubricPercent({ content: 90, grammar: 80 }, 100), 89);
   assert.equal(rubricPercent({ content: 90, grammar: 80 }, null), Math.round((0.6 * 90 + 0.25 * 80) / 0.85));
   const v = (c: number, confidence: "high" | "low" = "high") => ({ percent: c, parts: { content: c, grammar: 80 }, confidence, missing: [], wrong: [], extra: [], note: "" });
-  assert.equal(needsSecondCheck(v(90), 90, 70, 88), false, "aniq ish — bir marta");
-  assert.equal(needsSecondCheck(v(72), 73, 70, 70), true, "o'tish chegarasida");
-  assert.equal(needsSecondCheck(v(90, "low"), 90, 70, 88), true, "ishonch past");
-  assert.equal(needsSecondCheck(v(90), 90, 70, 40), true, "so'z solishtiruvi bilan keskin farq");
-  assert.equal(needsSecondCheck({ percent: 80, missing: [], wrong: [], extra: [], note: "" }, 72, 70, 70), false, "eski hakam — tekshiruvsiz");
+  assert.equal(needsSecondCheck(v(90), 90, 70), false, "aniq ish — bir marta");
+  assert.equal(needsSecondCheck(v(72), 73, 70), true, "o'tish chegarasida");
+  assert.equal(needsSecondCheck(v(80, "low"), 82, 70), true, "ishonch past va chegaraga yaqin");
+  assert.equal(needsSecondCheck(v(99, "low"), 99, 80), false, "ishonch past, lekin chegaradan uzoq");
+  assert.equal(needsSecondCheck({ percent: 80, missing: [], wrong: [], extra: [], note: "" }, 72, 70), false, "eski hakam — tekshiruvsiz");
 });

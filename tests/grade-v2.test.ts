@@ -67,4 +67,5 @@ test("harakat: only same-letter words with different vowels count", async () => 
   );
   assert.deepEqual(real.map((e) => e.correct), ["البَارِدَ", "مُشَاهَدَةَ", "التِّلْفَازِ"]);
   assert.deepEqual(harakatOnly([{ heard: "مَطَرْ", correct: "مَطَرٌ" }], null), [], "erkin nutqda vaqf xato emas");
+  assert.deepEqual(harakatOnly([{ heard: "المفضل", correct: "المُفَضَّلُ" }], "لَوْنِي المُفَضَّلُ هُوَ"), [], "harakatsiz yozilgan — noma'lum");
 });

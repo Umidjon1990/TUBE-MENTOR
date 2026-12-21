@@ -379,8 +379,9 @@ const realFeedbackWriter: FeedbackWriter = async (f) => {
             "Write in Uzbek, Latin script (use o‘, g‘ and ’), addressing the student directly and politely with «siz»: aytdingiz, qiling, takrorlab oling, e’tibor bering. Never write about the student in the third person. " +
             "Sound like a real person: simple everyday words, short sentences, no jargon — never mention AI, transcript, percent, points, score, rubric, analysis. " +
             "Do NOT start with a greeting or generic praise words (barakalla, zo‘r, ajoyib, yaxshi) — general praise is added separately. Do NOT mention the camera or eyes. " +
-            "You may open with one short SPECIFIC observation of what the student did well, then give the 1–2 most important things to improve with a concrete action. " +
-            "Use at most two short Arabic examples, copied exactly, inside «». Maximum two sentences and about 230 characters. " +
+            "You may open with one short observation about the CONTENT the student conveyed (which idea or topic they covered well) — never about fluency, correctness or effort in general " +
+            "(no «ravon», «to‘g‘ri», «yaxshi», «xatosiz»: the separate praise already says that). Then give the 1–2 most important things to improve, each with a concrete action. " +
+            "Use at most two short Arabic examples, copied exactly, inside «». Maximum two sentences and 200 characters. " +
             "If there is nothing meaningful to improve, return an empty string.",
         },
         {
@@ -794,7 +795,7 @@ export async function gradeSubmission(id: string, inline?: { audio: Buffer; audi
     const flagged = unheard || disagree || suspicious || (final !== null && final < s.pass_percent) || events.length >= 3;
     const judgeJson = {
       ...(verdictAi || { percent: null, missing: [], wrong: [], extra: [], note: "" }),
-      v: 6,
+      v: 7,
       feedback,
       fluency,
       harakat,
@@ -835,7 +836,7 @@ export function startGradeBackfill(delayMs = 45_000) {
       const rows = (
         await pool.query(
           `SELECT id FROM cls_submissions WHERE status='submitted' AND (audio_key IS NOT NULL OR (video_key IS NOT NULL AND video_deleted_at IS NULL))
-              AND (ai_state IN ('pending','processing') OR ai_judge IS NULL OR COALESCE(ai_judge->>'v','1') <> '6')
+              AND (ai_state IN ('pending','processing') OR ai_judge IS NULL OR COALESCE(ai_judge->>'v','1') <> '7')
             ORDER BY created_at DESC LIMIT 1000`,
         )
       ).rows;

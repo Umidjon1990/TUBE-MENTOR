@@ -27,7 +27,7 @@ test("maqtov oldin ishlatilgan bo'lsa takrorlanmaydi; hammasi ishlatilgan bo'lsa
 });
 
 test("bir o'quvchining bir nechta ishi: maqtovlar ham, kamera jumlasi ham bir-biridan farq qiladi", () => {
-  const ev = { events: [{ t: 1 }, { t: 13 }, { t: 19 }] };
+  const ev = { events: [{ t: 2 }, { t: 13 }, { t: 19 }] };
   const items = Array.from({ length: 5 }, (_, i) => ({ id: `s${i}`, user_id: "u1", ai_judge: { feedback: "Faqat «المشي» qismini takrorlang." }, proctor: ev }));
   const recent = new Map([["u1", [PRAISE.a10[0], PRAISE.a10[1]]]]);
   const fb = assignFeedback(items, recent);
@@ -36,7 +36,7 @@ test("bir o'quvchining bir nechta ishi: maqtovlar ham, kamera jumlasi ham bir-bi
   assert.ok(!a10.includes(PRAISE.a10[0]) && !a10.includes(PRAISE.a10[1]), "oldingi izohlardagisi ishlatilmaydi");
   const cams = items.map((it) => fb.get(it.id)!.camera);
   assert.equal(new Set(cams).size, 5);
-  assert.ok(cams.every((c) => c!.includes("0:01, 0:13, 0:19")));
+  assert.ok(cams.every((c) => c!.includes("0:02, 0:13, 0:19")));
   // Boshqa o'quvchiga ta'sir qilmaydi
   const other = assignFeedback([{ id: "z", user_id: "u2", ai_judge: {}, proctor: null }], new Map());
   assert.equal(other.get("z")!.camera, null);
@@ -55,4 +55,6 @@ test("oldingi izohdan bank jumlalari aniqlanadi (kamera jumlasi vaqtlari bilan h
   assert.ok(used.includes(PRAISE.a8[2]));
   assert.equal(used.length, 2);
   assert.equal(cameraTimes({ events: [{ t: 3 }] }), null, "bitta hodisa — eslatma yo'q");
+  assert.equal(cameraTimes({ events: [{ t: 0 }, { t: 1.5 }, { t: 4 }] }), null, "boshidagi 2 soniya — tayyorlanish");
+  assert.equal(cameraTimes({ events: [{ t: 0 }, { t: 4 }, { t: 9 }] }), "0:04, 0:09");
 });

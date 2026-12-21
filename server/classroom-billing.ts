@@ -408,6 +408,25 @@ export function registerClassBilling(app: Express) {
     return { ok: true };
   }));
 
+  /** Tasdiqlangan to'lov summasini tuzatish (o'quvchi chekda boshqa summa yozgan yoki xato kiritilgan). Muddat o'zgarmaydi,
+   *  o'quvchiga xabar bormaydi; eski summa izohda qoladi. Summa to'liq narxdan kam bo'lsa — «qisman» bo'lib ko'rinadi. */
+  app.post(P + "/admin/payments/:pid/amount", requireStaff, route(async (req) => {
+    const pid = z.coerce.number().int().positive().parse(req.params.pid), me = userOf(req);
+    const b = z.object({ amount: z.coerce.number().int().min(1000, "Summani so‘mda yozing").max(100_000_000), reason: z.string().trim().max(200).optional() }).parse(req.body);
+    const p = (await pool.query("SELECT * FROM cls_payments WHERE id=$1", [pid])).rows[0] || fail(404, "To‘lov topilmadi");
+    await needGroup(p.group_id, me);
+    if (p.status !== "approved") fail(409, "Faqat tasdiqlangan to‘lov summasini tuzatish mumkin");
+    if (Number(p.amount) === b.amount) return { ok: true, amount: b.amount };
+    const who = (await pool.query("SELECT full_name FROM users WHERE id=$1", [me])).rows[0]?.full_name || "";
+    const sum = (n: number) => n.toLocaleString("ru-RU").replace(/[,\u00a0]/g, " ");
+    const mark = `Summa tuzatildi: ${sum(Number(p.amount))} → ${sum(b.amount)} so‘m${b.reason ? " (" + b.reason + ")" : ""}${who ? " — " + who : ""}`;
+    await pool.query(
+      "UPDATE cls_payments SET amount=$2, full_amount = CASE WHEN discount THEN $2 ELSE full_amount END, note = CASE WHEN note IS NULL OR note='' THEN $3 ELSE note || ' · ' || $3 END WHERE id=$1",
+      [pid, b.amount, mark],
+    );
+    return { ok: true, amount: b.amount };
+  }));
+
   /** O'quvchi bo'yicha qo'lda: nasiya sanasi, imtiyozli belgisi, to'langan sanani tuzatish. */
   app.put(P + "/admin/groups/:id/members/:userId/billing", requireStaff, route(async (req) => {
     const id = uuid.parse(req.params.id), me = userOf(req);

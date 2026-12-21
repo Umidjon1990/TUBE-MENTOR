@@ -3964,7 +3964,16 @@ test("video darslik: jonli guruh yozuvlari, ketma-ket ochilish, jonli dars/mudda
   const until = new Date(new Date(before).getTime() + 30 * 86400e3 + 5 * 3600e3).toISOString().slice(0, 10);
   assert.equal((await call(`/admin/groups/${vg.id}/members/${S.id}/payments`, { amount: 300000, paidOn: new Date().toISOString().slice(0, 10), paidUntil: until }, T.h)).status, 200);
   const pay = (await pool.query("SELECT id FROM cls_payments WHERE group_id=$1 AND user_id=$2 AND status='approved' ORDER BY id DESC LIMIT 1", [vg.id, S.id])).rows[0];
+  // Summani tuzatish: chekda 150 000 bo'lsa — summa o'zgaradi, muddat o'zgarmaydi, eski summa izohda qoladi.
+  const paidBefore = (await pool.query("SELECT paid_until FROM cls_members WHERE group_id=$1 AND user_id=$2", [vg.id, S.id])).rows[0].paid_until;
+  assert.equal((await call(`/admin/payments/${pay.id}/amount`, { amount: 150000, reason: "chekda 150 000" }, T.h)).status, 200);
+  const fixed = (await pool.query("SELECT amount, note FROM cls_payments WHERE id=$1", [pay.id])).rows[0];
+  assert.equal(Number(fixed.amount), 150000);
+  assert.match(fixed.note, /300 000 → 150 000 so‘m \(chekda 150 000\)/);
+  assert.equal(String((await pool.query("SELECT paid_until FROM cls_members WHERE group_id=$1 AND user_id=$2", [vg.id, S.id])).rows[0].paid_until), String(paidBefore));
+  assert.equal((await call(`/admin/payments/${pay.id}/amount`, { amount: 150000 }, S.h)).status, 403, "o'quvchi tuzata olmaydi");
   assert.equal((await call(`/admin/payments/${pay.id}/void`, { reason: "Takroriy chek" }, T.h)).status, 200);
+  assert.equal((await call(`/admin/payments/${pay.id}/amount`, { amount: 100000 }, T.h)).status, 409, "bekor qilingan to'lov tuzatilmaydi");
   const after = (await pool.query("SELECT paid_until FROM cls_members WHERE group_id=$1 AND user_id=$2", [vg.id, S.id])).rows[0].paid_until;
   assert.ok(Math.abs(new Date(after).getTime() - new Date(before).getTime()) < 120_000, `${before} → ${after}`);
   assert.equal((await pool.query("SELECT status FROM cls_payments WHERE id=$1", [pay.id])).rows[0].status, "rejected");

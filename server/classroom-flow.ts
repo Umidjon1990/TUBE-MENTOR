@@ -783,6 +783,34 @@ export function registerClassroomFlow(app: Express) {
     const flow = await lessonFlow(id, uid, false);
     const lessons = [];
     let todo = 0;
+    // Og'zaki vazifalar: har vazifaning oxirgi yuborilgani — holati, bahosi, ustoz izohi (ustoz nomi bilan), ruxsat berilgan dalil.
+    const subs = new Map<string, any>(
+      (
+        await pool.query(
+          `SELECT DISTINCT ON (s.task_id) s.id, s.task_id, s.status, s.score, s.comment, s.graded_at, s.created_at, s.approved_by, a.full_name AS teacher_name,
+                  s.integrity, s.integrity_shared, (s.video_key IS NOT NULL AND s.video_deleted_at IS NULL) AS has_video,
+                  (s.audio_key IS NOT NULL AND s.sampled IS NULL) AS has_audio, t.max_score
+             FROM cls_submissions s JOIN cls_tasks t ON t.id=s.task_id LEFT JOIN users a ON a.id=s.approved_by
+            WHERE s.group_id=$1 AND s.user_id=$2 AND s.status IN ('submitted','graded','returned')
+            ORDER BY s.task_id, s.created_at DESC`,
+          [id, uid],
+        )
+      ).rows.map((r: any) => [r.task_id, r]),
+    );
+    const oralOf = (taskId: string) => {
+      const r = subs.get(taskId);
+      if (!r) return null;
+      const shared = r.integrity_shared && r.integrity?.suspicious && r.has_video;
+      return {
+        id: r.id, status: r.status as "submitted" | "graded" | "returned",
+        score: r.status === "graded" ? r.score : null, max: r.max_score,
+        comment: r.status === "submitted" ? "" : String(r.comment || ""),
+        gradedAt: r.graded_at, sentAt: r.created_at,
+        teacher: r.approved_by ? { id: r.approved_by, name: r.teacher_name || "Ustoz" } : null,
+        hasVideo: !!r.has_video, hasAudio: !!r.has_audio,
+        evidence: shared ? { summary: String(r.integrity.summary || ""), frames: (r.integrity.frames || []).map((f: any) => ({ n: f.n, t: f.t, reason: f.reason })) } : null,
+      };
+    };
     for (const l of flow as any[]) {
       if (!l.unlocked) continue;
       const chain = await lessonChain(id, l.id, uid);
@@ -793,6 +821,7 @@ export function registerClassroomFlow(app: Express) {
         if (state === "todo") todo++;
         return {
           key: c.key, kind: c.kind, title: c.title, best: c.best, pass: c.pass, attempts: c.counted, max: c.max, state,
+          ...(c.kind === "task" ? { oral: oralOf(c.key.slice(5)) } : {}),
           // Qayerdan o'tadi: tezkor va asosiy test — o'z sahifasi; qolganlari dars sahifasida.
           to: c.kind === "quick" ? `tezkor/${l.id}` : c.kind === "main" ? `test/${l.id}` : `dars/${l.id}`,
         };
@@ -821,8 +850,16 @@ export function registerClassroomFlow(app: Express) {
       const l = u ? byId.get(u) || byId.get(sessions.get(u) || "") : null;
       return { id: Number(p.id), points: p.points, reason: PREVIEW[p.kind] || p.kind, note: p.note || null, cancelled: p.cancelled, at: p.created_at, lesson: l ? { id: l.id, position: l.position, title: l.title } : null };
     });
+    // So'nggi og'zaki baholar (10 kun ichida), eng yangisi birinchi.
+    const recent = lessons
+      .flatMap((l: any) => l.items.filter((i: any) => i.oral?.status === "graded").map((i: any) => ({ lessonId: l.id, lessonTitle: l.title, title: i.title, ...i.oral })))
+      .filter((r: any) => r.gradedAt && Date.now() - new Date(r.gradedAt).getTime() < 10 * 86400e3)
+      .sort((a: any, b: any) => new Date(b.gradedAt).getTime() - new Date(a.gradedAt).getTime())
+      .slice(0, 5)
+      .map((r: any) => ({ id: r.id, lessonId: r.lessonId, lessonTitle: r.lessonTitle, title: r.title, score: r.score, max: r.max, gradedAt: r.gradedAt }));
     return {
       lessons: lessons.reverse(),
+      recent,
       todo,
       penalties,
       penaltyTotal: penalties.filter((p) => !p.cancelled).reduce((n, p) => n + p.points, 0),

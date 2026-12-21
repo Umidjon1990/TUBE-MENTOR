@@ -724,7 +724,7 @@ export async function approveSubmissions(me: string, items: { id: string; score?
     // Video tekshiruvi dalillari: o'qituvchi belgilasa o'quvchi ham skrinshotlarni ko'radi.
     if (it.shareEvidence !== undefined) await pool.query("UPDATE cls_submissions SET integrity_shared=$2 WHERE id=$1 AND integrity IS NOT NULL", [r.id, it.shareEvidence]);
     await addTaskNotice(r.user_id, r.group_id, r.id, "graded");
-    await notifyUsers([r.user_id], r.group_id, { title: "Vazifangiz baholandi", body: `${r.title}: ${score}/${r.max_score}${it.comment ? " — " + it.comment.slice(0, 80) : ""}`, path: "natijalar", ref: `graded-${r.id}-${Date.now()}` });
+    await notifyUsers([r.user_id], r.group_id, { title: "Vazifangiz baholandi", body: `${r.title}: ${score}/${r.max_score}${it.comment ? " — " + it.comment.slice(0, 80) : ""}`, path: `natijalar?baho=${r.id}`, ref: `graded-${r.id}-${Date.now()}` });
     const { markBotCards } = await import("./class-bot");
     await markBotCards("or", r.id, `✅ Baholandi: ${score}/${r.max_score} — ${who}`).catch(() => undefined);
   }

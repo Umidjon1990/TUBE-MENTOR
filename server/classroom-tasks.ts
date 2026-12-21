@@ -1122,7 +1122,7 @@ export function registerClassTasks(app: Express) {
     await pool.query("UPDATE cls_submissions SET score=$2, comment=$3, final_percent=$4, status='graded', auto=false, flagged=false, approved_by=$5, graded_at=now() WHERE id=$1", [id, b.score, b.comment, Math.round((b.score * 100) / Math.max(1, s.max_score)), me]);
     if (b.shareEvidence !== undefined) await pool.query("UPDATE cls_submissions SET integrity_shared=$2 WHERE id=$1 AND integrity IS NOT NULL", [id, b.shareEvidence]);
     await addTaskNotice(s.user_id, s.group_id, id, "graded");
-    await notifyUsers([s.user_id], s.group_id, { title: "Vazifangiz baholandi", body: `${s.title}: ${b.score}/${s.max_score}${b.comment ? " — " + b.comment.slice(0, 80) : ""}`, path: "natijalar", ref: `graded-${id}-${Date.now()}` });
+    await notifyUsers([s.user_id], s.group_id, { title: "Vazifangiz baholandi", body: `${s.title}: ${b.score}/${s.max_score}${b.comment ? " — " + b.comment.slice(0, 80) : ""}`, path: `natijalar?baho=${id}`, ref: `graded-${id}-${Date.now()}` });
     return { ok: true };
   }));
 }

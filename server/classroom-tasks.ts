@@ -669,6 +669,19 @@ export function needsSecondCheck(v: Judge, final: number, pass: number) {
   const gap = Math.abs(final - pass);
   return gap <= 5 || (v.confidence === "low" && gap <= 15);
 }
+/** Nega to'liq ball emas: topilgan xatolar ro'yxati (bo'sh — xatosiz). Erkin nutqda ishlatilmagan iboralar mazmun bahosida hisobga olingan. */
+export function perfectBlockers(f: { speak: boolean; missing: number; grammar: number; harakat: number; longPauses: number; repeats: number }) {
+  const out: string[] = [];
+  if (!f.speak && f.missing) out.push(`${f.missing} ta ibora aytilmagan`);
+  if (f.grammar) out.push(`${f.grammar} ta grammatik xato`);
+  if (f.harakat) out.push(`${f.harakat} ta harakat xatosi`);
+  if (f.longPauses) out.push(`${f.longPauses} ta uzun pauza`);
+  if (f.repeats) out.push(`${f.repeats} marta qaytadan boshlagan`);
+  return out;
+}
+/** To'liq balldan bitta kam bo'ladigan eng yuqori foiz (10 ballikda 94% → 9). */
+export const belowFullPercent = (max: number) => Math.floor((100 * (max - 0.5)) / max - 1e-9);
+
 /** Mazmun 50%, grammatika 20%, harakatlar 15%, pauzalar 15%. O'lchanmagan qism bo'lsa — qolganlari o'z ulushida. */
 export function rubricPercent(parts: { content: number; grammar: number }, fluency: number | null, harakat: number | null = null) {
   const W = GRADE_WEIGHTS;
@@ -774,7 +787,19 @@ export async function gradeSubmission(id: string, inline?: { audio: Buffer; audi
     const accuracy = unheard ? null : verdictAi?.parts ? rubricPercent(verdictAi.parts, fluency, harakat) : verdictAi ? verdictAi.percent : lcs;
     const strict = !!s.camera_strict;
     const warnings = strict ? proctorVerdict(s.proctor).warnings : 0;
-    const final = accuracy === null ? null : autoPercent(accuracy, null, warnings);
+    const rawFinal = accuracy === null ? null : autoPercent(accuracy, null, warnings);
+    // To'liq ball — faqat xatosiz ishga. Bitta xato topilgan bo'lsa ham eng yuqori baho (maksimal − 1).
+    const notPerfect = verdictAi?.parts
+      ? perfectBlockers({
+          speak,
+          missing: (verdictAi.missing || []).length,
+          grammar: (verdictAi.wrong || []).length,
+          harakat: harakat !== null ? hv?.errors.length || 0 : 0,
+          longPauses: pausesInfo?.long || 0,
+          repeats: verdictAi.repeats || 0,
+        })
+      : [];
+    const final = rawFinal !== null && notPerfect.length ? Math.min(rawFinal, belowFullPercent(s.max_score)) : rawFinal;
     // O'quvchiga boradigan maslahat (ustoz tasdiqlaganda maqtov bilan birga yuboriladi).
     const feedback =
       verdictAi?.parts && feedbackWriter
@@ -795,7 +820,8 @@ export async function gradeSubmission(id: string, inline?: { audio: Buffer; audi
     const flagged = unheard || disagree || suspicious || (final !== null && final < s.pass_percent) || events.length >= 3;
     const judgeJson = {
       ...(verdictAi || { percent: null, missing: [], wrong: [], extra: [], note: "" }),
-      v: 7,
+      v: 8,
+      notPerfect,
       feedback,
       fluency,
       harakat,
@@ -836,7 +862,7 @@ export function startGradeBackfill(delayMs = 45_000) {
       const rows = (
         await pool.query(
           `SELECT id FROM cls_submissions WHERE status='submitted' AND (audio_key IS NOT NULL OR (video_key IS NOT NULL AND video_deleted_at IS NULL))
-              AND (ai_state IN ('pending','processing') OR ai_judge IS NULL OR COALESCE(ai_judge->>'v','1') <> '7')
+              AND (ai_state IN ('pending','processing') OR ai_judge IS NULL OR COALESCE(ai_judge->>'v','1') <> '8')
             ORDER BY created_at DESC LIMIT 1000`,
         )
       ).rows;

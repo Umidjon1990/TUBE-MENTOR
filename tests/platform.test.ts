@@ -3957,6 +3957,23 @@ test("video darslik: jonli guruh yozuvlari, ketma-ket ochilish, jonli dars/mudda
   assert.equal(l1.items.find((i: any) => i.kind === "main").state, "done");
   assert.equal(l1.items.find((i: any) => i.kind === "main").to, `test/${ls[0].id}`);
   assert.equal(typeof det.penaltyTotal, "number");
+  assert.deepEqual(det.recent, []);
+  // Og'zaki vazifa: natijalarda baho, ustoz izohi (ustoz nomi bilan) ko'rinadi; «So'nggi baholar»ga tushadi.
+  const oralTask = (await pool.query("INSERT INTO cls_tasks(lesson_id,kind,title,text_ar,max_seconds,max_score) VALUES($1,'recitation','O‘qib bering','نص',60,10) RETURNING id", [ls[0].id])).rows[0];
+  const graded = (await pool.query(
+    "INSERT INTO cls_submissions(task_id,group_id,user_id,status,score,comment,approved_by,graded_at) VALUES($1,$2,$3,'graded',9,'Barakalla, ravon o‘qidingiz.',$4,now()) RETURNING id",
+    [oralTask.id, vg.id, S.id, T.id],
+  )).rows[0];
+  const det2 = await (await get(`/groups/${vg.id}/results/detail`, S.h)).json();
+  const oral = det2.lessons.find((l: any) => l.position === ls[0].position).items.find((i: any) => i.kind === "task").oral;
+  assert.deepEqual([oral.id, oral.status, oral.score, oral.max, oral.comment, oral.teacher.name], [graded.id, "graded", 9, 10, "Barakalla, ravon o‘qidingiz.", "vc_admin"]);
+  assert.equal(oral.evidence, null);
+  assert.deepEqual(det2.recent.map((r: any) => [r.id, r.lessonId, r.score, r.max]), [[graded.id, ls[0].id, 9, 10]]);
+  // Tekshirilayotgan ish: baho va izoh hali ko'rinmaydi.
+  await pool.query("UPDATE cls_submissions SET status='submitted' WHERE id=$1", [graded.id]);
+  const pend = (await (await get(`/groups/${vg.id}/results/detail`, S.h)).json()).lessons.find((l: any) => l.position === ls[0].position).items.find((i: any) => i.kind === "task").oral;
+  assert.deepEqual([pend.status, pend.score, pend.comment], ["submitted", null, ""]);
+  await pool.query("UPDATE cls_submissions SET status='graded' WHERE id=$1", [graded.id]);
   // O'quvchi guruhdagi o'quvchilar sonini ko'rmaydi.
   assert.equal((await (await get(`/groups/${vg.id}/results`, S.h)).json()).total, null);
   // Takroriy chekni bekor qilish: «…gacha to'langan» oldingi holatiga qaytadi.

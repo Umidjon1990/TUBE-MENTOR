@@ -471,7 +471,7 @@ function Classroom({ room, me, roomId, linkKey, onLeave }: { room: Room; me: Joi
     return score(b) - score(a);
   });
   const mobile = window.innerWidth < 700;
-  const maxTiles = screenShown ? (mobile ? 2 : 5) : mobile ? 6 : 12;
+  const maxTiles = screenShown ? (mobile ? 6 : 5) : mobile ? 6 : 12;
   const tiles = ordered.slice(0, maxTiles);
   const hidden = people.length - tiles.length;
   const handCount = Object.values(hands).filter(Boolean).length;

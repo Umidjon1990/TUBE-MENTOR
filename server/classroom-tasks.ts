@@ -259,9 +259,10 @@ const realHarakatJudge: HarakatJudger = async (audio, original, transcript) => {
           role: "system",
           content:
             "You are an Arabic teacher checking HARAKAT in a learner's recording: short vowels (fatha, kasra, damma, sukun), case endings (i'rab), tanwin and shadda. Listen to the audio carefully. " +
-            "Check ONLY the words the student actually said. List each word whose vowels or ending are clearly audibly different from the correct form " +
-            "(for a memorized text: the vowelled ORIGINAL; for free speech: correct Arabic). heard = the word written with the vowels you heard; correct = the correct vowelled word. " +
-            "Do NOT count: missing or extra words, accent, consonant pronunciation, a dropped final vowel at the end of a sentence or before a pause (waqf is correct), or vowels you cannot hear reliably. " +
+            "Check ONLY the words the student actually said. List each SINGLE WORD whose short vowels, case ending, tanwin, shadda or sukun are clearly audibly different from the correct form " +
+            "(for a memorized text: the vowelled ORIGINAL; for free speech: correct Arabic). correct = the correct vowelled word; heard = THE SAME LETTERS with only the vowel marks you heard. " +
+            "Never list a different or missing word, a changed letter, pronoun or article (those are not harakat). These are CORRECT, never errors: tanwin pronounced as -an/-un/-in (قميصًا = qamisan), " +
+            "ta marbuta pronounced as t in connected speech, a dropped final vowel at the end of a sentence or before a pause (waqf), long-vowel length, accent, consonant pronunciation, vowels you cannot hear reliably. " +
             'confidence: low if the audio is unclear. Answer with JSON only: {"errors":[{"heard":"...","correct":"..."}],"confidence":"high|medium|low"}',
         },
         {
@@ -283,10 +284,22 @@ const realHarakatJudge: HarakatJudger = async (audio, original, transcript) => {
   const raw = String(r?.choices?.[0]?.message?.content || "");
   const j = JSON.parse(raw.slice(raw.indexOf("{"), raw.lastIndexOf("}") + 1) || "{}");
   return {
-    errors: Array.isArray(j.errors) ? j.errors.slice(0, 30).map((e: any) => ({ heard: String(e?.heard ?? ""), correct: String(e?.correct ?? "") })).filter((e: any) => e.heard || e.correct) : [],
+    errors: harakatOnly(Array.isArray(j.errors) ? j.errors.slice(0, 30).map((e: any) => ({ heard: String(e?.heard ?? ""), correct: String(e?.correct ?? "") })) : []),
     confidence: ["high", "medium", "low"].includes(j.confidence) ? j.confidence : "medium",
   };
 };
+const DIACRITICS = /[\u064B-\u0652\u0670\u0640]/g;
+/** Harfi bir xil so'z: harakatlarsiz, hamza/alif, ta marbuta va tanvin alifi tenglashtiriladi. */
+export const arabicSkeleton = (w: string) =>
+  w.normalize("NFC").replace(DIACRITICS, "").replace(/[إأآٱ]/g, "ا").replace(/ى/g, "ي").replace(/ة/g, "ه").replace(/\s+/g, " ").trim().replace(/ا$/, "");
+/** Faqat haqiqiy harakat xatolari qoladi: harflari bir xil, harakati boshqa bitta so'z. Boshqa so'z, harf yoki aynan bir xil yozuv — tashlanadi. */
+export function harakatOnly(errors: { heard: string; correct: string }[]) {
+  return errors.filter((e) => {
+    const h = e.heard.normalize("NFC").trim(), c = e.correct.normalize("NFC").trim();
+    if (!h || !c || h === c || /\s/.test(c) || /\s/.test(h)) return false;
+    return arabicSkeleton(h) === arabicSkeleton(c) && h.replace(DIACRITICS, "") !== "" && h !== c;
+  });
+}
 let harakatJudge: HarakatJudger | null = realHarakatJudge;
 export function setHarakatJudge(fn: HarakatJudger | null | undefined) {
   harakatJudge = fn === undefined ? realHarakatJudge : fn;
@@ -666,7 +679,7 @@ export async function gradeSubmission(id: string, inline?: { audio: Buffer; audi
     const flagged = unheard || disagree || suspicious || (final !== null && final < s.pass_percent) || events.length >= 3;
     const judgeJson = {
       ...(verdictAi || { percent: null, missing: [], wrong: [], extra: [], note: "" }),
-      v: 3,
+      v: 4,
       fluency,
       harakat,
       harakatErrors: hv ? hv.errors.slice(0, 15) : [],
@@ -706,7 +719,7 @@ export function startGradeBackfill(delayMs = 45_000) {
       const rows = (
         await pool.query(
           `SELECT id FROM cls_submissions WHERE status='submitted' AND (audio_key IS NOT NULL OR (video_key IS NOT NULL AND video_deleted_at IS NULL))
-              AND (ai_state IN ('pending','processing') OR ai_judge IS NULL OR COALESCE(ai_judge->>'v','1') <> '3')
+              AND (ai_state IN ('pending','processing') OR ai_judge IS NULL OR COALESCE(ai_judge->>'v','1') <> '4')
             ORDER BY created_at DESC LIMIT 1000`,
         )
       ).rows;

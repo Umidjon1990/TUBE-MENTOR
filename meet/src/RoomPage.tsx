@@ -78,6 +78,7 @@ export function RoomPage({ roomId, linkKey }: { roomId: string; linkKey: string 
       }
       setJoined(j);
       setRoom(r);
+      leftRef.current = false;
       setPhase("in");
     } catch (e: any) {
       // Server javobi (masalan "Xona topilmadi") bo'lsa — o'shani, aks holda tarmoq xatosi.
@@ -101,7 +102,11 @@ export function RoomPage({ roomId, linkKey }: { roomId: string; linkKey: string 
     return () => window.removeEventListener("pagehide", onHide);
   }, [phase]);
 
+  const leftRef = useRef(false);
   const leave = async (note = "") => {
+    // Bir necha manbadan (server signali, tugma, uzilish) kelsa ham faqat bir marta ishlaydi.
+    if (leftRef.current) return;
+    leftRef.current = true;
     meter.current?.stop();
     await room?.disconnect().catch(() => undefined);
     setEndNote(note);

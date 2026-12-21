@@ -284,7 +284,7 @@ const realHarakatJudge: HarakatJudger = async (audio, original, transcript) => {
   const raw = String(r?.choices?.[0]?.message?.content || "");
   const j = JSON.parse(raw.slice(raw.indexOf("{"), raw.lastIndexOf("}") + 1) || "{}");
   return {
-    errors: harakatOnly(Array.isArray(j.errors) ? j.errors.slice(0, 30).map((e: any) => ({ heard: String(e?.heard ?? ""), correct: String(e?.correct ?? "") })) : []),
+    errors: harakatOnly(Array.isArray(j.errors) ? j.errors.slice(0, 30).map((e: any) => ({ heard: String(e?.heard ?? ""), correct: String(e?.correct ?? "") })) : [], original),
     confidence: ["high", "medium", "low"].includes(j.confidence) ? j.confidence : "medium",
   };
 };
@@ -292,12 +292,51 @@ const DIACRITICS = /[\u064B-\u0652\u0670\u0640]/g;
 /** Harfi bir xil so'z: harakatlarsiz, hamza/alif, ta marbuta va tanvin alifi tenglashtiriladi. */
 export const arabicSkeleton = (w: string) =>
   w.normalize("NFC").replace(DIACRITICS, "").replace(/[إأآٱ]/g, "ا").replace(/ى/g, "ي").replace(/ة/g, "ه").replace(/\s+/g, " ").trim().replace(/ا$/, "");
-/** Faqat haqiqiy harakat xatolari qoladi: harflari bir xil, harakati boshqa bitta so'z. Boshqa so'z, harf yoki aynan bir xil yozuv — tashlanadi. */
-export function harakatOnly(errors: { heard: string; correct: string }[]) {
+const MARK = /[\u064B-\u0652\u0670]/;
+/** So'z harflari va har biridagi harakatlar (tanvin alifi alohida harf hisoblanmaydi). */
+function lettersOf(w: string) {
+  const out: { c: string; m: string }[] = [];
+  for (const ch of w.normalize("NFC").replace(/\u0640/g, "")) {
+    if (MARK.test(ch)) {
+      if (out.length) out[out.length - 1].m += ch;
+    } else out.push({ c: ch, m: "" });
+  }
+  if (out.length > 1 && /[اى]/.test(out[out.length - 1].c) && !out[out.length - 1].m) out.pop();
+  return out;
+}
+const vowelsOf = (m: string) => [...m].filter((x) => x !== "\u0652").sort().join(""); // sukun = unli yo'q
+/** Matnda so'z gap oxirida (yoki belgi oldida) turadimi — u yerda oxirgi unlini tashlash (vaqf) to'g'ri. */
+function atPause(word: string, original: string | null) {
+  if (!original) return true; // erkin nutqda to'xtash joyini bilib bo'lmaydi — vaqf xato hisoblanmaydi
+  const text = original.normalize("NFC"), w = word.normalize("NFC");
+  let i = text.indexOf(w);
+  while (i >= 0) {
+    const rest = text.slice(i + w.length).replace(/^[\s\u200f]+/, "");
+    if (!rest || /^[.،,؟?!:؛\n«»"()-]/.test(rest) || /\n/.test(text.slice(i + w.length, i + w.length + 3))) return true;
+    i = text.indexOf(w, i + 1);
+  }
+  return false;
+}
+/**
+ * Faqat haqiqiy harakat xatolari qoladi: harflari bir xil bitta so'z va kamida bitta harfda boshqa harakat eshitilgan.
+ * Model yozmay qoldirgan ichki harakat — xato emas; oxirgi unli tushib qolsa — xato, faqat gap oxirida (vaqf) emas.
+ */
+export function harakatOnly(errors: { heard: string; correct: string }[], original: string | null = null) {
   return errors.filter((e) => {
     const h = e.heard.normalize("NFC").trim(), c = e.correct.normalize("NFC").trim();
-    if (!h || !c || h === c || /\s/.test(c) || /\s/.test(h)) return false;
-    return arabicSkeleton(h) === arabicSkeleton(c) && h.replace(DIACRITICS, "") !== "" && h !== c;
+    if (!h || !c || h === c || /\s/.test(c) || /\s/.test(h) || arabicSkeleton(h) !== arabicSkeleton(c)) return false;
+    const H = lettersOf(h), C = lettersOf(c);
+    if (H.length !== C.length) return false;
+    for (let i = 0; i < C.length; i++) {
+      const hv = vowelsOf(H[i].m), cv = vowelsOf(C[i].m);
+      if (!cv) continue; // asl matnda harakat yo'q — solishtirib bo'lmaydi
+      if (i === C.length - 1 && !hv) {
+        if (!atPause(c, original)) return true;
+        continue;
+      }
+      if (hv && hv !== cv) return true;
+    }
+    return false;
   });
 }
 let harakatJudge: HarakatJudger | null = realHarakatJudge;
@@ -679,7 +718,7 @@ export async function gradeSubmission(id: string, inline?: { audio: Buffer; audi
     const flagged = unheard || disagree || suspicious || (final !== null && final < s.pass_percent) || events.length >= 3;
     const judgeJson = {
       ...(verdictAi || { percent: null, missing: [], wrong: [], extra: [], note: "" }),
-      v: 4,
+      v: 5,
       fluency,
       harakat,
       harakatErrors: hv ? hv.errors.slice(0, 15) : [],
@@ -719,7 +758,7 @@ export function startGradeBackfill(delayMs = 45_000) {
       const rows = (
         await pool.query(
           `SELECT id FROM cls_submissions WHERE status='submitted' AND (audio_key IS NOT NULL OR (video_key IS NOT NULL AND video_deleted_at IS NULL))
-              AND (ai_state IN ('pending','processing') OR ai_judge IS NULL OR COALESCE(ai_judge->>'v','1') <> '4')
+              AND (ai_state IN ('pending','processing') OR ai_judge IS NULL OR COALESCE(ai_judge->>'v','1') <> '5')
             ORDER BY created_at DESC LIMIT 1000`,
         )
       ).rows;

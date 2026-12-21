@@ -150,8 +150,9 @@ const realTranscriber: Transcriber = async (audio, mime) => {
 let transcriber: Transcriber = realTranscriber;
 
 /* ---------------- GPT-6.2 Sol: rubrika bo'yicha hakamlik ---------------- */
-// Ustoz tanlagan mezon: matn mazmuni, grammatika, pauzalar. Talaffuz va harakatlar baholanmaydi.
-export const GRADE_WEIGHTS = { content: 0.6, grammar: 0.25, fluency: 0.15 };
+// Ustoz tanlagan mezon: matn mazmuni, grammatika, harakatlar, pauzalar. Talaffuz (urg'u, tovushlar) baholanmaydi.
+// Matn hakami (Sol) harakatni ko'rmaydi — harakatlarni alohida model ovozdan tinglaydi.
+export const GRADE_WEIGHTS = { content: 0.5, grammar: 0.2, harakat: 0.15, fluency: 0.15 };
 export type Judge = {
   percent: number;
   missing: string[];
@@ -239,6 +240,60 @@ let speakJudge: SpeakJudger | null = realSpeakJudge;
 /** Testlar uchun: null — AI o'chiq (arabcha so'zlar soni bo'yicha taxminiy baho). */
 export function setSpeakJudge(fn: SpeakJudger | null | undefined) {
   speakJudge = fn === undefined ? realSpeakJudge : fn;
+}
+
+/* ---------------- Harakatlar: ovozni tinglab tekshirish (gpt-audio-1.5) ---------------- */
+// Matnga o'girilgan yozuvda harakat bo'lmaydi, shuning uchun bu qism ovozning o'zini tinglaydi.
+export const HARAKAT_MODEL = () => process.env.CLASS_HARAKAT_MODEL || "gpt-audio-1.5";
+export type HarakatVerdict = { errors: { heard: string; correct: string }[]; confidence: "high" | "medium" | "low" };
+type HarakatJudger = (audio: { data: Buffer; mime: string }, original: string | null, transcript: string) => Promise<HarakatVerdict>;
+const realHarakatJudge: HarakatJudger = async (audio, original, transcript) => {
+  if (!audio.mime.includes("wav")) throw new Error("harakat tekshiruvi uchun WAV kerak");
+  const r: any = await ai().chat.completions.create(
+    {
+      model: HARAKAT_MODEL(),
+      modalities: ["text"],
+      temperature: 0,
+      messages: [
+        {
+          role: "system",
+          content:
+            "You are an Arabic teacher checking HARAKAT in a learner's recording: short vowels (fatha, kasra, damma, sukun), case endings (i'rab), tanwin and shadda. Listen to the audio carefully. " +
+            "Check ONLY the words the student actually said. List each word whose vowels or ending are clearly audibly different from the correct form " +
+            "(for a memorized text: the vowelled ORIGINAL; for free speech: correct Arabic). heard = the word written with the vowels you heard; correct = the correct vowelled word. " +
+            "Do NOT count: missing or extra words, accent, consonant pronunciation, a dropped final vowel at the end of a sentence or before a pause (waqf is correct), or vowels you cannot hear reliably. " +
+            'confidence: low if the audio is unclear. Answer with JSON only: {"errors":[{"heard":"...","correct":"..."}],"confidence":"high|medium|low"}',
+        },
+        {
+          role: "user",
+          content: [
+            {
+              type: "text",
+              text: original
+                ? `ORIGINAL (fully vowelled, memorized by the student):\n${original}\n\nAutomatic transcript without vowels (may contain recognition errors):\n${transcript}`
+                : `The student spoke freely. Automatic transcript without vowels:\n${transcript}`,
+            },
+            { type: "input_audio", input_audio: { data: audio.data.toString("base64"), format: "wav" } },
+          ],
+        },
+      ],
+    } as any,
+    { timeout: 120_000 },
+  );
+  const raw = String(r?.choices?.[0]?.message?.content || "");
+  const j = JSON.parse(raw.slice(raw.indexOf("{"), raw.lastIndexOf("}") + 1) || "{}");
+  return {
+    errors: Array.isArray(j.errors) ? j.errors.slice(0, 30).map((e: any) => ({ heard: String(e?.heard ?? ""), correct: String(e?.correct ?? "") })).filter((e: any) => e.heard || e.correct) : [],
+    confidence: ["high", "medium", "low"].includes(j.confidence) ? j.confidence : "medium",
+  };
+};
+let harakatJudge: HarakatJudger | null = realHarakatJudge;
+export function setHarakatJudge(fn: HarakatJudger | null | undefined) {
+  harakatJudge = fn === undefined ? realHarakatJudge : fn;
+}
+/** Harakat bahosi: aytilgan so'zlarga nisbatan xatolar ulushi (30 so'zda 1 xato ≈ 95, 5 xato ≈ 75). */
+export function harakatScore(errors: number, saidWords: number) {
+  return Math.max(0, Math.min(100, Math.round(100 - (150 * errors) / Math.max(saidWords, 5))));
 }
 
 /* ---------------- Video: o'qib berish / ko'z olib qochish ---------------- */
@@ -500,11 +555,17 @@ export function needsSecondCheck(v: Judge, final: number, pass: number) {
   const gap = Math.abs(final - pass);
   return gap <= 5 || (v.confidence === "low" && gap <= 15);
 }
-/** Mazmun 60%, grammatika 25%, pauzalar 15% (pauzalar o'lchanmagan bo'lsa — ikkisi o'z ulushida). */
-export function rubricPercent(parts: { content: number; grammar: number }, fluency: number | null) {
+/** Mazmun 50%, grammatika 20%, harakatlar 15%, pauzalar 15%. O'lchanmagan qism bo'lsa — qolganlari o'z ulushida. */
+export function rubricPercent(parts: { content: number; grammar: number }, fluency: number | null, harakat: number | null = null) {
   const W = GRADE_WEIGHTS;
-  if (fluency === null) return Math.round((W.content * parts.content + W.grammar * parts.grammar) / (W.content + W.grammar));
-  return Math.round(W.content * parts.content + W.grammar * parts.grammar + W.fluency * fluency);
+  const items: [number, number][] = [
+    [W.content, parts.content],
+    [W.grammar, parts.grammar],
+    ...(harakat === null ? [] : ([[W.harakat, harakat]] as [number, number][])),
+    ...(fluency === null ? [] : ([[W.fluency, fluency]] as [number, number][])),
+  ];
+  const w = items.reduce((a, [k]) => a + k, 0);
+  return Math.round(items.reduce((a, [k, v]) => a + k * v, 0) / w);
 }
 
 export async function gradeSubmission(id: string, inline?: { audio: Buffer; audioMime: string; video: Buffer | null; vMime: string | null }) {
@@ -565,18 +626,26 @@ export async function gradeSubmission(id: string, inline?: { audio: Buffer; audi
     // 4) Rubrika (GPT-6.2 Sol). Ikkinchi tekshiruv — faqat chegarada yoki ishonch past bo'lsa.
     const topic = [s.prompt_ar, s.prompt_uz].filter(Boolean).join("\n");
     const ask = () => (speak ? (speakJudge ? speakJudge(topic, s.text_ar, t.text, sampled) : Promise.resolve(null)) : judge ? judge(s.text_ar, t.text, lcs, sampled) : Promise.resolve(null));
+    // Harakatlar — faqat to'liq va tozalangan ovoz bo'lsa (qisqa bo'laklarda adolatsiz bo'ladi). Hakam bilan parallel.
+    const harakatP: Promise<HarakatVerdict | null> =
+      harakatJudge && prep && !sampled && t.text.trim() && !unheard
+        ? harakatJudge({ data: prep.data, mime: prep.mime }, speak ? null : s.text_ar, t.text).catch((e) => (console.warn("[grade] harakat:", String(e?.message || e).slice(0, 160)), null))
+        : Promise.resolve(null);
     let verdictAi: Judge | null = t.text.trim() && !unheard ? await ask().catch((e) => (console.warn("[grade] hakam:", String(e?.message || e).slice(0, 160)), null)) : null;
+    const hv = await harakatP;
+    // Ovoz noaniq bo'lsa harakat bahosi hisobga olinmaydi (adolatsiz pasaytirmaslik uchun).
+    const harakat = hv && hv.confidence !== "low" ? harakatScore(hv.errors.length, words) : null;
     const wordPauses = sampled || speak ? null : countPauses(t.words);
     const fluencyOf = (v: Judge) => fluencyScore(pausesInfo, v.repeats || 0) ?? (wordPauses === null ? null : Math.max(0, 100 - 15 * wordPauses));
     let checks = verdictAi ? 1 : 0;
     let disagree = false;
     if (verdictAi?.parts) {
-      const first = rubricPercent(verdictAi.parts, fluencyOf(verdictAi));
+      const first = rubricPercent(verdictAi.parts, fluencyOf(verdictAi), harakat);
       if (needsSecondCheck(verdictAi, first, s.pass_percent)) {
         const second = await ask().catch(() => null);
         if (second?.parts) {
           checks = 2;
-          const secondPct = rubricPercent(second.parts, fluencyOf(second));
+          const secondPct = rubricPercent(second.parts, fluencyOf(second), harakat);
           disagree = Math.abs(first - secondPct) > 15;
           verdictAi = {
             ...verdictAi,
@@ -588,7 +657,7 @@ export async function gradeSubmission(id: string, inline?: { audio: Buffer; audi
       }
     }
     const fluency = verdictAi?.parts ? fluencyOf(verdictAi) : null;
-    const accuracy = unheard ? null : verdictAi?.parts ? rubricPercent(verdictAi.parts, fluency) : verdictAi ? verdictAi.percent : lcs;
+    const accuracy = unheard ? null : verdictAi?.parts ? rubricPercent(verdictAi.parts, fluency, harakat) : verdictAi ? verdictAi.percent : lcs;
     const strict = !!s.camera_strict;
     const warnings = strict ? proctorVerdict(s.proctor).warnings : 0;
     const final = accuracy === null ? null : autoPercent(accuracy, null, warnings);
@@ -597,8 +666,11 @@ export async function gradeSubmission(id: string, inline?: { audio: Buffer; audi
     const flagged = unheard || disagree || suspicious || (final !== null && final < s.pass_percent) || events.length >= 3;
     const judgeJson = {
       ...(verdictAi || { percent: null, missing: [], wrong: [], extra: [], note: "" }),
-      v: 2,
+      v: 3,
       fluency,
+      harakat,
+      harakatErrors: hv ? hv.errors.slice(0, 15) : [],
+      harakatConfidence: hv?.confidence || null,
       pauses: pausesInfo,
       checks,
       disagree,
@@ -626,17 +698,16 @@ export async function gradeSubmission(id: string, inline?: { audio: Buffer; audi
   }
 }
 
-/** Ishga tushganda: tugallanmagan AI tekshiruvlari va hali baholanmagan eski (1-avlod) takliflar qayta ko'riladi. */
+/** Ishga tushganda: o'qituvchi hali tasdiqlamagan barcha og'zaki ishlar eng yangi usulda (3-avlod) qayta tekshiriladi. */
 export function startGradeBackfill(delayMs = 45_000) {
   if (process.env.NODE_ENV === "test") return;
   setTimeout(async () => {
     try {
       const rows = (
         await pool.query(
-          `SELECT id FROM cls_submissions WHERE status='submitted' AND source='web' AND (audio_key IS NOT NULL OR (video_key IS NOT NULL AND video_deleted_at IS NULL))
-              AND (ai_state IN ('pending','processing') OR ai_judge IS NULL OR COALESCE(ai_judge->>'v','1') <> '2')
-              AND created_at > now() - interval '30 days'
-            ORDER BY created_at DESC LIMIT 400`,
+          `SELECT id FROM cls_submissions WHERE status='submitted' AND (audio_key IS NOT NULL OR (video_key IS NOT NULL AND video_deleted_at IS NULL))
+              AND (ai_state IN ('pending','processing') OR ai_judge IS NULL OR COALESCE(ai_judge->>'v','1') <> '3')
+            ORDER BY created_at DESC LIMIT 1000`,
         )
       ).rows;
       console.log(`[grade] navbat: ${rows.length} ta og'zaki ish qayta tekshiriladi`);

@@ -69,3 +69,17 @@ test("harakat: only same-letter words with different vowels count", async () => 
   assert.deepEqual(harakatOnly([{ heard: "مَطَرْ", correct: "مَطَرٌ" }], null), [], "erkin nutqda vaqf xato emas");
   assert.deepEqual(harakatOnly([{ heard: "المفضل", correct: "المُفَضَّلُ" }], "لَوْنِي المُفَضَّلُ هُوَ"), [], "harakatsiz yozilgan — noma'lum");
 });
+
+test("to'liq ball faqat xatosiz ishga: bitta xato bo'lsa ham eng yuqori baho maksimal − 1", async () => {
+  process.env.DATABASE_URL ||= "postgres://x:y@127.0.0.1:1/none";
+  const { perfectBlockers, belowFullPercent } = await import("../server/classroom-tasks");
+  const none = { speak: false, missing: 0, grammar: 0, harakat: 0, longPauses: 0, repeats: 0 };
+  assert.deepEqual(perfectBlockers(none), []);
+  assert.deepEqual(perfectBlockers({ ...none, grammar: 2, harakat: 1 }), ["2 ta grammatik xato", "1 ta harakat xatosi"]);
+  assert.deepEqual(perfectBlockers({ ...none, speak: true, missing: 3 }), [], "erkin nutqda ishlatilmagan iboralar — mazmunda hisobga olingan");
+  for (const max of [5, 10, 20]) {
+    const cap = belowFullPercent(max);
+    assert.equal(Math.round((max * cap) / 100), max - 1, `max ${max}`);
+    assert.equal(Math.round((max * (cap + 1)) / 100), max, `max ${max}: undan yuqorisi to'liq ball bo'lardi`);
+  }
+});

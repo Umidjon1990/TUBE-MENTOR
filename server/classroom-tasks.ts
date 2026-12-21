@@ -326,7 +326,7 @@ export function harakatOnly(errors: { heard: string; correct: string }[], origin
     const h = e.heard.normalize("NFC").trim(), c = e.correct.normalize("NFC").trim();
     if (!h || !c || h === c || /\s/.test(c) || /\s/.test(h) || arabicSkeleton(h) !== arabicSkeleton(c)) return false;
     const H = lettersOf(h), C = lettersOf(c);
-    if (H.length !== C.length) return false;
+    if (H.length !== C.length || H.every((x) => !x.m)) return false; // model harakat yozmagan — eshitganini bilib bo'lmaydi
     for (let i = 0; i < C.length; i++) {
       const hv = vowelsOf(H[i].m), cv = vowelsOf(C[i].m);
       if (!cv) continue; // asl matnda harakat yo'q — solishtirib bo'lmaydi

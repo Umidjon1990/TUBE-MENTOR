@@ -2,7 +2,7 @@
 import pg from "pg";
 
 type Feedback = { room: string; role: string; name: string; score: number | null; comment: string; quality: any };
-type Room = { id: string; title: string; created_at: string };
+type Room = { id: string; title: string; created_at: string; fallback_url?: string | null };
 
 const url = process.env.DATABASE_URL || "";
 const pool = url ? new pg.Pool({ connectionString: url, max: 4, ssl: /sslmode=require/.test(url) ? { rejectUnauthorized: false } : undefined }) : null;
@@ -33,11 +33,19 @@ export const store = {
         id bigserial PRIMARY KEY, room text NOT NULL REFERENCES meet_rooms(id) ON DELETE CASCADE,
         role text NOT NULL, name text NOT NULL DEFAULT '', score int, comment text NOT NULL DEFAULT '',
         quality jsonb, created_at timestamptz NOT NULL DEFAULT now());
-      CREATE INDEX IF NOT EXISTS meet_feedback_room ON meet_feedback(room);`);
+      CREATE INDEX IF NOT EXISTS meet_feedback_room ON meet_feedback(room);
+      ALTER TABLE meet_rooms ADD COLUMN IF NOT EXISTS fallback_url text;`);
   },
-  async createRoom(id: string, title: string) {
-    if (pool) await pool.query("INSERT INTO meet_rooms(id,title) VALUES($1,$2)", [id, title]);
-    else mem.rooms.unshift({ id, title, created_at: new Date().toISOString() });
+  async createRoom(id: string, title: string, fallbackUrl: string | null) {
+    if (pool) await pool.query("INSERT INTO meet_rooms(id,title,fallback_url) VALUES($1,$2,$3)", [id, title, fallbackUrl]);
+    else mem.rooms.unshift({ id, title, created_at: new Date().toISOString(), fallback_url: fallbackUrl });
+  },
+  async setFallback(id: string, fallbackUrl: string | null) {
+    if (pool) await pool.query("UPDATE meet_rooms SET fallback_url=$2 WHERE id=$1", [id, fallbackUrl]);
+    else {
+      const r = mem.rooms.find((x) => x.id === id);
+      if (r) r.fallback_url = fallbackUrl;
+    }
   },
   async getRoom(id: string): Promise<Room | undefined> {
     if (pool) return (await pool.query("SELECT * FROM meet_rooms WHERE id=$1", [id])).rows[0];

@@ -59,6 +59,18 @@ const needAdmin = (req: express.Request) => {
   if (!safeEq(String(req.get("x-admin-key") || ""), ADMIN_PASSWORD)) fail(401, "Parol noto‘g‘ri");
 };
 const str = (v: unknown, max: number) => (typeof v === "string" ? v.trim().slice(0, max) : "");
+/** Zaxira havola: faqat https (Zoom, Google Meet va h.k.). Bo'sh — o'chiriladi. */
+const urlOk = (v: unknown): string | null => {
+  const t = str(v, 500);
+  if (!t) return null;
+  try {
+    const u = new URL(t);
+    if (u.protocol !== "https:") throw 0;
+    return u.toString();
+  } catch {
+    return fail(400, "Zaxira havola https:// bilan boshlanishi kerak (masalan Zoom havolasi)");
+  }
+};
 const roomIdOk = (v: unknown) => (typeof v === "string" && /^[a-z0-9]{6,24}$/.test(v) ? v : fail(400, "Xona topilmadi"));
 
 const app = express();
@@ -77,8 +89,16 @@ app.post("/api/admin/check", wrap(async (req) => {
 app.post("/api/admin/rooms", wrap(async (req) => {
   needAdmin(req);
   const title = str(req.body?.title, 120) || "Sinov darsi";
+  const fallback = urlOk(req.body?.fallbackUrl);
   const id = randomBytes(6).toString("hex");
-  await store.createRoom(id, title);
+  await store.createRoom(id, title, fallback);
+  return { room: await roomView(id, req) };
+}));
+app.post("/api/admin/rooms/:id", wrap(async (req) => {
+  needAdmin(req);
+  const id = roomIdOk(req.params.id);
+  (await store.getRoom(id)) || fail(404, "Xona topilmadi");
+  await store.setFallback(id, urlOk(req.body?.fallbackUrl));
   return { room: await roomView(id, req) };
 }));
 app.get("/api/admin/rooms", wrap(async (req) => {
@@ -93,6 +113,7 @@ async function roomView(id: string, req: express.Request, row?: any) {
     id,
     title: r?.title,
     createdAt: r?.created_at,
+    fallbackUrl: r?.fallback_url || null,
     teacherUrl: `${base}/r/${id}?k=${sign(id, "t")}`,
     studentUrl: `${base}/r/${id}?k=${sign(id, "s")}`,
     feedback: await store.feedbackOf(id),
@@ -100,6 +121,13 @@ async function roomView(id: string, req: express.Request, row?: any) {
 }
 
 /* ---------- Xonaga kirish ---------- */
+/** Kirish sahifasi uchun: dars nomi va zaxira (Zoom) havola. LiveKit ishlamasa ham javob beradi. */
+app.get("/api/room/:id/info", wrap(async (req) => {
+  const room = roomIdOk(req.params.id);
+  roleOf(room, req.query.k) || fail(403, "Havola noto‘g‘ri yoki eskirgan");
+  const r = (await store.getRoom(room)) || fail(404, "Xona topilmadi");
+  return { title: r.title, fallbackUrl: r.fallback_url || null, ready };
+}));
 app.post("/api/join", wrap(async (req) => {
   needReady();
   const room = roomIdOk(req.body?.room);
@@ -126,7 +154,18 @@ app.post("/api/join", wrap(async (req) => {
       ? [TrackSource.MICROPHONE, TrackSource.CAMERA, TrackSource.SCREEN_SHARE, TrackSource.SCREEN_SHARE_AUDIO]
       : [TrackSource.MICROPHONE, TrackSource.CAMERA],
   });
-  return { url: LK_URL, token: await at.toJwt(), role: teacher ? "teacher" : "student", title: r.title, identity, name };
+  const base = `${req.protocol}://${req.get("host")}`;
+  return {
+    url: LK_URL,
+    token: await at.toJwt(),
+    role: teacher ? "teacher" : "student",
+    title: r.title,
+    identity,
+    name,
+    fallbackUrl: r.fallback_url || null,
+    // Ulashish uchun doim O'QUVCHI havolasi beriladi (o'qituvchi havolasi hech qachon tarqalmaydi).
+    shareUrl: `${base}/r/${room}?k=${sign(room, "s")}`,
+  };
 }));
 
 const teacherOnly = (req: express.Request) => {
@@ -177,6 +216,15 @@ app.post("/api/room/:id/speaker", wrap(async (req) => {
   const p = (await svc.listParticipants(room).catch(() => [])).find((x) => x.identity === identity);
   for (const t of p?.tracks || []) if (t.type === TrackType.AUDIO) await svc.mutePublishedTrack(room, identity, t.sid, true).catch(() => undefined);
   return { ok: true };
+}));
+/** Sifat yomonlashsa: barcha ishtirokchilarga "Zoom'ga o'ting" oynasi chiqadi. */
+app.post("/api/room/:id/fallback", wrap(async (req) => {
+  const svc = needReady();
+  const room = teacherOnly(req);
+  const r = (await store.getRoom(room)) || fail(404, "Xona topilmadi");
+  if (!r.fallback_url) fail(400, "Bu xonaga zaxira Zoom havolasi kiritilmagan (Admin sahifasida qo‘shing)");
+  await command(svc, room, { type: "fallback", url: r.fallback_url });
+  return { url: r.fallback_url };
 }));
 app.post("/api/room/:id/end", wrap(async (req) => {
   const svc = needReady();

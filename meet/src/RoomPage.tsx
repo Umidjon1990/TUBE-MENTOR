@@ -17,7 +17,7 @@ import { api } from "./api";
 import { QualityMeter } from "./quality";
 import { LessonRecorder, deleteSaved, downloadSaved, listSaved, mb, recorderSupport } from "./recorder";
 
-type Joined = { url: string; token: string; role: "teacher" | "student"; title: string; identity: string; name: string };
+type Joined = { url: string; token: string; role: "teacher" | "student"; title: string; identity: string; name: string; fallbackUrl: string | null; shareUrl: string };
 type Phase = "prejoin" | "joining" | "in" | "rate" | "done";
 
 const roleOf = (p: Participant) => {
@@ -37,6 +37,10 @@ export function RoomPage({ roomId, linkKey }: { roomId: string; linkKey: string 
   const meter = useRef<QualityMeter | null>(null);
   const reported = useRef(false);
   const [endNote, setEndNote] = useState("");
+  const [info, setInfo] = useState<{ title: string; fallbackUrl: string | null } | null>(null);
+  useEffect(() => {
+    api(`/api/room/${roomId}/info?k=${encodeURIComponent(linkKey)}`).then(setInfo).catch((e) => setErr(e.message));
+  }, []);
 
   const join = async () => {
     setErr("");
@@ -127,13 +131,18 @@ export function RoomPage({ roomId, linkKey }: { roomId: string; linkKey: string 
   return (
     <div className="page center">
       <div className="card narrow">
-        <h1>Jonli dars</h1>
+        <h1>{info?.title || "Jonli dars"}</h1>
         <label className="label">Ismingiz</label>
         <input className="input big" value={name} maxLength={60} onChange={(e) => setName(e.target.value)} onKeyDown={(e) => e.key === "Enter" && join()} placeholder="Ism va familiya" />
         <button className="btn primary wide big" disabled={phase === "joining"} onClick={join}>
           {phase === "joining" ? "Ulanmoqda…" : "Darsga kirish"}
         </button>
         {err && <p className="error">{err}</p>}
+        {info?.fallbackUrl && (
+          <a className={"btn wide " + (err ? "primary" : "ghost")} href={info.fallbackUrl} target="_blank" rel="noopener">
+            {err ? "Zoom orqali darsga kirish" : "Ulanib bo‘lmayaptimi? Zoom orqali kiring"}
+          </a>
+        )}
         <p className="muted small">Kirganingizda mikrofoningiz o‘chiq bo‘ladi. O‘qituvchi so‘z berganda yoqiladi.</p>
         <SavedRecordings />
       </div>
@@ -179,6 +188,7 @@ function Classroom({ room, me, roomId, linkKey, onLeave }: { room: Room; me: Joi
   const [toasts, setToasts] = useState<{ id: number; text: string }[]>([]);
   const [qa, setQa] = useState(false);
   const [busy, setBusy] = useState("");
+  const [fallback, setFallback] = useState<string | null>(null);
   const recorder = useMemo(() => (teacher ? new LessonRecorder() : null), [teacher]);
   const [startedAt] = useState(Date.now());
   const panelRef = useRef(panel);
@@ -214,6 +224,7 @@ function Classroom({ room, me, roomId, linkKey, onLeave }: { room: Room; me: Joi
       if (topic === "cmd" && !p) {
         // Faqat serverdan (o'qituvchi so'rovi tekshirilgan) kelgan buyruqlar.
         if (msg.type === "ended") return onLeave("O‘qituvchi darsni yakunladi");
+        if (msg.type === "fallback" && typeof msg.url === "string" && /^https:\/\//.test(msg.url)) return setFallback(msg.url);
         if (teacher) return;
         if (msg.type === "muted-all") toast("O‘qituvchi barcha mikrofonlarni o‘chirdi");
         if (msg.type === "unmute-all" || msg.type === "unmute-you") {
@@ -384,6 +395,25 @@ function Classroom({ room, me, roomId, linkKey, onLeave }: { room: Room; me: Joi
       await recorder?.stop();
       toast("Yozuv saqlandi (Yuklab olinganlar papkasida)");
     });
+  const moveToZoom = () =>
+    guard("fallback", async () => {
+      if (!confirm("Hamma ishtirokchilarga «Zoom’ga o‘ting» oynasi chiqadi. Davom etasizmi?")) return;
+      if (recorder && recorder.state !== "idle") await recorder.stop();
+      const r = await teacherCall("fallback");
+      setFallback(r.url);
+    });
+  const share = async () => {
+    const url = me.shareUrl;
+    try {
+      if (navigator.share) await navigator.share({ title: me.title, text: `«${me.title}» jonli darsiga qo‘shiling`, url });
+      else {
+        await navigator.clipboard.writeText(url);
+        toast("Havola nusxalandi — istalgan odamga yuborishingiz mumkin");
+      }
+    } catch {
+      /* foydalanuvchi bekor qildi */
+    }
+  };
   const endLesson = () =>
     guard("end", async () => {
       if (!confirm("Darsni hamma uchun yakunlaysizmi?")) return;
@@ -460,6 +490,19 @@ function Classroom({ room, me, roomId, linkKey, onLeave }: { room: Room; me: Joi
         <button className="overlay btn primary big" onClick={() => room.startAudio()}>🔊 Ovozni yoqish uchun bosing</button>
       )}
 
+      {fallback && (
+        <div className="modal-back">
+          <div className="modal">
+            <h2>Dars Zoom’ga ko‘chirildi</h2>
+            <p className="muted">{teacher ? "O‘quvchilarga xabar yuborildi. Zoom darsini oching." : "O‘qituvchi darsni Zoom’da davom ettiradi. Quyidagi tugmani bosing."}</p>
+            <a className="btn primary big wide" href={fallback} target="_blank" rel="noopener" onClick={() => setTimeout(() => onLeave("Dars Zoom’ga ko‘chirildi"), 800)}>
+              Zoom’ga o‘tish
+            </a>
+            <button className="btn ghost wide" onClick={() => setFallback(null)}>Shu yerda qolish</button>
+          </div>
+        </div>
+      )}
+
       <div className="toasts">
         {toasts.map((t) => (
           <div className="toast" key={t.id}>{t.text}</div>
@@ -475,6 +518,7 @@ function Classroom({ room, me, roomId, linkKey, onLeave }: { room: Room; me: Joi
           {panel === "chat" && <ChatPanel chat={chat} onSend={(text) => { send("chat", { text }); setChat((c) => [...c, { from: "Siz", text, at: Date.now(), mine: true }]); }} />}
           {panel === "people" && (
             <div className="people">
+              <button className="btn wide small" onClick={share}>🔗 Darsga taklif qilish (havolani ulashish)</button>
               {[...people].sort((a, b) => Number(!!hands[b.identity]) - Number(!!hands[a.identity])).map((p) => (
                 <div className="person" key={p.identity}>
                   <span>{hands[p.identity] ? "✋ " : ""}{p.name}{p === lp ? " (siz)" : ""}{roleOf(p) === "teacher" ? " · o‘qituvchi" : ""}</span>
@@ -492,6 +536,7 @@ function Classroom({ room, me, roomId, linkKey, onLeave }: { room: Room; me: Joi
           )}
           {panel === "teacher" && teacher && (
             <div className="tpanel">
+              <button className="btn wide" onClick={share}>🔗 O‘quvchilar havolasini ulashish</button>
               <button className="btn wide" disabled={!!busy} onClick={muteAll}>🔇 Hammaning mikrofonini o‘chirish</button>
               <button className={"btn wide " + (qa ? "primary" : "")} disabled={!!busy} onClick={toggleQa}>
                 {qa ? "✔ Savol-javobni tugatish (yozuv davom etadi)" : "🙋 Savol-javob (hammaga mikrofon, yozuv pauza)"}
@@ -511,6 +556,11 @@ function Classroom({ room, me, roomId, linkKey, onLeave }: { room: Room; me: Joi
                 </>
               )}
               <hr />
+              {me.fallbackUrl ? (
+                <button className="btn wide" disabled={!!busy} onClick={moveToZoom}>🔁 Sifat yomon — hammani Zoom’ga o‘tkazish</button>
+              ) : (
+                <p className="muted small">Zaxira Zoom havolasi kiritilmagan. Admin sahifasida qo‘shsangiz, bu yerda «Zoom’ga o‘tkazish» tugmasi paydo bo‘ladi.</p>
+              )}
               <button className="btn wide danger" disabled={!!busy} onClick={endLesson}>Darsni hamma uchun yakunlash</button>
             </div>
           )}

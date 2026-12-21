@@ -7,6 +7,7 @@ type RoomInfo = {
   createdAt: string;
   teacherUrl: string;
   studentUrl: string;
+  fallbackUrl: string | null;
   feedback: { count: number; average: number | null; comments: { name: string; score: number; comment: string }[]; quality: any[] };
 };
 
@@ -16,6 +17,7 @@ export function Admin() {
   const [livekit, setLivekit] = useState(true);
   const [rooms, setRooms] = useState<RoomInfo[]>([]);
   const [title, setTitle] = useState("");
+  const [zoom, setZoom] = useState("");
   const [err, setErr] = useState("");
   const [copied, setCopied] = useState("");
   const h = { "x-admin-key": key };
@@ -40,8 +42,9 @@ export function Admin() {
   const create = async () => {
     setErr("");
     try {
-      await api("/api/admin/rooms", { title: title || "Sinov darsi" }, h);
+      await api("/api/admin/rooms", { title: title || "Sinov darsi", fallbackUrl: zoom }, h);
       setTitle("");
+      setZoom("");
       await load();
     } catch (e: any) {
       setErr(e.message);
@@ -70,9 +73,11 @@ export function Admin() {
       <div className="wrap">
         <h1>Sinov xonalari</h1>
         {!livekit && <p className="error">LiveKit kalitlari hali kiritilmagan — xona ochiladi, lekin darsga kirib bo‘lmaydi.</p>}
-        <div className="card row">
-          <input className="input grow" placeholder="Dars nomi (masalan: A1 — 5-dars sinovi)" value={title} onChange={(e) => setTitle(e.target.value)} onKeyDown={(e) => e.key === "Enter" && create()} />
+        <div className="card col">
+          <input className="input" placeholder="Dars nomi (masalan: A1 — 5-dars sinovi)" value={title} onChange={(e) => setTitle(e.target.value)} />
+          <input className="input" placeholder="Zaxira Zoom havolasi (ixtiyoriy, https://…zoom.us/j/…)" value={zoom} onChange={(e) => setZoom(e.target.value)} onKeyDown={(e) => e.key === "Enter" && create()} />
           <button className="btn primary" onClick={create}>Xona ochish</button>
+          <p className="muted small">Zaxira havola bo‘lsa, sifat yomonlashganda bitta tugma bilan hammani Zoom’ga o‘tkazasiz.</p>
         </div>
         {err && <p className="error">{err}</p>}
         {rooms.map((r) => (
@@ -92,6 +97,7 @@ export function Admin() {
               <button className="btn" onClick={() => copy(r.studentUrl, r.id + "s")}>{copied === r.id + "s" ? "✓ Nusxalandi" : "O‘quvchilar havolasi"}</button>
               <a className="btn primary" href={r.teacherUrl} target="_blank">Darsni boshlash</a>
             </div>
+            <FallbackEdit room={r} h={h} onSaved={load} />
             {r.feedback.comments.length > 0 && (
               <ul className="comments">
                 {r.feedback.comments.map((c, i) => (
@@ -134,6 +140,29 @@ export function Admin() {
         ))}
         <p className="muted small">Qizil — e’tibor talab qiladigan ko‘rsatkich: yomon ulanish &gt;10%, ovoz yo‘qolishi yoki uzilishi &gt;3%, kechikish &gt;250 ms.</p>
       </div>
+    </div>
+  );
+}
+
+function FallbackEdit({ room, h, onSaved }: { room: RoomInfo; h: Record<string, string>; onSaved: () => void }) {
+  const [v, setV] = useState(room.fallbackUrl || "");
+  const [msg, setMsg] = useState("");
+  const save = async () => {
+    try {
+      await api(`/api/admin/rooms/${room.id}`, { fallbackUrl: v }, h);
+      setMsg("✓ Saqlandi");
+      onSaved();
+    } catch (e: any) {
+      setMsg(e.message);
+    }
+    setTimeout(() => setMsg(""), 2500);
+  };
+  return (
+    <div className="row fallback-row">
+      <span className="muted small nowrap">Zaxira Zoom:</span>
+      <input className="input grow" placeholder="https://…zoom.us/j/…" value={v} onChange={(e) => setV(e.target.value)} />
+      <button className="btn small" onClick={save}>Saqlash</button>
+      {msg && <span className="small">{msg}</span>}
     </div>
   );
 }

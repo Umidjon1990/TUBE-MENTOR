@@ -20,11 +20,17 @@ test("frames: even spread plus camera events, no two closer than 1.5 s", () => {
   assert.deepEqual(frameTimes(0.5), []);
 });
 
-test("rubric: content 60 / grammar 25 / pauses 15; second check only when needed", async () => {
+test("rubric: content 50 / grammar 20 / harakat 15 / pauses 15; second check only when needed", async () => {
   process.env.DATABASE_URL ||= "postgres://x:y@127.0.0.1:1/none";
-  const { rubricPercent, needsSecondCheck } = await import("../server/classroom-tasks");
-  assert.equal(rubricPercent({ content: 90, grammar: 80 }, 100), 89);
-  assert.equal(rubricPercent({ content: 90, grammar: 80 }, null), Math.round((0.6 * 90 + 0.25 * 80) / 0.85));
+  const { rubricPercent, needsSecondCheck, harakatScore } = await import("../server/classroom-tasks");
+  // Mazmun 50, grammatika 20, harakatlar 15, pauzalar 15; o'lchanmagan qism chiqarib, qolganlari o'z ulushida.
+  assert.equal(rubricPercent({ content: 90, grammar: 80 }, 100, 90), Math.round(0.5 * 90 + 0.2 * 80 + 0.15 * 90 + 0.15 * 100));
+  assert.equal(rubricPercent({ content: 90, grammar: 80 }, 100), Math.round((0.5 * 90 + 0.2 * 80 + 0.15 * 100) / 0.85));
+  assert.equal(rubricPercent({ content: 90, grammar: 80 }, null, null), Math.round((0.5 * 90 + 0.2 * 80) / 0.7));
+  assert.equal(harakatScore(0, 30), 100);
+  assert.equal(harakatScore(1, 30), 95);
+  assert.equal(harakatScore(5, 30), 75);
+  assert.equal(harakatScore(3, 0), 10, "deyarli hech narsa aytilmagan bo'lsa ham 5 so'z deb olinadi");
   const v = (c: number, confidence: "high" | "low" = "high") => ({ percent: c, parts: { content: c, grammar: 80 }, confidence, missing: [], wrong: [], extra: [], note: "" });
   assert.equal(needsSecondCheck(v(90), 90, 70), false, "aniq ish — bir marta");
   assert.equal(needsSecondCheck(v(72), 73, 70), true, "o'tish chegarasida");

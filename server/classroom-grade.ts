@@ -58,22 +58,22 @@ export function parseSilences(stderr: string, duration: number): Silence[] {
   return out;
 }
 
-/** Yozuvdan (video yoki audio) toza 16 kHz mono FLAC va jimliklar ro'yxati. Bo'lmasa — null (asl yozuv ishlatiladi). */
+/** Yozuvdan (video yoki audio) toza 16 kHz mono WAV va jimliklar ro'yxati. WAV — matnga o'girish ham, harakatlarni tinglash ham qabul qiladi. Bo'lmasa — null. */
 export async function prepareAudio(input: Buffer, mime: string | null | undefined): Promise<PreparedAudio | null> {
   if (!input?.length) return null;
   const dir = await mkdtemp(join(tmpdir(), "grade-"));
   try {
     const src = join(dir, "in." + extOf(mime));
-    const out = join(dir, "clean.flac");
+    const out = join(dir, "clean.wav");
     await writeFile(src, input);
     for (const af of FILTERS) {
-      const { code, stderr } = await ffmpeg(["-hide_banner", "-y", "-i", src, "-vn", "-ac", "1", "-ar", "16000", "-af", af, "-c:a", "flac", out]);
+      const { code, stderr } = await ffmpeg(["-hide_banner", "-y", "-i", src, "-vn", "-ac", "1", "-ar", "16000", "-af", af, "-c:a", "pcm_s16le", out]);
       if (code === -1) return null; // ffmpeg yo'q
       if (code !== 0) continue;
       const data = await readFile(out).catch(() => null);
       if (!data || data.length < 2000) return null;
       const duration = parseDuration(stderr);
-      return { data, mime: "audio/flac", duration, silences: parseSilences(stderr, duration) };
+      return { data, mime: "audio/wav", duration, silences: parseSilences(stderr, duration) };
     }
     return null;
   } catch {

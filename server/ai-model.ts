@@ -19,6 +19,8 @@ export const outputBudget = (max: number) => Math.min(MAX_OUTPUT, Math.max(1, Nu
 
 /** Rewrites a Chat Completions body so GPT-6.2 Sol accepts it. */
 export function adaptChatBody<T extends Record<string, any>>(body: T): T {
+  // Ovozni tinglaydigan model (harakatlar tekshiruvi) — o'zgartirilmaydi.
+  if (/^gpt-audio/.test(String(body.model || ""))) return body;
   const b: Record<string, any> = { ...body, model: textModel(body.model) };
   // Sol rejects sampling controls.
   for (const k of ["temperature", "top_p", "logprobs", "top_logprobs"]) delete b[k];
@@ -100,6 +102,15 @@ export function aiSelfTest(client: OpenAI | null, tag = "sinfxona-ai"): void {
       wav.write("RIFF", 0); wav.writeUInt32LE(36 + 32000, 4); wav.write("WAVEfmt ", 8); wav.writeUInt32LE(16, 16); wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22);
       wav.writeUInt32LE(16000, 24); wav.writeUInt32LE(32000, 28); wav.writeUInt16LE(2, 32); wav.writeUInt16LE(16, 34); wav.write("data", 36); wav.writeUInt32LE(32000, 40);
       const { toFile } = await import("openai");
+      // Harakatlarni tinglab tekshiradigan model.
+      const hm = process.env.CLASS_HARAKAT_MODEL || "gpt-audio-1.5";
+      await client.chat.completions
+        .create(
+          { model: hm, modalities: ["text"], messages: [{ role: "user", content: [{ type: "text", text: "Reply with OK." }, { type: "input_audio", input_audio: { data: wav.toString("base64"), format: "wav" } }] }] } as any,
+          { timeout: 60_000, maxRetries: 0 },
+        )
+        .then(() => console.log(`[${tag}] ${hm} harakat tekshiruvi: ishlayapti`))
+        .catch((e: any) => console.error(`[${tag}] ${hm} harakat tekshiruvi xato: ${e?.status || ""} ${String(e?.message || e).slice(0, 200)}`));
       try {
         await client.audio.transcriptions.create({ file: await toFile(wav, "s.wav", { type: "audio/wav" }), model: stt, language: "ar", response_format: "verbose_json", timestamp_granularities: ["word"] } as any, { timeout: 60_000, maxRetries: 0 });
         console.log(`[${tag}] ${stt} transkripsiya: ishlayapti (so'z vaqtlari bilan)`);

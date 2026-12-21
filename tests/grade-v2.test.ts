@@ -53,4 +53,18 @@ test("harakat: only same-letter words with different vowels count", async () => 
     { heard: "كِتَابٌ", correct: "كِتَابٍ" }, // tanvin turi — HARAKAT XATOSI
   ]);
   assert.deepEqual(kept.map((e) => e.correct), ["الأَزْرَقَ", "كِتَابٍ"]);
+  const original = "أَحِبُّ الجَوَّ البَارِدَ فِي الشِّتَاءِ. الجَوُّ نَقِيٌّ، وَأُحِبُّ مُشَاهَدَةَ التِّلْفَازِ فِي البَيْتِ";
+  const real = harakatOnly(
+    [
+      { heard: "البَارِد", correct: "البَارِدَ" }, // gap o'rtasida oxirgi unli tushgan — XATO
+      { heard: "نَقِي", correct: "نَقِيٌّ" }, // vergul oldida (vaqf) — to'g'ri
+      { heard: "الشِّتَاء", correct: "الشِّتَاءِ" }, // nuqta oldida (vaqf) — to'g'ri
+      { heard: "مُشَاهِدَةَ", correct: "مُشَاهَدَةَ" }, // ichki unli boshqa — XATO
+      { heard: "التِلفازِ", correct: "التِّلْفَازِ" }, // model ba'zi belgilarni yozmagan — shadda yo'q, lekin kasra bor: XATO (shadda)
+      { heard: "البَيْت", correct: "البَيْتِ" }, // matn oxiri — vaqf, to'g'ri
+    ],
+    original,
+  );
+  assert.deepEqual(real.map((e) => e.correct), ["البَارِدَ", "مُشَاهَدَةَ", "التِّلْفَازِ"]);
+  assert.deepEqual(harakatOnly([{ heard: "مَطَرْ", correct: "مَطَرٌ" }], null), [], "erkin nutqda vaqf xato emas");
 });

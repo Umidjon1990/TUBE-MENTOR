@@ -1,7 +1,7 @@
 // Har bir ishtirokchining ulanish sifatini o'lchaydi — "Zoom'dan past emas"ni raqam bilan tekshirish uchun.
 import { ConnectionQuality, Room, RoomEvent, Track } from "livekit-client";
 
-type Acc = { lost: number; received: number; concealed: number; samples: number; freezes: number; freezeSec: number; jitterSum: number; jitterN: number };
+type Acc = { lost: number; received: number; concealed: number; silent: number; samples: number; freezes: number; freezeSec: number; jitterSum: number; jitterN: number };
 
 export class QualityMeter {
   private started = Date.now();
@@ -43,6 +43,7 @@ export class QualityMeter {
             lost: Math.max(0, s.packetsLost || 0),
             received: s.packetsReceived || 0,
             concealed: s.concealedSamples || 0,
+            silent: s.silentConcealedSamples || 0,
             samples: s.totalSamplesReceived || 0,
             freezes: s.freezeCount || 0,
             freezeSec: s.totalFreezesDuration || 0,
@@ -64,7 +65,8 @@ export class QualityMeter {
       if (k.startsWith(Track.Kind.Audio)) {
         aLost += a.lost;
         aRecv += a.received;
-        conc += a.concealed;
+        // Jimlik paytidagi (DTX) to'ldirish uzilish emas — faqat eshitiladigan uzilishni sanaymiz.
+        conc += Math.max(0, a.concealed - a.silent);
         samp += a.samples;
         jit += a.jitterSum;
         jitN += a.jitterN;

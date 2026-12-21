@@ -62,7 +62,8 @@ export function RoomPage({ roomId, linkKey }: { roomId: string; linkKey: string 
           videoSimulcastLayers: teacher ? [VideoPresets.h180, VideoPresets.h360] : [VideoPresets.h180],
           // PDF va slaydlar uchun: yuqori aniqlik, kam kadr — matn tiniq chiqadi.
           screenShareEncoding: { maxBitrate: 2_500_000, maxFramerate: 15 },
-          screenShareSimulcastLayers: [ScreenSharePresets.h720fps5],
+          // Ikkinchi qatlam ham 15 kadr/s: aks holda ekrani kichik o'quvchilar 5 kadr/s (qotgandek) ko'rardi.
+          screenShareSimulcastLayers: [ScreenSharePresets.h720fps15],
           audioPreset: AudioPresets.speech,
           dtx: true,
           red: true,
@@ -488,7 +489,9 @@ function Classroom({ room, me, roomId, linkKey, onLeave }: { room: Room; me: Joi
         </div>
       </main>
 
-      {state === ConnectionState.Reconnecting && <div className="overlay">Internet uzildi. Qayta ulanmoqda…</div>}
+      {(state === ConnectionState.Reconnecting || state === ConnectionState.SignalReconnecting || lp.connectionQuality === ConnectionQuality.Lost) && (
+        <div className="overlay">Internet uzildi. Qayta ulanmoqda…</div>
+      )}
       {!room.canPlaybackAudio && (
         <button className="overlay btn primary big" onClick={() => room.startAudio()}>🔊 Ovozni yoqish uchun bosing</button>
       )}

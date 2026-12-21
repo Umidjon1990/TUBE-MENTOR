@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useReducer, useRef, useState } from "react";
+import { Component, type ReactNode, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import {
   AudioPresets,
   ConnectionQuality,
@@ -14,6 +14,7 @@ import {
   VideoPresets,
 } from "livekit-client";
 import { api } from "./api";
+import { reportError } from "./report";
 import { QualityMeter } from "./quality";
 import { LessonRecorder, deleteSaved, downloadSaved, listSaved, mb, recorderSupport } from "./recorder";
 
@@ -510,6 +511,7 @@ function Classroom({ room, me, roomId, linkKey, onLeave }: { room: Room; me: Joi
       </div>
 
       {panel && (
+        <PanelGuard onClose={() => setPanel("")}>
         <aside className="panel">
           <div className="row between panel-head">
             <b>{panel === "chat" ? "Chat" : panel === "people" ? `Ishtirokchilar (${people.length})` : "O‘qituvchi boshqaruvi"}</b>
@@ -565,6 +567,7 @@ function Classroom({ room, me, roomId, linkKey, onLeave }: { room: Room; me: Joi
             </div>
           )}
         </aside>
+        </PanelGuard>
       )}
 
       <footer className="controls">
@@ -629,7 +632,10 @@ function VideoView({ track, fit, mirror }: { track: Track; fit: "cover" | "conta
 function ChatPanel({ chat, onSend }: { chat: Chat[]; onSend: (t: string) => void }) {
   const [text, setText] = useState("");
   const end = useRef<HTMLDivElement>(null);
-  useEffect(() => end.current?.scrollIntoView({ block: "end" }), [chat.length]);
+  useEffect(() => {
+    // Diqqat: qavslar shart — yangi Chrome'da scrollIntoView Promise qaytaradi, React uni "tozalash funksiyasi" deb chaqirib yiqilardi.
+    end.current?.scrollIntoView({ block: "end" });
+  }, [chat.length]);
   const go = () => {
     const t = text.trim();
     if (!t) return;
@@ -695,4 +701,24 @@ function Rating({ note, onSend }: { note: string; onSend: (score: number, commen
       </div>
     </div>
   );
+}
+
+/** Panel (chat, ishtirokchilar, boshqaruv) ichidagi xato darsni yopib yubormasin. */
+class PanelGuard extends Component<{ children: ReactNode; onClose: () => void }, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  componentDidCatch(error: unknown) {
+    reportError(error, "panel");
+  }
+  render() {
+    if (!this.state.failed) return this.props.children;
+    return (
+      <aside className="panel">
+        <p className="error">Bu bo‘limda xatolik yuz berdi. Dars davom etyapti.</p>
+        <button className="btn wide" onClick={() => { this.setState({ failed: false }); this.props.onClose(); }}>Yopish</button>
+      </aside>
+    );
+  }
 }

@@ -267,6 +267,17 @@ app.post("/api/quality", wrap(async (req) => {
   return { ok: true };
 }));
 
+/** Brauzer xatolari — Railway jurnaliga yoziladi. */
+app.post("/api/client-error", (req, res) => {
+  try {
+    const b = typeof req.body === "string" ? JSON.parse(req.body || "{}") : req.body || {};
+    console.error("[client-error]", JSON.stringify({ where: str(b.where, 40), message: str(b.message, 500), url: str(b.url, 200), ua: str(b.ua, 200), stack: str(b.stack, 1500) }));
+  } catch {
+    /* noto'g'ri so'rov */
+  }
+  res.status(204).end();
+});
+
 /* ---------- Statik fayllar ---------- */
 const dist = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../dist");
 app.use(express.static(dist, { index: false, maxAge: "1h" }));

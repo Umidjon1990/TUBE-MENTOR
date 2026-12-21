@@ -2,6 +2,9 @@ import { createRoot } from "react-dom/client";
 import { Admin } from "./Admin";
 import { RoomPage } from "./RoomPage";
 import "./styles.css";
+import { installErrorReporting } from "./report";
+
+installErrorReporting();
 
 function App() {
   const path = location.pathname;

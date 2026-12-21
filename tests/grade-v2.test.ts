@@ -38,3 +38,19 @@ test("rubric: content 50 / grammar 20 / harakat 15 / pauses 15; second check onl
   assert.equal(needsSecondCheck(v(99, "low"), 99, 80), false, "ishonch past, lekin chegaradan uzoq");
   assert.equal(needsSecondCheck({ percent: 80, missing: [], wrong: [], extra: [], note: "" }, 72, 70), false, "eski hakam — tekshiruvsiz");
 });
+
+test("harakat: only same-letter words with different vowels count", async () => {
+  process.env.DATABASE_URL ||= "postgres://x:y@127.0.0.1:1/none";
+  const { harakatOnly } = await import("../server/classroom-tasks");
+  const kept = harakatOnly([
+    { heard: "ألبسُ قميصَنْ", correct: "ألبسُ قميصًا" }, // ibora + tanvin «-an» — to'g'ri talaffuz
+    { heard: "البسيطَتَ", correct: "البَسِيطَةَ" }, // ta marbuta «t» — to'g'ri
+    { heard: "مناسب", correct: "يُناسِبُ" }, // boshqa so'z — harakat emas
+    { heard: "مُرِيحَةٌ", correct: "مُرِيحَةٌ" }, // aynan bir xil
+    { heard: "الرَّابِيعُ", correct: "الرَّبِيعُ" }, // cho'ziq unli — harakat emas
+    { heard: "لِأَنَّهُم", correct: "لِأَنَّهَا" }, // olmosh — grammatika
+    { heard: "الأَزْرَقِ", correct: "الأَزْرَقَ" }, // kelishik qo'shimchasi — HARAKAT XATOSI
+    { heard: "كِتَابٌ", correct: "كِتَابٍ" }, // tanvin turi — HARAKAT XATOSI
+  ]);
+  assert.deepEqual(kept.map((e) => e.correct), ["الأَزْرَقَ", "كِتَابٍ"]);
+});

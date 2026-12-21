@@ -348,6 +348,67 @@ export function harakatScore(errors: number, saidWords: number) {
   return Math.max(0, Math.min(100, Math.round(100 - (150 * errors) / Math.max(saidWords, 5))));
 }
 
+/* ---------------- O'quvchiga maslahat (ustoz nomidan, ikkinchi shaxsda) ---------------- */
+type FeedbackInput = {
+  mode: "recite" | "speak";
+  task: string;
+  content: number | null;
+  grammar: number | null;
+  missing: string[];
+  grammarErrors: { said: string; expected: string }[];
+  harakatErrors: { heard: string; correct: string }[];
+  longPauses: number;
+  repeats: number;
+};
+type FeedbackWriter = (f: FeedbackInput) => Promise<string>;
+const FEEDBACK_SCHEMA = {
+  type: "json_schema",
+  json_schema: { name: "feedback", strict: true, schema: { type: "object", additionalProperties: false, required: ["tips"], properties: { tips: { type: "string" } } } },
+} as const;
+const realFeedbackWriter: FeedbackWriter = async (f) => {
+  const r: any = await ai().chat.completions.create(
+    {
+      model: textModel(process.env.CLASS_JUDGE_MODEL),
+      reasoning_effort: "medium",
+      response_format: FEEDBACK_SCHEMA as any,
+      messages: [
+        {
+          role: "system",
+          content:
+            "You are a warm Arabic teacher writing a quick personal note to your student about one oral task. The note is sent in the teacher's name. " +
+            "Write in Uzbek, Latin script (use o‘, g‘ and ’), addressing the student directly and politely with «siz»: aytdingiz, qiling, takrorlab oling, e’tibor bering. Never write about the student in the third person. " +
+            "Sound like a real person: simple everyday words, short sentences, no jargon — never mention AI, transcript, percent, points, score, rubric, analysis. " +
+            "Do NOT start with a greeting or generic praise words (barakalla, zo‘r, ajoyib, yaxshi) — general praise is added separately. Do NOT mention the camera or eyes. " +
+            "You may open with one short SPECIFIC observation of what the student did well, then give the 1–2 most important things to improve with a concrete action. " +
+            "Use at most two short Arabic examples, copied exactly, inside «». Maximum two sentences and about 230 characters. " +
+            "If there is nothing meaningful to improve, return an empty string.",
+        },
+        {
+          role: "user",
+          content: JSON.stringify({
+            task_type: f.mode === "speak" ? "free speaking on a topic using target phrases" : "saying a memorized answer",
+            task: f.task.slice(0, 600),
+            meaning_conveyed_0_100: f.content,
+            grammar_0_100: f.grammar,
+            missing_phrases: f.missing.slice(0, 6),
+            grammar_errors: f.grammarErrors.slice(0, 5),
+            vowel_errors_heard_vs_correct: f.harakatErrors.slice(0, 5),
+            long_pauses: f.longPauses,
+            restarts: f.repeats,
+          }),
+        },
+      ],
+    },
+    { timeout: 90_000 },
+  );
+  const tips = String(JSON.parse(r?.choices?.[0]?.message?.content || "{}").tips || "").replace(/\s+/g, " ").trim();
+  return tips.slice(0, 400);
+};
+let feedbackWriter: FeedbackWriter | null = realFeedbackWriter;
+export function setFeedbackWriter(fn: FeedbackWriter | null | undefined) {
+  feedbackWriter = fn === undefined ? realFeedbackWriter : fn;
+}
+
 /* ---------------- Video: o'qib berish / ko'z olib qochish ---------------- */
 export type Integrity = {
   suspicious: boolean;
@@ -713,12 +774,28 @@ export async function gradeSubmission(id: string, inline?: { audio: Buffer; audi
     const strict = !!s.camera_strict;
     const warnings = strict ? proctorVerdict(s.proctor).warnings : 0;
     const final = accuracy === null ? null : autoPercent(accuracy, null, warnings);
+    // O'quvchiga boradigan maslahat (ustoz tasdiqlaganda maqtov bilan birga yuboriladi).
+    const feedback =
+      verdictAi?.parts && feedbackWriter
+        ? await feedbackWriter({
+            mode: speak ? "speak" : "recite",
+            task: speak ? topic : s.text_ar,
+            content: verdictAi.parts.content,
+            grammar: verdictAi.parts.grammar,
+            missing: verdictAi.missing || [],
+            grammarErrors: verdictAi.wrong || [],
+            harakatErrors: hv?.errors || [],
+            longPauses: pausesInfo?.long || 0,
+            repeats: verdictAi.repeats || 0,
+          }).catch((e) => (console.warn("[grade] izoh:", String(e?.message || e).slice(0, 160)), ""))
+        : "";
     const integrity = await integrityP;
     const suspicious = !!integrity?.suspicious && integrity.confidence !== "low";
     const flagged = unheard || disagree || suspicious || (final !== null && final < s.pass_percent) || events.length >= 3;
     const judgeJson = {
       ...(verdictAi || { percent: null, missing: [], wrong: [], extra: [], note: "" }),
-      v: 5,
+      v: 6,
+      feedback,
       fluency,
       harakat,
       harakatErrors: hv ? hv.errors.slice(0, 15) : [],
@@ -758,7 +835,7 @@ export function startGradeBackfill(delayMs = 45_000) {
       const rows = (
         await pool.query(
           `SELECT id FROM cls_submissions WHERE status='submitted' AND (audio_key IS NOT NULL OR (video_key IS NOT NULL AND video_deleted_at IS NULL))
-              AND (ai_state IN ('pending','processing') OR ai_judge IS NULL OR COALESCE(ai_judge->>'v','1') <> '5')
+              AND (ai_state IN ('pending','processing') OR ai_judge IS NULL OR COALESCE(ai_judge->>'v','1') <> '6')
             ORDER BY created_at DESC LIMIT 1000`,
         )
       ).rows;

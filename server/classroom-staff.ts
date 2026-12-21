@@ -8,6 +8,7 @@ import { requireAdmin } from "./auth";
 import { ClassError, groupRole, needGroup, notifyGroup, notifyUsers, requireStaff, route, staffRole, uuid } from "./classroom";
 import { addTaskNotice } from "./classroom-notices";
 
+import { assignFeedback, composeComment, recentPhrases } from "./classroom-feedback";
 const fail = (status: number, message: string): never => {
   throw new ClassError(status, message);
 };
@@ -568,9 +569,12 @@ export function registerClassStaff(app: Express) {
         [ids],
       )
     ).rows[0];
+    // O'quvchiga ustoz nomidan boradigan izoh: ballga mos maqtov (takrorlanmaydi), AI maslahati, kamera eslatmasi.
+    const fb = status === "submitted" ? assignFeedback(rows, await recentPhrases([...new Set(rows.map((r: any) => r.user_id))])) : new Map();
     return {
       items: rows.map((r: any) => ({
         ...r,
+        auto_feedback: fb.get(r.id) || null,
         warnings: Array.isArray(r.proctor?.events) ? r.proctor.events.length : 0,
         // Taklif: avtomatik baho (bo'lmasa — o'tish balli), o'qituvchi o'zgartirishi mumkin.
         suggested: r.score ?? r.suggested_score ?? (r.ai_percent === null ? null : Math.round((r.max_score * r.ai_percent) / 100)),
@@ -629,7 +633,7 @@ export function registerClassStaff(app: Express) {
 
   app.post(P + "/staff/submissions/approve", requireStaff, route(async (req) => {
     const b = z.object({
-      items: z.array(z.object({ id: uuid, score: z.number().int().min(0).max(100).optional(), comment: z.string().trim().max(1000).optional(), shareEvidence: z.boolean().optional() })).min(1).max(200),
+      items: z.array(z.object({ id: uuid, score: z.number().int().min(0).max(100).optional(), comment: z.string().trim().max(1000).optional(), shareEvidence: z.boolean().optional(), autoComment: z.boolean().optional() })).min(1).max(200),
     }).parse(req.body);
     return approveSubmissions(userOf(req), b.items);
   }));
@@ -684,10 +688,10 @@ export async function moveMember(fromId: string, toId: string, sid: string) {
 }
 
 /** Og'zaki vazifalarni tasdiqlash (sayt va Telegram bot). O'qituvchi yoki admin; yordamchi emas. */
-export async function approveSubmissions(me: string, items: { id: string; score?: number; comment?: string; shareEvidence?: boolean }[]) {
+export async function approveSubmissions(me: string, items: { id: string; score?: number; comment?: string; shareEvidence?: boolean; autoComment?: boolean }[]) {
   const rows = (
     await pool.query(
-      `SELECT s.id, s.group_id, s.user_id, s.status, s.suggested_score, s.ai_percent, t.max_score, t.title
+      `SELECT s.id, s.group_id, s.user_id, s.status, s.suggested_score, s.ai_percent, s.ai_judge, s.proctor, t.max_score, t.title
          FROM cls_submissions s JOIN cls_tasks t ON t.id=s.task_id WHERE s.id = ANY($1::uuid[])`,
       [items.map((x) => x.id)],
     )
@@ -700,6 +704,9 @@ export async function approveSubmissions(me: string, items: { id: string; score?
   let approved = 0;
   const skipped: string[] = [];
   const who = (await pool.query("SELECT full_name FROM users WHERE id=$1", [me])).rows[0]?.full_name || "";
+  // Izohsiz tasdiqlash (masalan, Telegram botdan) — izoh serverda tuziladi: shu ro'yxat ichida ham takrorlanmaydi.
+  const autoRows = rows.filter((r: any) => items.some((it) => it.id === r.id && it.autoComment && it.comment === undefined));
+  const autoFb = autoRows.length ? assignFeedback(autoRows, await recentPhrases([...new Set(autoRows.map((r: any) => r.user_id))])) : new Map();
   for (const it of items) {
     const r = rows.find((x: any) => x.id === it.id);
     if (!r || !okGroups.has(r.group_id) || !["submitted", "graded"].includes(r.status)) {
@@ -707,6 +714,8 @@ export async function approveSubmissions(me: string, items: { id: string; score?
       continue;
     }
     const score = Math.min(r.max_score, it.score ?? r.suggested_score ?? (r.ai_percent === null ? r.max_score : Math.round((r.max_score * r.ai_percent) / 100)));
+    const fb = autoFb.get(r.id);
+    if (fb) it.comment = composeComment(fb, score, r.max_score) || undefined;
     await pool.query(
       "UPDATE cls_submissions SET status='graded', score=$2, final_percent=$3, comment=COALESCE($4, comment), auto=false, flagged=false, approved_by=$5, graded_at=now() WHERE id=$1",
       [r.id, score, Math.round((score * 100) / Math.max(1, r.max_score)), it.comment ?? null, me],

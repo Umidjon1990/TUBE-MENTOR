@@ -165,6 +165,22 @@ else
   red "SSL hali tayyor emas. 80 va 443-portlar ochiqligini tekshiring. Jurnal: cd $DIR && docker compose logs caddy"
 fi
 
+# Kalitlar faylda ham saqlanadi va serverga kirganda eslatma chiqadi.
+cat > /root/LIVEKIT-KALITLAR.txt <<EOF
+Railway (zamonaviy-meet-beta) uchun:
+LIVEKIT_URL=wss://$MEET
+LIVEKIT_API_KEY=$API_KEY
+LIVEKIT_API_SECRET=$API_SECRET
+EOF
+chmod 600 /root/LIVEKIT-KALITLAR.txt
+cat > /etc/update-motd.d/99-zamonaviy-meet <<'MOTD'
+#!/bin/sh
+echo
+echo "=== Zamonaviy Meet o'rnatildi. Kalitlarni ko'rish: cat /root/LIVEKIT-KALITLAR.txt ==="
+echo
+MOTD
+chmod +x /etc/update-motd.d/99-zamonaviy-meet
+
 cat <<EOF
 
 ================  TAYYOR  ================

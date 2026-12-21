@@ -236,6 +236,8 @@ function Classroom({ room, me, roomId, linkKey, onLeave }: { room: Room; me: Joi
             .setMicrophoneEnabled(true)
             .then(() => toast(msg.type === "unmute-all" ? "Savol-javob: mikrofoningiz yoqildi" : "O‘qituvchi sizga so‘z berdi — mikrofon yoqildi"))
             .catch(() => toast("Mikrofonga ruxsat bering (brauzer sozlamasida)"));
+          // Qo'l tushirilganini boshqalarga ham yuboramiz (aks holda ularda ✋ qolib ketardi).
+          if (myHandRef.current) send("hand", { up: false });
           setMyHand(false);
         }
         return;
@@ -433,6 +435,23 @@ function Classroom({ room, me, roomId, linkKey, onLeave }: { room: Room; me: Joi
     onLeave();
   };
 
+  /* ---------- To'liq ekran (telefonda PDF o'qish uchun) ---------- */
+  const screenRef = useRef<HTMLDivElement>(null);
+  const fullscreen = async () => {
+    const el = screenRef.current as any;
+    if (!el) return;
+    try {
+      if (document.fullscreenElement) await document.exitFullscreen();
+      else {
+        await (el.requestFullscreen?.() || el.webkitRequestFullscreen?.());
+        // Android'da gorizontal holatga o'tkazamiz; iPhone qo'llamasa — jim o'tadi.
+        await (window.screen.orientation as any)?.lock?.("landscape").catch(() => undefined);
+      }
+    } catch {
+      /* brauzer ruxsat bermadi */
+    }
+  };
+
   /* ---------- Ko'rinish ---------- */
   const people: Participant[] = [lp, ...room.remoteParticipants.values()];
   const teacherP = people.find((p) => roleOf(p) === "teacher");
@@ -476,9 +495,10 @@ function Classroom({ room, me, roomId, linkKey, onLeave }: { room: Room; me: Joi
 
       <main className={"stage" + (screenShown ? " with-screen" : "")}>
         {screenShown && (
-          <div className="screen">
+          <div className="screen" ref={screenRef} onDoubleClick={fullscreen}>
             <VideoView track={screenShown} fit="contain" />
             <span className="tag">{teacherP?.name} ekrani</span>
+            <button className="fs-btn" onClick={fullscreen} aria-label="To‘liq ekran">⛶ To‘liq ekran</button>
           </div>
         )}
         <div className={screenShown ? "strip" : "grid n" + Math.min(tiles.length, 12)}>

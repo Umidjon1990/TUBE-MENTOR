@@ -79,7 +79,9 @@ export function RoomPage({ roomId, linkKey }: { roomId: string; linkKey: string 
       setRoom(r);
       setPhase("in");
     } catch (e: any) {
-      setErr(e?.message?.includes("Xato") || e?.message?.includes("Havola") || e?.message?.includes("LiveKit") ? e.message : "Ulanib bo‘lmadi. Internetni tekshirib, qayta urinib ko‘ring");
+      // Server javobi (masalan "Xona topilmadi") bo'lsa — o'shani, aks holda tarmoq xatosi.
+      setErr(e?.fromServer ? e.message : "Ulanib bo‘lmadi. Internetni tekshirib, qayta urinib ko‘ring");
+      reportError(e, "join");
       setPhase("prejoin");
     }
   };

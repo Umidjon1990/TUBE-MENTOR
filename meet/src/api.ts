@@ -5,6 +5,6 @@ export async function api<T = any>(path: string, body?: unknown, headers: Record
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data?.message || `Xato (${res.status})`);
+  if (!res.ok) throw Object.assign(new Error(data?.message || `Xato (${res.status})`), { fromServer: true });
   return data as T;
 }

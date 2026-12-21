@@ -35,10 +35,12 @@ export function registerClassNotices(app: Express) {
     const rows = (
       await pool.query(
         `SELECT n.id, n.kind, n.created_at, t.id AS task_id, t.title, t.max_score, l.id AS lesson_id, l.title AS lesson_title,
-                s.id AS submission_id, s.score, s.final_percent, s.comment, s.status, s.integrity, s.integrity_shared, s.video_deleted_at
+                s.id AS submission_id, s.score, s.final_percent, s.comment, s.status, s.integrity, s.integrity_shared, s.video_deleted_at,
+                s.approved_by, a.full_name AS approver_name
            FROM cls_student_notices n
            JOIN cls_submissions s ON s.id=n.submission_id
            JOIN cls_tasks t ON t.id=n.task_id JOIN cls_lessons l ON l.id=t.lesson_id
+           LEFT JOIN users a ON a.id=s.approved_by
           WHERE n.user_id=$1 AND n.group_id=$2
           ORDER BY n.created_at DESC LIMIT 20`,
         [me, id],
@@ -63,6 +65,8 @@ export function registerClassNotices(app: Express) {
           maxScore: r.max_score,
           percent: r.final_percent,
           comment: r.comment || "",
+          // Izoh kimning nomidan: tasdiqlagan ustoz.
+          teacher: r.approved_by ? { id: r.approved_by, name: r.approver_name || "Ustoz" } : null,
           // O'qituvchi ko'rsatishga ruxsat bergan video tekshiruvi dalillari (skrinshotlar).
           evidence:
             r.integrity_shared && r.integrity?.suspicious && !r.video_deleted_at

@@ -540,7 +540,7 @@ export async function handleStaffUpdate(update: Update, telegramId: string, chat
           await say(chatId, `✅ ${r.name} «${r.groupName}» guruhiga qabul qilindi.`, { reply_markup: await menuMarkup(st) });
         } else {
           const { approveSubmissions } = await import("./classroom-staff");
-          const r = await approveSubmissions(st.id, [{ id: ref }]);
+          const r = await approveSubmissions(st.id, [{ id: ref, autoComment: true }]);
           if (!r.approved) await say(chatId, "⚠️ Bu vazifa allaqachon ko‘rib chiqilgan yoki sizga tegishli emas.");
         }
         return true;
@@ -588,7 +588,7 @@ export async function handleStaffUpdate(update: Update, telegramId: string, chat
           return true;
         }
         const { approveSubmissions } = await import("./classroom-staff");
-        const r = await approveSubmissions(st.id, [{ id: p.ref, score }]);
+        const r = await approveSubmissions(st.id, [{ id: p.ref, score, autoComment: true }]);
         if (!r.approved) await say(chatId, "⚠️ Bu vazifa allaqachon ko‘rib chiqilgan.");
       } else if (p.kind === "or-rt") {
         if (text.length < 3) {

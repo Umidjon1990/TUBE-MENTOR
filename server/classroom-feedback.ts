@@ -92,9 +92,9 @@ export const CAMERA: string[] = [
 /** Kamera jumlasini tanib olish uchun uning eng uzun o'zgarmas bo'lagi. */
 const cameraKey = (c: string) => c.split("{t}").map((x) => x.trim()).sort((a, b) => b.length - a.length)[0];
 const mmss = (t: number) => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, "0")}`;
-/** Kamera eslatmasi uchun paytlar: kamida 2 ta hodisa bo'lsa, 4 tagacha. */
+/** Kamera eslatmasi uchun paytlar: kamida 2 ta hodisa bo'lsa, 4 tagacha. Yozuvning birinchi 2 soniyasi (tayyorlanish) hisobga olinmaydi. */
 export function cameraTimes(proctor: any): string | null {
-  const ev = Array.isArray(proctor?.events) ? proctor.events.filter((e: any) => Number.isFinite(Number(e?.t))) : [];
+  const ev = Array.isArray(proctor?.events) ? proctor.events.filter((e: any) => Number.isFinite(Number(e?.t)) && Number(e.t) >= 2) : [];
   if (ev.length < 2) return null;
   return ev.slice(0, 4).map((e: any) => mmss(Number(e.t))).join(", ");
 }

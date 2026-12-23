@@ -20,6 +20,8 @@ export const PREFS = z.object({
   font: z.enum(["normal", "large", "xl"]).default("normal"),
   arabic: z.enum(["normal", "large", "xl"]).default("normal"),
   contrast: z.boolean().default(false),
+  /** Qishki fon (1-dekabr – 1-mart): kun vaqtiga mos manzara va qor. Standart — yoqilgan. */
+  winter: z.boolean().default(true),
 });
 
 /** Rasmlar xaritasi: userId → versiya (rasm manzilidagi ?v=, yangilansa kesh yangilanadi). */

@@ -75,7 +75,9 @@ export async function attachPlatformIdentity(req: Request, res: Response, next: 
       const allowed = !!admin && admin.isActive && (admin.role === 'admin' || (!!vg && (await viewerTeaches(admin.id, vg))));
       if (!allowed) return res.status(401).json({ message: 'Ko‘rish rejimi tugagan. O‘z hisobingizga qayting' });
       const path = req.originalUrl.split('?')[0];
-      if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method) && path !== '/api/platform/auth/logout')
+      // Yagona istisno: video darsdagi «Savol berish» — ustoz ko'rsatish uchun sinaydi; javob saqlanmaydi, o'quvchi limiti kamaymaydi.
+      const demoAsk = req.method === 'POST' && /^\/api\/platform\/class\/groups\/[0-9a-f-]{36}\/lessons\/[0-9a-f-]{36}\/video\/ask$/.test(path);
+      if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method) && path !== '/api/platform/auth/logout' && !demoAsk)
         return res.status(403).json({ message: 'Ko‘rish rejimi: bu yerda faqat kuzatish mumkin, hech narsa yuborilmaydi va o‘zgartirilmaydi', viewOnly: true });
       // O'qituvchi faqat o'z guruhidagi sinfxonani ko'radi.
       const other = /^\/api\/platform\/class\/groups\/([0-9a-f-]{36})/.exec(path);

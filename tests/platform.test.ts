@@ -3838,10 +3838,11 @@ test("profil: rasm va ko'rinish sozlamalari — ballar va reytingga ta'sir qilma
   await call(`/admin/groups/${group.id}`, { autoApprove: true, offerRequired: false }, T.h, "PATCH");
   for (const [u, n] of [[A, "Aziz"], [B, "Bobur"]] as const) await call(`/invite/${group.invite_code}/join`, { phone: "+99890" + String(Math.random()).slice(2, 9), name: n }, u.h);
   // Sozlamalar: standart, saqlash, noto'g'ri qiymat rad etiladi.
-  assert.deepEqual((await (await call("/me/profile", null, A.h, "GET")).json()).prefs, { bg: "white", accent: "violet", font: "normal", arabic: "normal", contrast: false });
-  assert.equal((await call("/me/prefs", { bg: "mint", accent: "teal", font: "large", arabic: "xl", contrast: false }, A.h, "PUT")).status, 200);
+  assert.deepEqual((await (await call("/me/profile", null, A.h, "GET")).json()).prefs, { bg: "white", accent: "violet", font: "normal", arabic: "normal", contrast: false, winter: true });
+  assert.equal((await call("/me/prefs", { bg: "mint", accent: "teal", font: "large", arabic: "xl", contrast: false, winter: false }, A.h, "PUT")).status, 200);
   assert.equal((await call("/me/prefs", { bg: "neon" }, A.h, "PUT")).status, 400);
   assert.equal((await (await call("/me/profile", null, A.h, "GET")).json()).prefs.bg, "mint");
+  assert.equal((await (await call("/me/profile", null, A.h, "GET")).json()).prefs.winter, false);
   // Rasm: faqat rasm fayli; guruhdoshlar ko'radi, begona guruh xaritasini ololmaydi.
   const jpg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(300, 7)]);
   assert.equal((await call("/me/avatar", { data: Buffer.from("%PDF-1.4 salom").toString("base64"), mime: "application/pdf" }, A.h)).status, 415);

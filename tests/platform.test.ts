@@ -2165,6 +2165,12 @@ test("ustoz: teacher and assistant roles, scoped groups, inbox, broadcast, voice
   assert.equal((await get(`/groups/${group.id}/news`, V)).status, 200);
   assert.equal((await get(`/groups/${other.id}/news`, V)).status, 403, "boshqa guruh ko'rinmaydi");
   assert.equal((await call(`/groups/${group.id}/chat`, { body: "x" }, V)).status, 403, "ko'rish rejimida yozib bo'lmaydi");
+  // Yagona istisno — video darsdagi «Savol berish»: ko'rish rejimi to'smaydi (javob saqlanmaydi, o'quvchi limiti kamaymaydi).
+  const demoAsk = await call(`/groups/${group.id}/lessons/${lesson.id}/video/ask`, { question: "Sinov savoli" }, V);
+  const demoBody = await demoAsk.json();
+  assert.ok(!demoBody.viewOnly && !/Ko‘rish rejimi/.test(demoBody.message || ""), JSON.stringify(demoBody));
+  assert.equal(demoBody.message, "Bu dars hali ochilmagan", "so'rov darsning o'ziga yetib boradi");
+  assert.equal((await pool.query("SELECT count(*)::int AS n FROM cls_video_questions WHERE user_id=$1", [S2.id])).rows[0].n, 0);
   assert.equal((await viewAs({ userId: S2.id, groupId: group.id }, H.h)).status, 403, "yordamchi ocha olmaydi");
   assert.equal((await viewAs({ userId: S2.id, groupId: group.id }, T2.h)).status, 403, "boshqa o'qituvchi ocha olmaydi");
   assert.equal((await viewAs({ userId: S2.id }, T.h)).status, 403, "guruhsiz bo'lmaydi");

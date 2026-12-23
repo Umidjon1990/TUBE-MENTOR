@@ -178,6 +178,16 @@ async function lessonFallbackContext(lessonId: string) {
   return { title: l.title as string, text: out.join("\n").slice(0, 40_000) };
 }
 
+/** Ko'rish rejimidagi sinov savollari: har ustozga soatiga 20 tagacha (xarajat chegarasi). */
+const demoHits = new Map<string, number[]>();
+function demoAllowed(by: string) {
+  const now = Date.now();
+  const hits = (demoHits.get(by) || []).filter((t) => now - t < 3600e3);
+  if (hits.length >= 20) return false;
+  hits.push(now);
+  demoHits.set(by, hits);
+  return true;
+}
 async function access(req: Request) {
   const groupId = uuid.parse(req.params.groupId), lessonId = uuid.parse(req.params.lessonId), uid = userOf(req);
   const { teacher } = await membership(groupId, uid);
@@ -289,11 +299,12 @@ export function registerClassVideo(app: Express) {
   });
 
   /* --- O'quvchi --- */
-  app.get(P + "/groups/:groupId/lessons/:lessonId/video", requireAuth, route(async (req) => {
+  app.get(P + "/groups/:groupId/lessons/:lessonId/video", requireAuth, route(async (req, res) => {
     const { uid, row, file, key } = await access(req);
+    const demo = !!res.locals.viewAs;
     const proxyUrl = `/api/platform/core/platform/class/groups/${req.params.groupId}/lessons/${req.params.lessonId}/video-file`;
     const rec = file ? { url: classStore().url ? classStore().url!(file.storage_key, 3 * 3600) : proxyUrl, proxyUrl, mime: file.mime, size: Number(file.size), v: String(file.sha).slice(0, 8) } : null;
-    if (!row) return { video: null, file: rec, asks: key && rec ? await asksOf(key, uid) : undefined, watched: (await pool.query("SELECT percent FROM cls_video_watch WHERE group_id=$1 AND lesson_id=$2 AND user_id=$3", [(req.params as any).groupId, (req.params as any).lessonId, uid])).rows[0]?.percent || 0 };
+    if (!row) return { demo, video: null, file: rec, asks: key && rec ? await asksOf(key, uid) : undefined, watched: (await pool.query("SELECT percent FROM cls_video_watch WHERE group_id=$1 AND lesson_id=$2 AND user_id=$3", [(req.params as any).groupId, (req.params as any).lessonId, uid])).rows[0]?.percent || 0 };
     const d = row.data as Stored;
     const have = await cachedHashes([...segsOf(d).keys()]);
     const sections = d.sections.map((s) => ({
@@ -311,7 +322,7 @@ export function registerClassVideo(app: Express) {
       quiz: s.quiz,
     }));
     const pages = Object.fromEntries(Object.entries(d.pages).map(([k, v]) => [k, { src: `${P}/media/${v.img}`, w: v.w, h: v.h }]));
-    return { video: { key: row.source_key, title: row.title, version: row.version, pages, sections }, file: rec, asks: await asksOf(row.source_key, uid), watched: (await pool.query("SELECT percent FROM cls_video_watch WHERE group_id=$1 AND lesson_id=$2 AND user_id=$3", [(req.params as any).groupId, (req.params as any).lessonId, uid])).rows[0]?.percent || 0 };
+    return { demo, video: { key: row.source_key, title: row.title, version: row.version, pages, sections }, file: rec, asks: await asksOf(row.source_key, uid), watched: (await pool.query("SELECT percent FROM cls_video_watch WHERE group_id=$1 AND lesson_id=$2 AND user_id=$3", [(req.params as any).groupId, (req.params as any).lessonId, uid])).rows[0]?.percent || 0 };
   }));
 
   app.get(P + "/groups/:groupId/lessons/:lessonId/video-file", requireAuth, async (req, res, next) => {
@@ -366,14 +377,17 @@ export function registerClassVideo(app: Express) {
     )).rows[0];
     return { percent: r.percent };
   }));
-  app.post(P + "/groups/:groupId/lessons/:lessonId/video/ask", requireAuth, route(async (req) => {
+  app.post(P + "/groups/:groupId/lessons/:lessonId/video/ask", requireAuth, route(async (req, res) => {
     const { groupId, lessonId, uid, row, file, key: lessonKey } = await access(req);
+    // Ustoz «o'quvchi nomidan ko'rish» rejimida sinaydi: limit tekshirilmaydi, savol saqlanmaydi (o'quvchi imkoniyati kamaymaydi).
+    const demo = res.locals.viewAs as { by: string } | undefined;
+    if (demo && !demoAllowed(demo.by)) fail(429, "Ko‘rish rejimida soatiga 20 tagacha savol berish mumkin. Birozdan keyin urinib ko‘ring.");
     if (!row && !file) fail(404, "Video dars topilmadi");
     const b = z.object({ question: z.string().trim().min(3).max(400), section: z.number().int().min(0).max(10).optional() }).parse(req.body);
     const key = (row?.source_key || lessonKey) as string;
     const before = await asksOf(key, uid);
-    if (before.left <= 0) fail(429, `Siz bu dars bo‘yicha ${ASK_LIMIT} ta savol berib bo‘ldingiz. Qolgan savollarni o‘qituvchiga yozing.`);
-    if (before.items.length >= ASK_TOTAL) fail(429, "Juda ko‘p urinish bo‘ldi. Savolingizni o‘qituvchiga yozing.");
+    if (!demo && before.left <= 0) fail(429, `Siz bu dars bo‘yicha ${ASK_LIMIT} ta savol berib bo‘ldingiz. Qolgan savollarni o‘qituvchiga yozing.`);
+    if (!demo && before.items.length >= ASK_TOTAL) fail(429, "Juda ko‘p urinish bo‘ldi. Savolingizni o‘qituvchiga yozing.");
     const ctx = row ? { title: String(row.title || ""), text: lessonContext(row.data as Stored) } : await lessonFallbackContext(lessonId);
     let parsed: z.infer<typeof askSchema>;
     try {
@@ -416,6 +430,7 @@ export function registerClassVideo(app: Express) {
       fail(502, "Javob tayyorlanmadi. Birozdan keyin urinib ko‘ring (savol hisobga olinmadi).");
     }
     const answer = parsed!.answer.trim().slice(0, 2500);
+    if (demo) return { answer, onTopic: parsed!.onTopic, demo: true, asks: before };
     await pool.query("INSERT INTO cls_video_questions(source_key,user_id,group_id,section,question,answer,on_topic) VALUES($1,$2,$3,$4,$5,$6,$7)", [key, uid, groupId, b.section ?? null, b.question, answer, parsed!.onTopic]);
     return { answer, onTopic: parsed!.onTopic, asks: await asksOf(key, uid) };
   }));

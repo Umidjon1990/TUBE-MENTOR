@@ -4333,6 +4333,7 @@ test("bosma kodlar: 5500 tadan, takrorsiz, o'z belgisi va raqami bilan, bekor qi
   assert.equal(wb.worksheets[0].getCell("B2").value, all[0]);
   assert.equal((await req("/admin/guides/kids1/print.txt?batch=1-nashr", S)).status, 403);
   assert.equal((await fetch(base + "/api/platform/guides/service/batch", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })).status, 403);
+  assert.equal((await req("/guides/service/batch", { "x-platform-user-agent": "x" }, "POST", { guideId: "kids1", batch: "begona", count: 1 })).status, 403, "brauzerdan kelgan so'rov");
   // Bekor qilingan kod ochilmaydi, qaytarilsa ochiladi; belgisiz va kichik harfda ham topiladi.
   assert.equal((await (await req("/admin/guides/kids2/codes/block", A, "POST", { from: 1, to: 3, on: true })).json()).changed, 3);
   assert.equal((await req("/guides/redeem", S, "POST", { code: all[5500] })).status, 409);

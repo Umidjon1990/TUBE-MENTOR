@@ -274,7 +274,8 @@ export function registerGuideAccess(app: Express) {
   }));
   /** Sinov kodlari: ro'yxat faqat saytning yopiq omborida turadi, bu yerga xizmat kaliti bilan keladi. Bor kodga tegilmaydi. */
   app.post(G + "/service/test-codes", route(async (req) => {
-    if (!platformKeyMatches(req.get("x-platform-key"))) fail(403, "Xizmat ruxsati yo‘q");
+    // Brauzerdan proksi orqali kelgan so'rovda mijoz sarlavhasi bo'ladi: unga ruxsat yo'q.
+    if (!platformKeyMatches(req.get("x-platform-key")) || req.get("x-platform-user-agent") !== undefined || req.get("x-platform-client-ip") !== undefined) fail(403, "Xizmat ruxsati yo‘q");
     const b = z.object({ guideId, codes: z.array(z.string().regex(/^ZT-[A-HJKMNP-Z2-9]{4}-[A-HJKMNP-Z2-9]{4}$/)).min(1).max(20) }).parse(req.body);
     const r = await pool.query(
       "INSERT INTO guide_codes(code,guide_id,batch) SELECT unnest($1::text[]),$2,'Sinov kodlari' ON CONFLICT DO NOTHING",
@@ -285,7 +286,8 @@ export function registerGuideAccess(app: Express) {
 
   /** Kelishilgan nashr partiyasi: bor bo'lsa tegilmaydi, kodlar javobda qaytmaydi (faqat admin yuklab oladi). */
   app.post(G + "/service/batch", route(async (req) => {
-    if (!platformKeyMatches(req.get("x-platform-key"))) fail(403, "Xizmat ruxsati yo‘q");
+    // Brauzerdan proksi orqali kelgan so'rovda mijoz sarlavhasi bo'ladi: unga ruxsat yo'q.
+    if (!platformKeyMatches(req.get("x-platform-key")) || req.get("x-platform-user-agent") !== undefined || req.get("x-platform-client-ip") !== undefined) fail(403, "Xizmat ruxsati yo‘q");
     const b = z.object({ guideId, batch: z.string().trim().min(3).max(60), count: z.number().int().min(1).max(10000) }).parse(req.body);
     const c = await pool.connect();
     try {

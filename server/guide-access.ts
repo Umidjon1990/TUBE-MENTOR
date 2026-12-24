@@ -3,12 +3,14 @@
 // - admin o'qituvchiga qo'llanma biriktiradi (bepul yoki Pro);
 // - o'qituvchi materiallari (ish dasturi, PDF testlar, javoblar) faqat biriktirilgan o'qituvchiga beriladi.
 import express, { type Express, type Request } from "express";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { pool } from "./db";
 import { requireAdmin, requireAuth } from "./auth";
 import { classStore } from "./class-storage";
 import { ClassError, route } from "./classroom";
+import { gameDevice, mergeProgress } from "./guide-game";
+import { platformKeyMatches } from "./platform-bridge";
 
 const fail = (status: number, message: string): never => {
   throw new ClassError(status, message);
@@ -98,6 +100,8 @@ export function registerGuideAccess(app: Express) {
 
   app.post(G + "/redeem", requireAuth, route(async (req) => {
     const user = userOf(req);
+    if ((await pool.query("SELECT is_guest FROM users WHERE id=$1", [user])).rows[0]?.is_guest)
+      fail(403, "Avval telefon raqam va parol bilan ro‘yxatdan o‘ting: kitob shu kabinetga butunlay bog‘lanadi.");
     if (tooManyMisses(user)) fail(429, "Juda ko‘p noto‘g‘ri urinish. Bir soatdan keyin qayta urinib ko‘ring.");
     const code = normalizeCode(z.object({ code: z.string().max(40) }).parse(req.body).code);
     if (!code) {
@@ -113,9 +117,14 @@ export function registerGuideAccess(app: Express) {
         miss(user);
         fail(404, "Bunday kod topilmadi. Harflarni qayta tekshiring.");
       }
-      if (row.used_by && row.used_by !== user) {
+      // used_at: kodni ishlatgan hisob o'chirilgan bo'lsa ham kod qayta ochilmaydi.
+      if ((row.used_by || row.used_at) && row.used_by !== user) {
         await c.query("ROLLBACK");
-        fail(409, "Bu kod allaqachon boshqa hisobda faollashtirilgan.");
+        fail(409, "Bu kod ishlatilgan: u boshqa kabinetga bog‘langan.");
+      }
+      if (!row.used_by && (await c.query("SELECT 1 FROM guide_access WHERE user_id=$1 AND guide_id=$2", [user, row.guide_id])).rowCount) {
+        await c.query("ROLLBACK");
+        fail(409, "Bu kitob kabinetingizda allaqachon ochiq. Kod ishlatilmadi — uni saqlab qo‘ying.");
       }
       if (!row.used_by) await c.query("UPDATE guide_codes SET used_by=$2, used_at=now() WHERE code=$1", [code, user]);
       await c.query(
@@ -233,7 +242,63 @@ export function registerGuideAccess(app: Express) {
     return { ok: true };
   }));
 
+  /* ---------------- Kitob o'yini: 1 qurilma va yulduzlar ---------------- */
+  async function owns(user: string, guide: string) {
+    return (await pool.query("SELECT 1 FROM guide_access WHERE user_id=$1 AND guide_id=$2", [user, guide])).rowCount! > 0 || (await isAdmin(user));
+  }
+  const noBook = () => fail(403, "Bu kitob kabinetingizga qo‘shilmagan. Kitobdagi kodni kiriting.");
+  const deviceHash = (d: string) => createHash("sha256").update(d).digest("hex");
+  /** O'yin ochildi: shu qurilma faol bo'ladi, avvalgisi keyingi tekshiruvda yopiladi. */
+  app.post(G + "/:id/game/open", requireAuth, route(async (req) => {
+    const user = userOf(req), guide = guideId.parse(req.params.id), device = gameDevice.parse(req.body?.device);
+    if (!(await owns(user, guide))) noBook();
+    const r = await pool.query(
+      `INSERT INTO guide_game(user_id,guide_id,device_hash,device_at) VALUES($1,$2,$3,now())
+       ON CONFLICT(user_id,guide_id) DO UPDATE SET device_hash=excluded.device_hash, device_at=now() RETURNING progress`,
+      [user, guide, deviceHash(device)],
+    );
+    return { userId: user, progress: r.rows[0].progress };
+  }));
+  /** Tekshiruv va saqlash: faqat faol qurilmadan. */
+  app.post(G + "/:id/game/save", requireAuth, route(async (req) => {
+    const user = userOf(req), guide = guideId.parse(req.params.id), device = gameDevice.parse(req.body?.device);
+    if (!(await owns(user, guide))) noBook();
+    const c = await pool.connect();
+    try {
+      await c.query("BEGIN");
+      const row = (await c.query("SELECT device_hash, progress FROM guide_game WHERE user_id=$1 AND guide_id=$2 FOR UPDATE", [user, guide])).rows[0];
+      if (!row || row.device_hash !== deviceHash(device)) fail(409, "O‘yin boshqa qurilmada ochildi. Kitob bir vaqtda bitta qurilmada ishlaydi.");
+      if (req.body?.progress && typeof req.body.progress === "object")
+        await c.query("UPDATE guide_game SET progress=$3::jsonb, updated_at=now() WHERE user_id=$1 AND guide_id=$2", [user, guide, JSON.stringify(mergeProgress(row.progress, req.body.progress))]);
+      await c.query("COMMIT");
+      return { userId: user };
+    } catch (e) {
+      await c.query("ROLLBACK").catch(() => {});
+      throw e;
+    } finally {
+      c.release();
+    }
+  }));
+  /** Sinov kodlari: ro'yxat faqat saytning yopiq omborida turadi, bu yerga xizmat kaliti bilan keladi. Bor kodga tegilmaydi. */
+  app.post(G + "/service/test-codes", route(async (req) => {
+    if (!platformKeyMatches(req.get("x-platform-key"))) fail(403, "Xizmat ruxsati yo‘q");
+    const b = z.object({ guideId, codes: z.array(z.string().regex(/^ZT-[A-HJKMNP-Z2-9]{4}-[A-HJKMNP-Z2-9]{4}$/)).min(1).max(20) }).parse(req.body);
+    const r = await pool.query(
+      "INSERT INTO guide_codes(code,guide_id,batch) SELECT unnest($1::text[]),$2,'Sinov kodlari' ON CONFLICT DO NOTHING",
+      [b.codes, b.guideId],
+    );
+    return { added: r.rowCount };
+  }));
+
   /* ---------------- Admin ---------------- */
+  /** Kod kimga bog'langan: xaridorga yordam berishdan oldin egasini tekshirish uchun. */
+  app.get(A + "/codes/lookup", requireAdmin, route(async (req) => {
+    const code = normalizeCode(String(req.query.code || "").slice(0, 40)) || fail(400, "Kod ZT-XXXX-XXXX ko‘rinishida bo‘ladi");
+    const r = (await pool.query(
+      `SELECT g.code, g.guide_id AS "guideId", g.batch, g.used_at AS "usedAt", u.id AS "userId", u.full_name AS "fullName", u.phone
+         FROM guide_codes g LEFT JOIN users u ON u.id=g.used_by WHERE g.code=$1`, [code])).rows[0];
+    return r || fail(404, "Bunday kod yaratilmagan");
+  }));
   app.get(A + "/summary", requireAdmin, route(async () => {
     const q = (sql: string) => pool.query(sql).then((r) => r.rows);
     const [codes, access, teachers, materials] = await Promise.all([

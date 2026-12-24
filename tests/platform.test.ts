@@ -4251,3 +4251,54 @@ test("telefon + Telegram kodi bilan kirish va hisobni o'chirish", async () => {
   assert.ok(!(await me.json().catch(() => ({}))).user, "sessiya yopilgan");
   assert.equal((await post("/api/platform/auth/phone/login", { phone, passcode: "kod1234" })).status, 401);
 });
+
+test("kitob o'yini: kod bir marta ishlaydi, bir vaqtda bitta qurilma, yulduzlar hisobda qoladi", async () => {
+  const { hashPassword } = await import("../server/auth");
+  const mk = async (username: string, role = "student", phone?: string, guest = false) => {
+    const pass = randomBytes(24).toString("hex");
+    const id = (await pool.query("INSERT INTO users(full_name,username,password_hash,email_verified,role,phone,is_guest) VALUES($1,$1,$2,true,$3,$4,$5) RETURNING id", [username, hashPassword(pass), role, phone ?? null, guest])).rows[0].id;
+    const login = await (await post("/api/platform/auth/password", { username, password: pass })).json();
+    return { h: { "x-platform-session": login.token } as Record<string, string>, id };
+  };
+  const A = await mk("kg_admin", "admin"), S = await mk("kg_one", "student", "+998901112201"), S2 = await mk("kg_two", "student", "+998901112202"), M = await mk("kg_guest", "student", undefined, true);
+  const req = (path: string, extra: Record<string, string>, method = "GET", body?: unknown) =>
+    fetch(base + "/api/platform" + path, { method, headers: { ...headers, ...extra }, body: body === undefined ? undefined : JSON.stringify(body) });
+  const d1 = "a".repeat(43), d2 = "b".repeat(43);
+  const seed = { guideId: "kids1", codes: ["ZT-KDSN-2345", "ZT-KDSN-2346", "ZT-KDSN-2347"] };
+  assert.equal((await fetch(base + "/api/platform/guides/service/test-codes", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(seed) })).status, 403);
+  assert.equal((await (await req("/guides/service/test-codes", {}, "POST", seed)).json()).added, 3);
+  assert.equal((await (await req("/guides/service/test-codes", {}, "POST", seed)).json()).added, 0);
+
+  assert.equal((await req("/guides/kids1/game/open", S.h, "POST", { device: d1 })).status, 403, "kitobsiz o'yin ochilmaydi");
+  assert.equal((await req("/guides/kids1/game/open", {}, "POST", { device: d1 })).status, 401);
+  assert.equal((await req("/guides/redeem", M.h, "POST", { code: seed.codes[0] })).status, 403, "mehmon hisobiga bog'lanmaydi");
+  // Ikki kishi bir vaqtda kiritsa — faqat bittasi oladi.
+  const race = await Promise.all([S, S2].map((u) => req("/guides/redeem", u.h, "POST", { code: seed.codes[0] })));
+  assert.deepEqual(race.map((r) => r.status).sort(), [200, 409]);
+  const W = race[0].status === 200 ? S : S2, L = W === S ? S2 : S;
+  assert.equal((await req("/guides/redeem", W.h, "POST", { code: seed.codes[1] })).status, 409, "kitobi bor odam ikkinchi kodni bekorga sarflamaydi");
+  assert.equal((await pool.query("SELECT used_at FROM guide_codes WHERE code=$1", [seed.codes[1]])).rows[0].used_at, null);
+
+  assert.deepEqual((await (await req("/guides/kids1/game/open", W.h, "POST", { device: d1 })).json()).progress, {});
+  assert.equal((await req("/guides/kids1/game/save", W.h, "POST", { device: d1, progress: { name: "Ali<b>", l0: { st: 3, acc: 96, err: 1, t: 60, date: "24.12.2026", code: "ABC" }, lastDay: "2026-12-24", streak: 2, stickers: ["01a", "yomon"], hack: 1 } })).status, 200);
+  const opened = await (await req("/guides/kids1/game/open", W.h, "POST", { device: d2 })).json();
+  assert.equal(opened.progress.l0.acc, 96);
+  assert.equal(opened.progress.name, "Alib");
+  assert.deepEqual(opened.progress.stickers, ["01a"]);
+  assert.equal(opened.progress.hack, undefined);
+  assert.equal((await req("/guides/kids1/game/save", W.h, "POST", { device: d1 })).status, 409, "birinchi qurilma yopildi");
+  await req("/guides/kids1/game/save", W.h, "POST", { device: d2, progress: { l0: { st: 1, acc: 80 }, l1: { st: 2, acc: 90 } } });
+  const best = (await (await req("/guides/kids1/game/open", W.h, "POST", { device: d2 })).json()).progress;
+  assert.deepEqual([best.l0.acc, best.l1.acc, best.streak], [96, 90, 2], "yaxshi natija saqlanadi");
+  assert.equal((await req("/guides/kids2/game/open", W.h, "POST", { device: d2 })).status, 403, "Kids 1 kodi Kids 2 ni ochmaydi");
+  assert.equal((await req("/guides/kids1/game/open", L.h, "POST", { device: d1 })).status, 403);
+
+  assert.equal((await req("/admin/guides/codes/lookup?code=" + seed.codes[0], W.h)).status, 403);
+  const look = await (await req("/admin/guides/codes/lookup?code=" + seed.codes[0].toLowerCase(), A.h)).json();
+  assert.equal(look.userId, W.id);
+  assert.equal(look.guideId, "kids1");
+  assert.equal((await req("/admin/guides/codes/lookup?code=ZT-AAAA-2222", A.h)).status, 404);
+  // Hisob o'chsa ham ishlatilgan kod qayta ochilmaydi.
+  await pool.query("UPDATE guide_codes SET used_by=NULL WHERE code=$1", [seed.codes[0]]);
+  assert.equal((await req("/guides/redeem", L.h, "POST", { code: seed.codes[0] })).status, 409);
+});

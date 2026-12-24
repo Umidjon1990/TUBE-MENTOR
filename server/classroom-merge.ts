@@ -86,7 +86,7 @@ export function registerClassMerge(app: Express) {
       const cols = (await c.query(
         `SELECT c.table_name, c.column_name FROM information_schema.columns c JOIN information_schema.tables t ON t.table_name=c.table_name AND t.table_schema=c.table_schema
           WHERE c.table_schema='public' AND t.table_type='BASE TABLE' AND c.column_name = ANY($1::text[])
-            AND (c.table_name LIKE 'cls\\_%' OR c.table_name IN ('free_course_progress','platform_resource_progress','platform_saved_words','platform_saved_guides','guide_access','lesson_experience_progress','lesson_experience_attempts','experience_review_answers','mini_folders'))
+            AND (c.table_name LIKE 'cls\\_%' OR c.table_name IN ('free_course_progress','platform_resource_progress','platform_saved_words','platform_saved_guides','guide_access','guide_game','lesson_experience_progress','lesson_experience_attempts','experience_review_answers','mini_folders'))
           ORDER BY c.table_name, c.column_name`,
         [USER_COLS],
       )).rows as { table_name: string; column_name: string }[];

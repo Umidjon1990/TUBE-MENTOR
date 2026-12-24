@@ -9,6 +9,7 @@ import { pool } from "./db";
 import { requireAdmin, requireAuth } from "./auth";
 import { classStore } from "./class-storage";
 import { ClassError, route } from "./classroom";
+import { codeBody, createCodes, printXlsx, serialText } from "./guide-codes";
 import { gameDevice, mergeProgress } from "./guide-game";
 import { platformKeyMatches } from "./platform-bridge";
 
@@ -18,19 +19,6 @@ const fail = (status: number, message: string): never => {
 const guideId = z.string().regex(/^[A-Za-z][A-Za-z0-9-]{0,39}$/);
 const userOf = (req: Request) => String(req.session.userId);
 
-/** Chalkash belgilarsiz alifbo (0/O, 1/I/L yo'q): stikerdan qo'lda terish oson. */
-const ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
-export function makeCode() {
-  const bytes = randomBytes(8);
-  let s = "";
-  for (const b of bytes) s += ALPHABET[b % ALPHABET.length];
-  return `ZT-${s.slice(0, 4)}-${s.slice(4)}`;
-}
-/** Foydalanuvchi kiritgan kodni bir xil ko'rinishga keltiradi: bo'sh joy, kichik harf, chiziqlar farq qilmaydi. */
-export function normalizeCode(raw: string) {
-  const s = raw.toUpperCase().replace(/[^A-Z0-9]/g, "").replace(/^ZT/, "");
-  return s.length === 8 ? `ZT-${s.slice(0, 4)}-${s.slice(4)}` : null;
-}
 export const normPhone = (raw: unknown) => {
   const d = String(raw || "").replace(/\D/g, "");
   const local = d.length === 12 && d.startsWith("998") ? d.slice(3) : d.length === 9 ? d : "";
@@ -103,19 +91,24 @@ export function registerGuideAccess(app: Express) {
     if ((await pool.query("SELECT is_guest FROM users WHERE id=$1", [user])).rows[0]?.is_guest)
       fail(403, "Avval telefon raqam va parol bilan ro‘yxatdan o‘ting: kitob shu kabinetga butunlay bog‘lanadi.");
     if (tooManyMisses(user)) fail(429, "Juda ko‘p noto‘g‘ri urinish. Bir soatdan keyin qayta urinib ko‘ring.");
-    const code = normalizeCode(z.object({ code: z.string().max(40) }).parse(req.body).code);
-    if (!code) {
+    const part = codeBody(z.object({ code: z.string().max(40) }).parse(req.body).code);
+    if (!part) {
       miss(user);
-      fail(400, "Kod ZT-XXXX-XXXX ko‘rinishida bo‘ladi. Stikerdagi kodni tekshiring.");
+      fail(400, "Kodni boshidagi 2 ta belgisi bilan to‘liq yozing, masalan K1-XXXX-XXXX.");
     }
     const c = await pool.connect();
     try {
       await c.query("BEGIN");
-      const row = (await c.query("SELECT * FROM guide_codes WHERE code=$1 FOR UPDATE", [code])).rows[0];
+      const row = (await c.query("SELECT * FROM guide_codes WHERE right(code,9)=$1 FOR UPDATE", [part])).rows[0];
       if (!row) {
         await c.query("ROLLBACK");
         miss(user);
         fail(404, "Bunday kod topilmadi. Harflarni qayta tekshiring.");
+      }
+      const code: string = row.code;
+      if (row.blocked_at) {
+        await c.query("ROLLBACK");
+        fail(409, "Bu kod bekor qilingan. Kitobni qayerdan olganingizni yozib, bizga murojaat qiling.");
       }
       // used_at: kodni ishlatgan hisob o'chirilgan bo'lsa ham kod qayta ochilmaydi.
       if ((row.used_by || row.used_at) && row.used_by !== user) {
@@ -290,13 +283,37 @@ export function registerGuideAccess(app: Express) {
     return { added: r.rowCount };
   }));
 
+  /** Kelishilgan nashr partiyasi: bor bo'lsa tegilmaydi, kodlar javobda qaytmaydi (faqat admin yuklab oladi). */
+  app.post(G + "/service/batch", route(async (req) => {
+    if (!platformKeyMatches(req.get("x-platform-key"))) fail(403, "Xizmat ruxsati yo‘q");
+    const b = z.object({ guideId, batch: z.string().trim().min(3).max(60), count: z.number().int().min(1).max(10000) }).parse(req.body);
+    const c = await pool.connect();
+    try {
+      await c.query("BEGIN");
+      await c.query("SELECT pg_advisory_xact_lock(hashtext('guide_codes:' || $1))", [b.guideId]);
+      const n = (await c.query("SELECT count(*)::int AS n FROM guide_codes WHERE guide_id=$1 AND batch=$2", [b.guideId, b.batch])).rows[0].n;
+      const made = n ? null : await createCodes(c, b.guideId, b.batch, b.count, null);
+      await c.query("COMMIT");
+      return { created: made ? made.codes.length : 0, total: n || b.count };
+    } catch (e) {
+      await c.query("ROLLBACK").catch(() => {});
+      throw e;
+    } finally {
+      c.release();
+    }
+  }));
+
   /* ---------------- Admin ---------------- */
   /** Kod kimga bog'langan: xaridorga yordam berishdan oldin egasini tekshirish uchun. */
   app.get(A + "/codes/lookup", requireAdmin, route(async (req) => {
-    const code = normalizeCode(String(req.query.code || "").slice(0, 40)) || fail(400, "Kod ZT-XXXX-XXXX ko‘rinishida bo‘ladi");
+    const raw = String(req.query.code || "").slice(0, 40).toUpperCase().trim();
+    // Qatlam ustidagi tartib raqami (K1-00001) yoki kodning o'zi.
+    const num = /^([A-Z][A-Z0-9])[- ]?(\d{5})$/.exec(raw);
+    const part = num ? null : codeBody(raw) || fail(400, "Kodni K1-XXXX-XXXX yoki tartib raqamini K1-00001 ko‘rinishida yozing");
     const r = (await pool.query(
-      `SELECT g.code, g.guide_id AS "guideId", g.batch, g.used_at AS "usedAt", u.id AS "userId", u.full_name AS "fullName", u.phone
-         FROM guide_codes g LEFT JOIN users u ON u.id=g.used_by WHERE g.code=$1`, [code])).rows[0];
+      `SELECT g.code, g.guide_id AS "guideId", g.batch, g.serial, g.used_at AS "usedAt", g.blocked_at AS "blockedAt", u.id AS "userId", u.full_name AS "fullName", u.phone
+         FROM guide_codes g LEFT JOIN users u ON u.id=g.used_by LEFT JOIN guide_code_series s ON s.guide_id=g.guide_id
+        WHERE ` + (num ? "coalesce(s.prefix,'ZT')=$1 AND g.serial=$2" : "right(g.code,9)=$1"), num ? [num[1], Number(num[2])] : [part])).rows[0];
     return r || fail(404, "Bunday kod yaratilmagan");
   }));
   app.get(A + "/summary", requireAdmin, route(async () => {
@@ -318,36 +335,69 @@ export function registerGuideAccess(app: Express) {
 
   app.get(A + "/:id", requireAdmin, route(async (req) => {
     const guide = guideId.parse(req.params.id);
-    const [batches, access, teachers, materials] = await Promise.all([
-      pool.query("SELECT batch, count(*)::int AS total, count(used_by)::int AS used, min(created_at) AS created_at FROM guide_codes WHERE guide_id=$1 GROUP BY batch ORDER BY min(created_at) DESC", [guide]),
+    const [series, batches, access, teachers, materials] = await Promise.all([
+      pool.query("SELECT prefix FROM guide_code_series WHERE guide_id=$1", [guide]),
+      pool.query("SELECT batch, count(*)::int AS total, count(used_at)::int AS used, count(blocked_at)::int AS blocked, min(serial) AS \"from\", max(serial) AS \"to\", min(created_at) AS created_at FROM guide_codes WHERE guide_id=$1 GROUP BY batch ORDER BY min(created_at) DESC", [guide]),
       pool.query("SELECT a.user_id, u.full_name, u.phone, a.source, a.created_at FROM guide_access a JOIN users u ON u.id=a.user_id WHERE a.guide_id=$1 ORDER BY a.created_at DESC LIMIT 300", [guide]),
       pool.query("SELECT t.user_id, u.full_name, u.phone, t.tier, t.created_at FROM guide_teachers t JOIN users u ON u.id=t.user_id WHERE t.guide_id=$1 ORDER BY t.created_at", [guide]),
       pool.query("SELECT id, kind, title, size, content_type, created_at FROM guide_materials WHERE guide_id=$1 ORDER BY position, created_at", [guide]),
     ]);
-    return { batches: batches.rows, access: access.rows, teachers: teachers.rows, materials: materials.rows };
+    return { prefix: series.rows[0]?.prefix || null, batches: batches.rows, access: access.rows, teachers: teachers.rows, materials: materials.rows };
   }));
 
   app.post(A + "/:id/codes", requireAdmin, route(async (req) => {
     const guide = guideId.parse(req.params.id);
-    const b = z.object({ count: z.number().int().min(1).max(2000), batch: z.string().trim().max(60).optional() }).parse(req.body);
+    const b = z.object({ count: z.number().int().min(1).max(10000), batch: z.string().trim().max(60).optional() }).parse(req.body);
     const batch = b.batch || new Date().toISOString().slice(0, 10) + " · " + b.count + " ta";
-    const codes: string[] = [];
     const c = await pool.connect();
     try {
       await c.query("BEGIN");
-      while (codes.length < b.count) {
-        const code = makeCode();
-        const r = await c.query("INSERT INTO guide_codes(code,guide_id,batch,created_by) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING", [code, guide, batch, userOf(req)]);
-        if (r.rowCount) codes.push(code);
-      }
+      const made = await createCodes(c, guide, batch, b.count, userOf(req));
       await c.query("COMMIT");
+      return { batch, ...made };
     } catch (e) {
       await c.query("ROLLBACK").catch(() => {});
       throw e;
     } finally {
       c.release();
     }
-    return { batch, codes };
+  }));
+
+  /** Yangi qo'llanmaning kod belgisi (masalan Juho uchun JH). Kod yaratilgach o'zgarmaydi. */
+  app.post(A + "/:id/series", requireAdmin, route(async (req) => {
+    const guide = guideId.parse(req.params.id);
+    const prefix = z.object({ prefix: z.string().trim().toUpperCase().regex(/^[A-Z][A-Z0-9]$/, "Belgi 2 ta: harf, keyin harf yoki raqam") }).parse(req.body).prefix;
+    if (prefix === "ZT") fail(400, "ZT belgisi band");
+    if ((await pool.query("SELECT 1 FROM guide_code_series WHERE prefix=$1 AND guide_id<>$2", [prefix, guide])).rowCount) fail(409, `${prefix} belgisi boshqa qo‘llanmaga berilgan`);
+    if ((await pool.query("SELECT 1 FROM guide_codes WHERE guide_id=$1 AND serial IS NOT NULL LIMIT 1", [guide])).rowCount) fail(409, "Bu qo‘llanmaga kod yaratilgan, belgisini o‘zgartirib bo‘lmaydi");
+    await pool.query("INSERT INTO guide_code_series(guide_id,prefix) VALUES($1,$2) ON CONFLICT(guide_id) DO UPDATE SET prefix=excluded.prefix", [guide, prefix]);
+    return { prefix };
+  }));
+
+  /** Yo'qolgan partiya: raqam oralig'ini bekor qilish yoki qaytarish. Ishlatilganlarga tegilmaydi. */
+  app.post(A + "/:id/codes/block", requireAdmin, route(async (req) => {
+    const guide = guideId.parse(req.params.id);
+    const b = z.object({ from: z.number().int().min(1), to: z.number().int().min(1), on: z.boolean() }).refine((v) => v.to >= v.from, "Oraliq noto‘g‘ri").parse(req.body);
+    const r = await pool.query(
+      `UPDATE guide_codes SET blocked_at=${b.on ? "now()" : "NULL"} WHERE guide_id=$1 AND serial BETWEEN $2 AND $3 AND used_at IS NULL AND blocked_at IS ${b.on ? "" : "NOT "}NULL`,
+      [guide, b.from, b.to],
+    );
+    return { changed: r.rowCount };
+  }));
+
+  /** Bosmaxona fayli: faqat raqam va kod, tartib bilan. xlsx — jadval, csv — InDesign Data Merge, txt — faqat kodlar. */
+  app.get(A + "/:id/print.:kind", requireAdmin, route(async (req, res) => {
+    const guide = guideId.parse(req.params.id), kind = z.enum(["xlsx", "csv", "txt"]).parse(req.params.kind);
+    const batch = z.string().min(1).max(60).parse(req.query.batch);
+    const rows = (await pool.query("SELECT code, serial, used_at, blocked_at FROM guide_codes WHERE guide_id=$1 AND batch=$2 AND serial IS NOT NULL ORDER BY serial", [guide, batch])).rows;
+    if (!rows.length) fail(404, "Bu partiyada bosma kod yo‘q");
+    if (new Set(rows.map((r) => r.code.slice(-9))).size !== rows.length) fail(500, "Faylda takror kod topildi, yuklash to‘xtatildi");
+    const list = rows.filter((r) => !r.used_at && !r.blocked_at).map((r) => ({ serial: serialText(r.code.slice(0, 2), r.serial), code: r.code as string }));
+    const name = `${guide}-${list.length}-kod.${kind}`;
+    res.set({ "Cache-Control": "private, no-store", "Content-Disposition": `attachment; filename="${name}"` });
+    if (kind === "xlsx") res.type("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet").send(await printXlsx(list, name));
+    else if (kind === "csv") res.type("text/csv; charset=utf-8").send(["raqam,kod", ...list.map((x) => x.serial + "," + x.code)].join("\r\n") + "\r\n");
+    else res.type("text/plain; charset=utf-8").send(list.map((x) => x.code).join("\r\n") + "\r\n");
   }));
 
   /** Bosmaxona/stiker uchun ro'yxat (CSV). Ishlatilganlar ham belgilanadi. */

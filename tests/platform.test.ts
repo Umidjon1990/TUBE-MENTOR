@@ -4302,3 +4302,51 @@ test("kitob o'yini: kod bir marta ishlaydi, bir vaqtda bitta qurilma, yulduzlar 
   await pool.query("UPDATE guide_codes SET used_by=NULL WHERE code=$1", [seed.codes[0]]);
   assert.equal((await req("/guides/redeem", L.h, "POST", { code: seed.codes[0] })).status, 409);
 });
+
+test("bosma kodlar: 5500 tadan, takrorsiz, o'z belgisi va raqami bilan, bekor qilinadi", async () => {
+  const { hashPassword } = await import("../server/auth");
+  const mk = async (username: string, role = "student") => {
+    const pass = randomBytes(24).toString("hex");
+    await pool.query("INSERT INTO users(full_name,username,password_hash,email_verified,role) VALUES($1,$1,$2,true,$3)", [username, hashPassword(pass), role]);
+    return { "x-platform-session": (await (await post("/api/platform/auth/password", { username, password: pass })).json()).token } as Record<string, string>;
+  };
+  const A = await mk("ser_admin", "admin"), S = await mk("ser_one");
+  const req = (path: string, extra: Record<string, string>, method = "GET", body?: unknown) =>
+    fetch(base + "/api/platform" + path, { method, headers: { ...headers, ...extra }, body: body === undefined ? undefined : JSON.stringify(body) });
+  const all: string[] = [];
+  for (const [guideId, prefix] of [["kids1", "K1"], ["kids2", "K2"], ["kids3", "K3"]]) {
+    const b = { guideId, batch: "1-nashr", count: 5500 };
+    const [x, y] = await Promise.all([req("/guides/service/batch", {}, "POST", b), req("/guides/service/batch", {}, "POST", b)]);
+    assert.deepEqual([(await x.json()).created, (await y.json()).created].sort(), [0, 5500], "ikki marta chaqirilsa ham bitta partiya");
+    const txt = (await (await req(`/admin/guides/${guideId}/print.txt?batch=1-nashr`, A)).text()).trim().split("\r\n");
+    const csv = (await (await req(`/admin/guides/${guideId}/print.csv?batch=1-nashr`, A)).text()).trim().split("\r\n");
+    assert.equal(txt.length, 5500);
+    assert.ok(txt.every((c) => new RegExp(`^${prefix}-[A-HJKMNP-Z2-9]{4}-[A-HJKMNP-Z2-9]{4}$`).test(c)));
+    assert.equal(csv[1], `${prefix}-00001,${txt[0]}`);
+    assert.equal(csv[5500], `${prefix}-05500,${txt[5499]}`);
+    all.push(...txt);
+  }
+  assert.equal(new Set(all.map((c) => c.slice(3))).size, 16500, "uchala kitob bo'yicha takror yo'q");
+  const ExcelJS = (await import("exceljs")).default, wb = new ExcelJS.Workbook();
+  await wb.xlsx.load(Buffer.from(await (await req("/admin/guides/kids1/print.xlsx?batch=1-nashr", A)).arrayBuffer()) as any);
+  assert.equal(wb.worksheets[0].rowCount, 5501);
+  assert.equal(wb.worksheets[0].getCell("B2").value, all[0]);
+  assert.equal((await req("/admin/guides/kids1/print.txt?batch=1-nashr", S)).status, 403);
+  assert.equal((await fetch(base + "/api/platform/guides/service/batch", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })).status, 403);
+  // Bekor qilingan kod ochilmaydi, qaytarilsa ochiladi; belgisiz va kichik harfda ham topiladi.
+  assert.equal((await (await req("/admin/guides/kids2/codes/block", A, "POST", { from: 1, to: 3, on: true })).json()).changed, 3);
+  assert.equal((await req("/guides/redeem", S, "POST", { code: all[5500] })).status, 409);
+  await req("/admin/guides/kids2/codes/block", A, "POST", { from: 1, to: 1, on: false });
+  assert.equal((await (await req("/guides/redeem", S, "POST", { code: all[5500].toLowerCase().replace(/-/g, " ") })).json()).guideId, "kids2");
+  assert.equal((await (await req("/admin/guides/kids2/codes/block", A, "POST", { from: 1, to: 3, on: true })).json()).changed, 0, "ishlatilgan kod bekor bo'lmaydi");
+  assert.equal((await (await req("/admin/guides/codes/lookup?code=K2-00001", A)).json()).fullName, "ser_one");
+  assert.equal((await (await req("/admin/guides/kids2/print.txt?batch=1-nashr", A)).text()).trim().split("\r\n").length, 5497, "ishlatilgan va bekor kodlar qayta bosilmaydi");
+  // Keyingi qo'llanma: o'z belgisi, band belgi berilmaydi.
+  assert.equal((await req("/admin/guides/juho/series", A, "POST", { prefix: "K1" })).status, 409);
+  assert.equal((await req("/admin/guides/juho/series", A, "POST", { prefix: "jh" })).status, 200);
+  const juho = await (await req("/admin/guides/juho/codes", A, "POST", { count: 20, batch: "sinov" })).json();
+  assert.ok(juho.codes.every((c: string) => c.startsWith("JH-")));
+  assert.equal((await req("/admin/guides/juho/series", A, "POST", { prefix: "JX" })).status, 409);
+  const next = await (await req("/admin/guides/kids1/codes", A, "POST", { count: 5, batch: "2-nashr" })).json();
+  assert.deepEqual([next.from, next.to], [5501, 5505], "raqam davom etadi");
+});

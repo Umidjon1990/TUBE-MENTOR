@@ -7,7 +7,7 @@ import { registerQuestionReports } from "./classroom-reports";
 // • Uzr: darsdan oldin (o'quvchi so'raydi yoki o'qituvchi belgilaydi) yoki keyin.
 // • Darsga kirmagan o'quvchi: jarima balli yoziladi; dars yozuvini ko'radi (≥90%) → tezkor va qolgan topshiriqlar ochiladi (muddat — 1 kun).
 // • Jarima ballari oyiga: 6 → 1-ogohlantirish, 10 → 2-ogohlantirish, 12 → darslar avtomatik vaqtincha bloklanadi
-//   (o'qituvchi ochadi). 10-dekabrgacha sinov haftasi: ball yozilmaydi, faqat "ehtimoliy jarima" ogohlantirishi.
+//   (o'qituvchi ochadi). Sinov davri (dekabr 2026, 1-yanvargacha): ball yozilmaydi, faqat "ehtimoliy jarima" ogohlantirishi.
 // • Dars bosqichlari: oldindan → jonli dars → tezkor topshiriq (24 soat) → yozuvni ko'rish (≥90%) → asosiy topshiriq.
 //   Darsda qatnashgan (keldi / kechikdi / sababli) o'quvchi yozuvni ko'rmasdan asosiy topshiriqqa o'tadi;
 //   davomati hali qo'yilmagan bo'lsa — tezkor topshiriqdan ≥80% (QUICK_PASS) yetarli. Tezkor: faqat birinchi urinish baholanadi.
@@ -30,9 +30,17 @@ export const monthKey = (d = new Date()) => new Date(d.getTime() + TZ).toISOStri
 const H = 3600e3;
 
 export const POINTS = { absent: 3, late: 1, quick: 1, main: 1, incomplete: 1, failed: 1, conduct: 3 } as const;
-/** Sinov haftasi: shu vaqtgacha jarima ballari yozilmaydi, o'quvchi faqat ogohlantiriladi. */
-const GRACE_DEFAULT = Date.parse("2026-12-10T00:00:00+05:00");
+/** Sinov davri: shu vaqtgacha jarima ballari yozilmaydi va darslar bloklanmaydi, o'quvchi faqat ogohlantiriladi.
+ *  Dekabr 2026 butunlay sinov oyi — intizom 2027-yil 1-yanvardan to'liq ishlaydi. Muddat hodisa vaqti bo'yicha tekshiriladi
+ *  (dekabrdagi dars yoki topshiriq uchun yanvarda ham ball yozilmaydi). */
+const GRACE_DEFAULT = Date.parse("2027-01-01T00:00:00+05:00");
 export const graceUntil = () => Number(process.env.CLASS_PENALTY_GRACE_UNTIL ?? GRACE_DEFAULT);
+const OYLAR = ["yanvar", "fevral", "mart", "aprel", "may", "iyun", "iyul", "avgust", "sentabr", "oktabr", "noyabr", "dekabr"];
+/** «1-yanvardan» — sinov davri tugaydigan kun. */
+export const graceText = () => {
+  const d = new Date(graceUntil() + TZ);
+  return `${d.getUTCDate()}-${OYLAR[d.getUTCMonth()]}dan`;
+};
 export const BLOCK_AT = 12;
 const LEVELS = [
   { level: 6, student: "1-ogohlantirish: bu oy 6 jarima balli", staff: "6 ball: 1-ogohlantirish, o‘quvchi bilan suhbatlashing" },
@@ -67,7 +75,7 @@ export async function addPenalty(groupId: string, userId: string, kind: keyof ty
     if (fresh.rowCount)
       await notifyUsers([userId], groupId, {
         title: "Ogohlantirish (jarima yozilmadi)",
-        body: `${PREVIEW[kind]}${note && kind !== "conduct" ? ` (${note})` : ""}. 10-dekabrdan boshlab bunday holat uchun ${POINTS[kind]} ball jarima yoziladi.`,
+        body: `${PREVIEW[kind]}${note && kind !== "conduct" ? ` (${note})` : ""}. ${graceText()} boshlab bunday holat uchun ${POINTS[kind]} ball jarima yoziladi.`,
         path: "intizom",
         ref: `preview-${groupId}-${userId}-${kind}-${ref}`,
       });
@@ -143,8 +151,10 @@ async function setMark(s: any, userId: string, status: string, seconds: number, 
   await pool.query("UPDATE cls_penalties SET cancelled=true WHERE group_id=$1 AND user_id=$2 AND kind IN ('absent','late') AND ref=$3", [s.group_id, userId, s.id]);
   if (status === "absent" || status === "late") {
     // Bekor qilingan ballni qayta tiklash yoki yangisini yozish.
-    const back = Date.now() < graceUntil() ? { rowCount: 0 } : await pool.query("UPDATE cls_penalties SET cancelled=false WHERE group_id=$1 AND user_id=$2 AND kind=$3 AND ref=$4 AND created_at >= $5 RETURNING id", [s.group_id, userId, status, s.id, new Date(graceUntil())]);
-    if (!back.rowCount) await addPenalty(s.group_id, userId, status, s.id, s.title);
+    // Sinov davri dars vaqti bo'yicha: sinov davridagi dars uchun keyinroq belgilansa ham ball yozilmaydi.
+    const at = Math.min(Date.now(), new Date(s.starts_at).getTime());
+    const back = at < graceUntil() ? { rowCount: 0 } : await pool.query("UPDATE cls_penalties SET cancelled=false WHERE group_id=$1 AND user_id=$2 AND kind=$3 AND ref=$4 AND created_at >= $5 RETURNING id", [s.group_id, userId, status, s.id, new Date(graceUntil())]);
+    if (!back.rowCount) await addPenalty(s.group_id, userId, status, s.id, s.title, at);
   }
 }
 export async function finalizeSessions(now = Date.now()) {
@@ -355,7 +365,7 @@ export async function penalizeOverdue(now = Date.now()) {
              AND NOT EXISTS(SELECT 1 FROM cls_quick_attempts a WHERE a.group_id=$1 AND a.lesson_id=$2 AND a.user_id=m.user_id AND a.submitted_at <= $3 AND NOT a.practice)`,
           [g.id, lessonId, new Date(x.quickDue), x.sessionId],
         )).rows;
-        for (const r of late) await addPenalty(g.id, r.user_id, "quick", lessonId, "Tezkor topshiriq muddatida bajarilmadi", now);
+        for (const r of late) await addPenalty(g.id, r.user_id, "quick", lessonId, "Tezkor topshiriq muddatida bajarilmadi", x.quickDue);
       }
       if (main.has(lessonId) && x.mainDue && x.mainDue < now && x.mainDue > now - 48 * H) {
         const late = (await pool.query(
@@ -364,7 +374,7 @@ export async function penalizeOverdue(now = Date.now()) {
              AND NOT EXISTS(SELECT 1 FROM cls_attempts a WHERE a.group_id=$1 AND a.lesson_id=$2 AND a.user_id=m.user_id AND a.submitted_at <= $3 AND NOT a.practice)`,
           [g.id, lessonId, new Date(x.mainDue), x.sessionId],
         )).rows;
-        for (const r of late) await addPenalty(g.id, r.user_id, "main", lessonId, "Asosiy topshiriq muddatida topshirilmadi", now);
+        for (const r of late) await addPenalty(g.id, r.user_id, "main", lessonId, "Asosiy topshiriq muddatida topshirilmadi", x.mainDue);
         // Asosiy topshiriq topshirilgan, lekin qo'shimcha qismlari (tarjima, so'zlar, og'zaki…) muddatgacha to'liq bajarilmagan.
         const partial = (await pool.query(
           `SELECT m.user_id FROM cls_members m WHERE m.group_id=$1 AND m.status='active' AND NOT EXISTS(${excused})
@@ -374,7 +384,7 @@ export async function penalizeOverdue(now = Date.now()) {
                AND NOT EXISTS (SELECT 1 FROM cls_part_attempts pa WHERE pa.part_id=p.id AND pa.group_id=$1 AND pa.user_id=m.user_id AND pa.submitted_at <= $3 AND NOT pa.practice))`,
           [g.id, lessonId, new Date(x.mainDue), x.sessionId],
         )).rows;
-        for (const r of partial) await addPenalty(g.id, r.user_id, "incomplete", lessonId, "Dars topshiriqlari muddatgacha to‘liq bajarilmadi", now);
+        for (const r of partial) await addPenalty(g.id, r.user_id, "incomplete", lessonId, "Dars topshiriqlari muddatgacha to‘liq bajarilmadi", x.mainDue);
       }
     }
   }
@@ -472,6 +482,7 @@ export async function lessonFlow(groupId: string, userId: string, teacher: boole
 
 /* ---------------- Marshrutlar ---------------- */
 export function registerClassroomFlow(app: Express) {
+  console.log(`[intizom] sinov davri ${new Date(graceUntil()).toISOString()} gacha (jarima ballari ${graceText()} yoziladi)`);
   registerQuestionReports(app);
   // Xizmat kaliti bilan: o'quvchi bo'yicha dars holati (diagnostika; faqat o'qish).
   app.get(P + "/service/student-diag", async (req, res, next) => {

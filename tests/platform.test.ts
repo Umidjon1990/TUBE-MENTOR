@@ -1818,14 +1818,26 @@ test("classroom live: chat permissions, Zoom join and recording import, recitati
   assert.equal((await get(`/groups/${group.id}/chat/reports`, S.h)).status, 403);
   assert.equal((await call(`/messages/${tmsg.id}`, {}, S.h, "DELETE")).status, 403);
   assert.equal((await call(`/messages/${dm.id}`, {}, T.h, "DELETE", {})).status, 200);
-  assert.equal((await (await get(`/groups/${group.id}/chat?with=${P.id}`, S.h)).json()).messages[0].deleted, true);
-  // O'quvchi o'z xabarini o'chirsa ham o'qituvchi asl matnini «o'chirilgan» belgisi bilan ko'radi; o'quvchiga esa bo'sh.
+  // O'qituvchi o'chirgan xabar o'quvchilarga umuman ko'rinmaydi: na ro'yxatda, na suhbatlar ro'yxatidagi oxirgi xabarda.
+  const beforeDel = new Date(Date.now() - 60_000).toISOString();
+  assert.equal((await (await get(`/groups/${group.id}/chat?with=${P.id}`, S.h)).json()).messages.some((m: any) => m.id === dm.id), false);
+  assert.equal((await (await get(`/groups/${group.id}/chat?with=${S.id}`, P.h)).json()).messages.some((m: any) => m.id === dm.id), false);
+  const goneUpd = (await (await get(`/groups/${group.id}/chat?with=${S.id}&after=${dm.id}&since=${encodeURIComponent(beforeDel)}`, P.h)).json()).updates;
+  assert.deepEqual(goneUpd.find((u: any) => u.id === dm.id), { id: dm.id, gone: true }, "ochiq oynadan jimgina olib tashlanadi, matnsiz");
+  const thr0 = await (await get(`/groups/${group.id}/chat/threads`, P.h)).json();
+  assert.notEqual(thr0.people.find((t: any) => t.userId === S.id)?.last?.id, dm.id);
+  // Guruh chatida ham: o'qituvchi o'chirsa — o'quvchilarda yo'q, o'qituvchida «o'chirilgan» belgisi bilan.
+  const gm = (await (await call(`/groups/${group.id}/chat`, { body: "Guruhdagi xato xabar" }, T.h)).json()).message;
+  assert.equal((await call(`/messages/${gm.id}`, {}, T.h, "DELETE", {})).status, 200);
+  assert.equal((await (await get(`/groups/${group.id}/chat`, S.h)).json()).messages.some((m: any) => m.id === gm.id), false);
+  assert.notEqual((await (await get(`/groups/${group.id}/chat/threads`, S.h)).json()).group.last?.id, gm.id);
+  assert.equal((await (await get(`/groups/${group.id}/chat`, T.h)).json()).messages.find((m: any) => m.id === gm.id)?.kept, true);
+  // O'quvchi o'z xabarini o'chirsa ham o'qituvchi asl matnini «o'chirilgan» belgisi bilan ko'radi; o'quvchida esa yo'qoladi.
   const sq = (await (await call(`/groups/${group.id}/chat`, { body: "O'chiriladigan savol", to: T.id }, S.h)).json()).message;
   assert.equal((await call(`/messages/${sq.id}`, {}, S.h, "DELETE", {})).status, 200);
   const tView = (await (await get(`/groups/${group.id}/chat?with=${S.id}`, T.h)).json()).messages.find((m: any) => m.id === sq.id);
   assert.deepEqual([tView.deleted, tView.kept, tView.body], [true, true, "O'chiriladigan savol"]);
-  const sView = (await (await get(`/groups/${group.id}/chat?with=${T.id}`, S.h)).json()).messages.find((m: any) => m.id === sq.id);
-  assert.deepEqual([sView.deleted, sView.kept, sView.body], [true, undefined, ""]);
+  assert.equal((await (await get(`/groups/${group.id}/chat?with=${T.id}`, S.h)).json()).messages.some((m: any) => m.id === sq.id), false);
   await call(`/admin/groups/${group.id}/members/${S.id}`, { action: "mute", hours: 1 }, T.h);
   const muted = await call(`/groups/${group.id}/chat`, { body: "?" }, S.h);
   assert.equal(muted.status, 403);

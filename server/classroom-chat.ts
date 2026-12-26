@@ -40,7 +40,8 @@ export async function actingAs(groupId: string, me: string, via?: string | null)
   return via;
 }
 
-/** staff=true: o'qituvchi/admin o'chirilgan xabarning asl matni va faylini ham ko'radi («o'chirilgan» belgisi bilan). */
+/** staff=true: o'qituvchi/admin o'chirilgan xabarning asl matni va faylini ham ko'radi («o'chirilgan» belgisi bilan).
+ *  O'quvchilarga o'chirilgan xabar umuman yuborilmaydi (na guruhda, na shaxsiyda): ro'yxatdan chiqariladi, javob iqtibosi ham ko'rinmaydi. */
 function shape(r: any, me: string, staff = false) {
   const keep = staff && !!r.deleted_at;
   return {
@@ -58,7 +59,7 @@ function shape(r: any, me: string, staff = false) {
     ...(keep ? { kept: true, deletedAt: r.deleted_at } : {}),
     edited: !!r.edited_at && !r.deleted_at,
     reactions: r.deleted_at ? [] : r.reactions || [],
-    replyTo: r.reply_to ? { id: Number(r.reply_to), body: r.reply_deleted ? "" : String(r.reply_body || "").slice(0, 140), name: r.reply_name } : null,
+    replyTo: r.reply_to && (!r.reply_deleted || staff) ? { id: Number(r.reply_to), body: r.reply_deleted ? "" : String(r.reply_body || "").slice(0, 140), name: r.reply_name } : null,
     createdAt: r.created_at,
   };
 }
@@ -117,11 +118,12 @@ export function registerClassChat(app: Express) {
   /** Suhbatlar ro'yxati: guruh chati, o'qituvchi, (ruxsat bo'lsa) guruhdoshlar; o'qilmaganlar soni bilan. */
   app.get(P + "/groups/:id/chat/threads", requireAuth, route(async (req) => {
     const id = uuid.parse(req.params.id), me = userOf(req);
-    const { group, teacher } = await membership(id, me);
+    const { group, teacher, manage } = await membership(id, me);
+    const alive = manage ? "" : " AND m.deleted_at IS NULL";
     const reads = new Map<string, number>(
       (await pool.query("SELECT thread,last_id FROM cls_chat_reads WHERE group_id=$1 AND user_id=$2", [id, me])).rows.map((r: any) => [r.thread, Number(r.last_id)]),
     );
-    const groupLast = (await pool.query(`${SELECT} WHERE m.group_id=$1 AND m.recipient_id IS NULL ORDER BY m.id DESC LIMIT 1`, [id])).rows[0];
+    const groupLast = (await pool.query(`${SELECT} WHERE m.group_id=$1 AND m.recipient_id IS NULL${alive} ORDER BY m.id DESC LIMIT 1`, [id])).rows[0];
     const groupUnread = (
       await pool.query("SELECT count(*)::int AS n FROM cls_messages WHERE group_id=$1 AND recipient_id IS NULL AND sender_id<>$2 AND id>$3 AND deleted_at IS NULL", [id, me, reads.get("group") || 0])
     ).rows[0].n;
@@ -162,7 +164,7 @@ export function registerClassChat(app: Express) {
     for (const p of people.values()) {
       const last = (
         await pool.query(
-          `${SELECT} WHERE m.group_id=$1 AND ((m.sender_id=$2 AND m.recipient_id=$3) OR (m.sender_id=$3 AND m.recipient_id=$2)) ORDER BY m.id DESC LIMIT 1`,
+          `${SELECT} WHERE m.group_id=$1 AND ((m.sender_id=$2 AND m.recipient_id=$3) OR (m.sender_id=$3 AND m.recipient_id=$2))${alive} ORDER BY m.id DESC LIMIT 1`,
           [id, me, p.userId],
         )
       ).rows[0];
@@ -219,12 +221,14 @@ export function registerClassChat(app: Express) {
       where = "m.group_id=$1 AND m.recipient_id IS NULL AND NOT EXISTS(SELECT 1 FROM cls_blocks b WHERE b.user_id=$2 AND b.blocked_id=m.sender_id)";
       params = [id, me];
     }
+    // O'quvchi o'chirilgan xabarni ko'rmaydi: ro'yxatga umuman kirmaydi.
+    const listWhere = manage ? where : `${where} AND m.deleted_at IS NULL`;
     let rows: any[];
     if (q.after !== undefined)
-      rows = (await pool.query(`${SELECT} WHERE ${where} AND m.id>$${params.length + 1} ORDER BY m.id LIMIT 200`, [...params, q.after])).rows;
+      rows = (await pool.query(`${SELECT} WHERE ${listWhere} AND m.id>$${params.length + 1} ORDER BY m.id LIMIT 200`, [...params, q.after])).rows;
     else
       rows = (
-        await pool.query(`${SELECT} WHERE ${where} ${q.before ? `AND m.id<$${params.length + 1}` : ""} ORDER BY m.id DESC LIMIT 50`, q.before ? [...params, q.before] : params)
+        await pool.query(`${SELECT} WHERE ${listWhere} ${q.before ? `AND m.id<$${params.length + 1}` : ""} ORDER BY m.id DESC LIMIT 50`, q.before ? [...params, q.before] : params)
       ).rows.reverse();
     await withReactions(rows, me);
     // O'zgargan (tahrirlangan, o'chirilgan, reaksiya qo'yilgan) eski xabarlar — ?since=<serverTime> bo'yicha.
@@ -252,7 +256,8 @@ export function registerClassChat(app: Express) {
     if (pinnedRow) await withReactions([pinnedRow], me);
     return {
       messages: rows.map((r) => shape(r, me, manage)),
-      updates: updates.map((r) => shape(r, me, manage)),
+      // Ochiq turgan oynada o'chirilgan xabar: o'quvchiga faqat «olib tashlash» belgisi (matnsiz) boradi — xabar jimgina yo'qoladi.
+      updates: updates.map((r) => (r.deleted_at && !manage ? { id: Number(r.id), gone: true } : shape(r, me, manage))),
       serverTime,
       peerRead,
       reactions: REACTIONS,

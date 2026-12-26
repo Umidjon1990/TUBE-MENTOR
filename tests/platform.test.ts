@@ -2832,7 +2832,8 @@ test("sinfxona to'lovi: sinov haftasi, chek, tasdiqlash, nasiya, darslarni yopis
   const jpg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(200, 1)]).toString("base64");
   const today = new Date(Date.now() + 5 * 3600e3).toISOString().slice(0, 10);
   assert.equal((await call(`/groups/${group.id}/payments`, { amount: 300000, paidOn: today, file: { data: Buffer.from("salom dunyo bu matn").toString("base64"), mime: "text/plain", name: "a.txt" } }, S1.h)).status, 415);
-  const sent = await call(`/groups/${group.id}/payments`, { amount: 300000, paidOn: today, file: { data: jpg, mime: "image/jpeg", name: "chek.jpg" } }, S1.h);
+  // O'quvchi summani matn bilan va xato yozdi ("500 000"); o'qituvchi tasdiqlashda chekdagi summani ("300 000.00") kiritadi.
+  const sent = await call(`/groups/${group.id}/payments`, { amount: "500 000", paidOn: today, file: { data: jpg, mime: "image/jpeg", name: "chek.jpg" } }, S1.h);
   assert.equal(sent.status, 200);
   const pid = (await sent.json()).payment.id;
   assert.equal((await call(`/groups/${group.id}/payments`, { amount: 300000, paidOn: today, file: { data: jpg, mime: "image/jpeg", name: "chek.jpg" } }, S1.h)).status, 409);
@@ -2848,7 +2849,12 @@ test("sinfxona to'lovi: sinov haftasi, chek, tasdiqlash, nasiya, darslarni yopis
 
   // Rad etish sababsiz bo'lmaydi; tasdiqlash +1 oy (qo'shilgan kundan).
   assert.equal((await call(`/admin/payments/${pid}/decide`, { action: "reject" }, T.h)).status, 400);
-  assert.equal((await call(`/admin/payments/${pid}/decide`, { action: "approve" }, T.h)).status, 200);
+  assert.equal(Number((await pool.query("SELECT amount FROM cls_payments WHERE id=$1", [pid])).rows[0].amount), 500000);
+  assert.equal((await call(`/admin/payments/${pid}/decide`, { action: "approve", amount: "12" }, T.h)).status, 400, "1 000 so'mdan kam summa qabul qilinmaydi");
+  assert.equal((await call(`/admin/payments/${pid}/decide`, { action: "approve", amount: "300 000.00" }, T.h)).status, 200);
+  const decided = (await pool.query("SELECT amount, note, status FROM cls_payments WHERE id=$1", [pid])).rows[0];
+  assert.deepEqual([Number(decided.amount), decided.status], [300000, "approved"]);
+  assert.match(decided.note, /Summa tuzatildi: 500 000 → 300 000 so‘m/);
   assert.equal((await call(`/admin/payments/${pid}/decide`, { action: "approve" }, T.h)).status, 409);
   const paid = (await (await get(`/groups/${group.id}/billing`, S1.h)).json()).info;
   assert.equal(paid.state, "paid");
@@ -3990,7 +3996,7 @@ test("video darslik: jonli guruh yozuvlari, ketma-ket ochilish, jonli dars/mudda
   const pay = (await pool.query("SELECT id FROM cls_payments WHERE group_id=$1 AND user_id=$2 AND status='approved' ORDER BY id DESC LIMIT 1", [vg.id, S.id])).rows[0];
   // Summani tuzatish: chekda 150 000 bo'lsa — summa o'zgaradi, muddat o'zgarmaydi, eski summa izohda qoladi.
   const paidBefore = (await pool.query("SELECT paid_until FROM cls_members WHERE group_id=$1 AND user_id=$2", [vg.id, S.id])).rows[0].paid_until;
-  assert.equal((await call(`/admin/payments/${pay.id}/amount`, { amount: 150000, reason: "chekda 150 000" }, T.h)).status, 200);
+  assert.equal((await call(`/admin/payments/${pay.id}/amount`, { amount: "150 000.00", reason: "chekda 150 000" }, T.h)).status, 200);
   const fixed = (await pool.query("SELECT amount, note FROM cls_payments WHERE id=$1", [pay.id])).rows[0];
   assert.equal(Number(fixed.amount), 150000);
   assert.match(fixed.note, /300 000 → 150 000 so‘m \(chekda 150 000\)/);

@@ -7,6 +7,7 @@
 // Yopilganda ham «Kurs to'lovi» sahifasi, guruh bosh sahifasi va chat ochiq qoladi — o'quvchi to'lab, qayta ochadi.
 import type { Express, NextFunction, Request, Response } from "express";
 import { z } from "zod";
+import { sumField } from "./money";
 import { pool } from "./db";
 import { requireAuth } from "./auth";
 import { ClassError, groupRole, groupStaff, isTestUser, membership, needGroup, notifyUsers, requireStaff, route, uuid } from "./classroom";
@@ -217,7 +218,7 @@ export function registerClassBilling(app: Express) {
     if (group.audience === "teachers") fail(403, "Standart tarif hozircha yopiq — tez kunda ochiladi");
     if (!group.billing_enabled) fail(400, "Bu guruhda to‘lov yoqilmagan");
     const b = z.object({
-      amount: z.coerce.number().int().min(1000, "Summani so‘mda yozing").max(100_000_000),
+      amount: sumField(),
       paidOn: ymd,
       note: z.string().trim().max(300).optional(),
       file: z.object({ data: z.string().min(10), mime: z.string().max(100), name: z.string().max(200) }),
@@ -273,7 +274,7 @@ export function registerClassBilling(app: Express) {
       enabled: z.boolean(),
       trialDays: z.number().int().min(0).max(30).default(7),
       graceDays: z.number().int().min(0).max(7).default(1),
-      monthlyPrice: z.number().int().min(0).max(100_000_000).nullable().default(null),
+      monthlyPrice: sumField(0).nullable().default(null),
       // Hammaga bitta sinov tugash kuni (YYYY-MM-DD, Toshkent kun oxiri); null — qo'shilgan kundan trialDays.
       trialUntil: ymd.nullable().optional(),
     }).parse(req.body);
@@ -374,6 +375,8 @@ export function registerClassBilling(app: Express) {
       reason: z.string().trim().max(300).optional(),
       paidUntil: ymd.optional(),
       discount: z.boolean().optional(),
+      /** O'quvchi chekda xato summa yozgan bo'lsa — tasdiqlashda chekdagi to'g'ri summa. */
+      amount: sumField().optional(),
     }).parse(req.body);
     await decidePayment(pid, me, b);
     return { ok: true };
@@ -412,7 +415,7 @@ export function registerClassBilling(app: Express) {
    *  o'quvchiga xabar bormaydi; eski summa izohda qoladi. Summa to'liq narxdan kam bo'lsa — «qisman» bo'lib ko'rinadi. */
   app.post(P + "/admin/payments/:pid/amount", requireStaff, route(async (req) => {
     const pid = z.coerce.number().int().positive().parse(req.params.pid), me = userOf(req);
-    const b = z.object({ amount: z.coerce.number().int().min(1000, "Summani so‘mda yozing").max(100_000_000), reason: z.string().trim().max(200).optional() }).parse(req.body);
+    const b = z.object({ amount: sumField(), reason: z.string().trim().max(200).optional() }).parse(req.body);
     const p = (await pool.query("SELECT * FROM cls_payments WHERE id=$1", [pid])).rows[0] || fail(404, "To‘lov topilmadi");
     await needGroup(p.group_id, me);
     if (p.status !== "approved") fail(409, "Faqat tasdiqlangan to‘lov summasini tuzatish mumkin");
@@ -480,7 +483,7 @@ export function registerClassBilling(app: Express) {
     if (!group.billing_enabled) fail(400, "Bu guruhda to‘lov yoqilmagan");
     const userId = z.string().min(1).max(100).parse(req.params.userId);
     const b = z.object({
-      amount: z.coerce.number().int().min(1000, "Summani so‘mda yozing").max(100_000_000),
+      amount: sumField(),
       paidOn: ymd,
       paidUntil: ymd,
       method: z.enum(["cash", "card", "other"]).default("card"),
@@ -687,7 +690,9 @@ export async function runBilling(force = false, at = Date.now()) {
 /**
  * Chek bo'yicha qaror (sayt va Telegram bot shu funksiyani chaqiradi). Qaror qilingach botdagi kartochkalar yangilanadi.
  */
-export async function decidePayment(pid: number, me: string, b: { action: "approve" | "reject"; reason?: string; paidUntil?: string; discount?: boolean }) {
+const sumText = (n: number) => String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, " ");
+
+export async function decidePayment(pid: number, me: string, b: { action: "approve" | "reject"; reason?: string; paidUntil?: string; discount?: boolean; amount?: number }) {
   let until: Date | null = null;
   const head = (await pool.query("SELECT group_id FROM cls_payments WHERE id=$1", [pid])).rows[0];
   if (!head) fail(404, "Chek topilmadi");
@@ -715,11 +720,20 @@ export async function decidePayment(pid: number, me: string, b: { action: "appro
       if (!tg && !b.discount && m && !m.paid_until && cyc && cyc.held > 0 && cyc.cycleEnd.getTime() > Date.now()) period = { from: new Date(m.joined_at), to: cyc.cycleEnd };
       const to = b.paidUntil ? endOfDay(b.paidUntil) : period.to;
       if (to.getTime() <= Date.now()) fail(400, "To‘lov sanasi bugundan keyin bo‘lishi kerak");
-      await c.query("UPDATE cls_payments SET status='approved', period_from=$2, period_to=$3, decided_by=$4, decided_at=now(), full_amount=$5, discount=$6 WHERE id=$1", [pid, period.from, to, me, b.discount ? p.amount : full, !!b.discount]);
+      // O'qituvchi chekdagi to'g'ri summani kiritgan: eski summa izohda qoladi, o'quvchiga xabarda aytiladi.
+      let amount = Number(p.amount), fixed = "";
+      if (b.amount && b.amount !== amount) {
+        const who = (await c.query("SELECT full_name FROM users WHERE id=$1", [me])).rows[0]?.full_name || "";
+        const mark = `Summa tuzatildi: ${sumText(amount)} → ${sumText(b.amount)} so‘m${who ? " — " + who : ""}`;
+        await c.query("UPDATE cls_payments SET amount=$2, note = CASE WHEN note IS NULL OR note='' THEN $3 ELSE note || ' · ' || $3 END WHERE id=$1", [pid, b.amount, mark]);
+        amount = b.amount;
+        fixed = `Summa chek bo‘yicha ${sumText(amount)} so‘m deb qabul qilindi. `;
+      }
+      await c.query("UPDATE cls_payments SET status='approved', period_from=$2, period_to=$3, decided_by=$4, decided_at=now(), full_amount=$5, discount=$6 WHERE id=$1", [pid, period.from, to, me, b.discount ? amount : full, !!b.discount]);
       if (m) await c.query("UPDATE cls_members SET paid_until=$3, promise_until=NULL, removal_due_at=NULL, billing_blocked=false WHERE group_id=$1 AND user_id=$2", [p.group_id, p.user_id, to]);
       notice = tg
         ? { user: p.user_id, group: p.group_id, title: "Standart tarif faollashdi", body: `Rahmat! Standart tarif ${fmt(to)}gacha faol.` }
-        : { user: p.user_id, group: p.group_id, title: "To‘lov tasdiqlandi", body: `Rahmat! ${b.discount ? "Chegirmali to‘lov qabul qilindi. " : ""}Kurs ${fmt(to)}gacha to‘langan.` };
+        : { user: p.user_id, group: p.group_id, title: "To‘lov tasdiqlandi", body: `Rahmat! ${fixed}${b.discount ? "Chegirmali to‘lov qabul qilindi. " : ""}Kurs ${fmt(to)}gacha to‘langan.` };
       until = to;
     }
     await c.query("COMMIT");

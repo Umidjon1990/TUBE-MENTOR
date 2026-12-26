@@ -2336,6 +2336,12 @@ test("class flow: zoom attendance 70%, late/absent points, excuses, recording ac
   assert.equal(await flow.monthPoints(group.id, B.id), 1);
   assert.equal(await flow.monthPoints(group.id, C.id), 3);
   assert.equal(await flow.monthPoints(group.id, D.id), 0, "uzr ko'rib chiqilguncha ball yo'q");
+  // Sinov davri hodisa vaqti bo'yicha: davr tugagach ham, davr ichidagi dars/topshiriq uchun ball yozilmaydi.
+  process.env.CLASS_PENALTY_GRACE_UNTIL = String(Date.now() - 1000);
+  assert.equal(await flow.addPenalty(group.id, D.id, "main", "sinov-davridagi-dars", "", Date.now() - 3600e3), "preview");
+  assert.equal(await flow.monthPoints(group.id, D.id), 0);
+  assert.equal(flow.graceText(), `${new Date(Date.now() - 1000 + 5 * 3600e3).getUTCDate()}-${["yanvar", "fevral", "mart", "aprel", "may", "iyun", "iyul", "avgust", "sentabr", "oktabr", "noyabr", "dekabr"][new Date(Date.now() - 1000 + 5 * 3600e3).getUTCMonth()]}dan`);
+  process.env.CLASS_PENALTY_GRACE_UNTIL = "0";
   // Yozuv: dars tugagach hamma ko'radi, kelmagan C ham (jarima balli saqlanadi).
   assert.equal((await flow.canWatch({ ...s, finalized_at: new Date() }, C.id, false)).ok, true);
   // O'qituvchi bir tugma bilan almashtiradi: «ruxsat so'rab ko'radi» rejimida kelmagan C ko'ra olmaydi, qatnashgan A ko'radi.

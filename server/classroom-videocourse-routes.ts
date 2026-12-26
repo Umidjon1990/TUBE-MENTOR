@@ -4,6 +4,7 @@ import { randomBytes } from "node:crypto";
 import { z } from "zod";
 import { pool } from "./db";
 import { ClassError, requireStaff, route, staffRole, uuid } from "./classroom";
+import { sumField } from "./money";
 
 const P = "/api/platform/class";
 
@@ -17,7 +18,7 @@ export function registerVideoCourse(app: Express) {
   app.post(P + "/admin/groups/:id/video-group", requireStaff, route(async (req: Request) => {
     if ((await staffRole(String(req.session.userId))) !== "admin") throw new ClassError(403, "Faqat admin uchun");
     const id = uuid.parse(req.params.id);
-    const b = z.object({ price: z.number().int().min(0).max(100_000_000).default(300000), name: z.string().trim().min(2).max(120).optional() }).parse(req.body || {});
+    const b = z.object({ price: sumField(0).default(300000), name: z.string().trim().min(2).max(120).optional() }).parse(req.body || {});
     const src = (await pool.query("SELECT * FROM cls_groups WHERE id=$1 AND video_of IS NULL AND demo_of IS NULL", [id])).rows[0];
     if (!src) throw new ClassError(404, "Jonli guruh topilmadi");
     const found = (await pool.query("SELECT id,name,invite_code,monthly_price FROM cls_groups WHERE video_of=$1 AND NOT archived ORDER BY created_at LIMIT 1", [id])).rows[0];

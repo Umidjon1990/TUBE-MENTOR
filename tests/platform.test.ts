@@ -2811,6 +2811,66 @@ test("o'qituvchilar guruhi: qo'llanma biriktirish hammaga Bepul, Pro faqat tanla
   assert.equal((await req(`/class/admin/groups/${sg.id}/guides`, A.h, "PUT", { guides: ["kids1"] })).status, 400);
 });
 
+test("qarzlar: majburiy xabarlar, ro'yxat, muddatda yopish va o'qituvchi ochishi", async () => {
+  const { hashPassword } = await import("../server/auth");
+  const { runBilling } = await import("../server/classroom-billing");
+  const mk = async (username: string, role = "student") => {
+    const pass = randomBytes(24).toString("hex");
+    await pool.query("INSERT INTO users(full_name,username,password_hash,email_verified,role) VALUES($1,$1,$2,true,$3)", [username, hashPassword(pass), role]);
+    const login = await (await post("/api/platform/auth/password", { username, password: pass })).json();
+    const id = (await pool.query("SELECT id FROM users WHERE username=$1", [username])).rows[0].id;
+    return { h: { "x-platform-session": login.token }, id };
+  };
+  const T = await mk("debt_admin", "admin"), S1 = await mk("debt_s1"), S2 = await mk("debt_s2");
+  const get = async (path: string, h: Record<string, string>) => (await fetch(base + "/api/platform/class" + path, { headers: { ...headers, ...h } })).json();
+  const call = (path: string, body: unknown, h: Record<string, string>, method = "POST") =>
+    fetch(base + "/api/platform/class" + path, { method, headers: { ...headers, ...h }, body: JSON.stringify(body) });
+  const camp = await import("../server/classroom-campaign");
+  const { billingState } = await import("../server/classroom-billing");
+  const course = (await (await call("/admin/courses", { title: "Qarz kursi" }, T.h)).json()).course;
+  const lesson = (await (await call(`/admin/courses/${course.id}/lessons`, { title: "1-dars. Salom" }, T.h)).json()).lesson;
+  const mid = (await (await call(`/admin/courses/${course.id}/lessons`, { title: "1-oraliq nazorat", kind: "midterm" }, T.h)).json()).lesson;
+  const group = (await (await call("/admin/groups", { courseId: course.id, name: "Qarz guruhi" }, T.h)).json()).group;
+  await call(`/admin/groups/${group.id}`, { autoApprove: true, offerRequired: false }, T.h, "PATCH");
+  await pool.query("INSERT INTO cls_group_lessons(group_id,lesson_id,opens_at,due_at) VALUES($1,$2,'2026-12-05T14:00:00Z','2026-12-07T14:00:00Z'),($1,$3,'2026-12-16T14:00:00Z','2026-12-17T14:00:00Z') ON CONFLICT(group_id,lesson_id) DO UPDATE SET opens_at=EXCLUDED.opens_at,due_at=EXCLUDED.due_at", [group.id, lesson.id, mid.id]);
+  const task = (await pool.query("INSERT INTO cls_tasks(lesson_id,title,prompt_uz) VALUES($1,'Vazifa 1','x') RETURNING id", [lesson.id])).rows[0].id;
+  await pool.query("INSERT INTO cls_tasks(lesson_id,title,prompt_uz) VALUES($1,'Oraliq savol','x')", [mid.id]);
+  for (const [u, k] of [[S1, 1], [S2, 2]] as const) await call(`/invite/${group.invite_code}/join`, { phone: "+99890111220" + k, name: "Q" + k }, u.h);
+  await pool.query("UPDATE cls_members SET joined_at='2026-12-01T00:00:00Z' WHERE group_id=$1", [group.id]);
+  assert.equal((await get(`/groups/${group.id}/campaign`, S1.h)).active, false, "to'lovsiz guruhda ishlamaydi");
+  await call(`/admin/groups/${group.id}/billing`, { enabled: true, trialDays: 7, graceDays: 1, monthlyPrice: 300000 }, T.h, "PUT");
+  // Faqat 1-dars og'zaki vazifasi qarz; oraliq nazorat og'zakisi hisobga olinmaydi.
+  let c = await get(`/groups/${group.id}/campaign`, S1.h);
+  assert.deepEqual([c.count, c.debts.length, c.debts[0].label, c.debts[0].items[0].key], [1, 1, "1-dars", "task:" + task]);
+  assert.deepEqual(c.items, [], "ishga tushirilmagan");
+  assert.equal((await call(`/admin/groups/${group.id}/campaign/launch`, {}, S1.h)).status, 403);
+  assert.equal((await call(`/admin/groups/${group.id}/campaign/launch`, {}, T.h)).status, 200);
+  assert.equal((await call(`/groups/${group.id}/campaign/dec26-debts/ack`, {}, S1.h)).status, 200);
+  const adm = await get(`/admin/groups/${group.id}/debts`, T.h);
+  assert.deepEqual(adm.rows.map((r: any) => [r.count, r.read]), [[1, ["dec26-debts"]], [1, []]]);
+  // Yuborilgan (tekshirilmagan) — qarz emas; qaytarilgan — yana qarz.
+  const sub = (await pool.query("INSERT INTO cls_submissions(task_id,group_id,user_id,status) VALUES($1,$2,$3,'returned') RETURNING id", [task, group.id, S1.id])).rows[0].id;
+  assert.equal((await camp.debtsOf(group.id, S1.id))[0].items[0].returned, true);
+  await pool.query("UPDATE cls_submissions SET status='submitted' WHERE id=$1", [sub]);
+  assert.deepEqual(await camp.debtsOf(group.id, S1.id), []);
+  // Muddat: faqat qarzdorning kabineti yopiladi, bir marta; o'qituvchi ochsa, qayta yopilmaydi.
+  await camp.runCampaign(camp.DEBT_DEADLINE + 1000, true);
+  const lessons = (u: any) => fetch(base + `/api/platform/class/groups/${group.id}/lessons`, { headers: { ...headers, ...u.h } });
+  assert.equal((await lessons(S1)).status, 200);
+  const lk = await lessons(S2);
+  assert.deepEqual([lk.status, (await lk.json()).code], [403, "debt_locked"]);
+  assert.equal((await get(`/groups/${group.id}/campaign`, S2.h)).locked, true);
+  assert.equal((await call(`/admin/groups/${group.id}/members/${S2.id}/debt-lock`, { locked: false }, T.h)).status, 200);
+  await camp.runCampaign(camp.DEBT_DEADLINE + 2000, true);
+  assert.equal((await lessons(S2)).status, 200);
+  // To'lov: 5-yanvargacha yopilmaydi, keyin yopiladi.
+  const old = process.env.CLASS_PAY_FLOOR;
+  delete process.env.CLASS_PAY_FLOOR;
+  const g = { billing_enabled: true, grace_days: 0, trial_days: 7, monthly_price: 1 }, m = { trial_until: null, paid_until: new Date("2026-12-30T19:00:00Z"), promise_until: null, billing_exempt: false };
+  assert.deepEqual([billingState(g, m, false, Date.parse("2027-01-05T18:00:00Z")).state, billingState(g, m, false, Date.parse("2027-01-05T19:00:01Z")).state], ["grace", "overdue"]);
+  process.env.CLASS_PAY_FLOOR = old;
+});
+
 test("sinfxona to'lovi: sinov haftasi, chek, tasdiqlash, nasiya, darslarni yopish va ogohlantirib chiqarish", async () => {
   const { hashPassword } = await import("../server/auth");
   const { runBilling } = await import("../server/classroom-billing");

@@ -212,6 +212,7 @@ export function startClassNotifications() {
       await announceOpenedLessons();
       await runClassFlow();
       await (await import("./classroom-billing")).runBilling();
+      await (await import("./classroom-campaign")).runCampaign();
       await (await import("./classroom-tasks")).pruneRecitationVideos();
       // Sinov havolasi mehmonlari: soatiga bir marta eskilarini tozalash.
       if (Date.now() - lastGuestCleanup > 3600e3) {

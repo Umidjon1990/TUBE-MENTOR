@@ -55,6 +55,9 @@ export type BillingState = "off" | "blocked" | "exempt" | "paid" | "review" | "p
 type MemberRow = { trial_until: Date | null; paid_until: Date | null; promise_until: Date | null; billing_exempt: boolean; billing_blocked?: boolean; removal_due_at?: Date | null };
 type GroupRow = { billing_enabled: boolean; grace_days: number; trial_days: number; monthly_price: number | null };
 
+/** Yanvar to'lovi uchun umumiy imtiyoz: 5-yanvar 23:59 gacha to'lamaganlarning darslari ham ochiq turadi. */
+export const payFloor = () => Number(process.env.CLASS_PAY_FLOOR ?? Date.parse("2027-01-05T23:59:59+05:00"));
+
 export function billingState(g: GroupRow, m: MemberRow, pending: boolean, now = Date.now()) {
   const t = (d: Date | null) => (d ? new Date(d).getTime() : null);
   const paid = t(m.paid_until), trial = t(m.trial_until), promise = t(m.promise_until);
@@ -69,8 +72,10 @@ export function billingState(g: GroupRow, m: MemberRow, pending: boolean, now = 
   else if (!paid && trial && trial > now) state = "trial";
   else if (dueAt && now < dueAt + g.grace_days * DAY) state = "grace";
   else if (!dueAt) state = "trial"; // sinov hali boshlanmagan (bir lahza) — yopmaymiz
+  else if (now < payFloor()) state = "grace";
   else state = "overdue";
-  return { state, locked: state === "overdue" || state === "blocked", dueAt: dueAt ? new Date(dueAt) : null, lockAt: dueAt ? new Date(dueAt + g.grace_days * DAY) : null };
+  const lock = dueAt ? Math.max(dueAt + g.grace_days * DAY, now < payFloor() ? payFloor() : 0) : null;
+  return { state, locked: state === "overdue" || state === "blocked", dueAt: dueAt ? new Date(dueAt) : null, lockAt: lock ? new Date(lock) : null };
 }
 
 /** Sinov va oldindan to'lov qilganlar: faol a'zoga birinchi marta sana qo'yish (qaysi yo'l bilan faollashganidan qat'i nazar). */
@@ -147,6 +152,11 @@ export function registerClassBilling(app: Express) {
       const sess = m ? null : (await pool.query("SELECT group_id, lesson_id FROM cls_live_sessions WHERE id::text=$1", [live![1]])).rows[0];
       const groupId = m ? m[1] : sess?.group_id;
       if (!groupId || (await groupRole(groupId, uid))) return next();
+      // Qarz sababli yopilgan kabinet (31-dekabrgacha topshirilmagan darslar): faqat o'qituvchi ochadi.
+      if ((await pool.query("SELECT 1 FROM cls_members WHERE group_id=$1 AND user_id=$2 AND debt_locked_at IS NOT NULL", [groupId, uid])).rowCount) {
+        res.status(403).json({ message: "Dars qarzlari 31-dekabrgacha topshirilmagani uchun kabinetingiz yopildi.", code: "debt_locked" });
+        return;
+      }
       // Dars yozuvi boshqa guruhda ham ishlatiladi (masalan, «Video darslik» guruhi jonli guruh yozuvini ko'radi).
       // Yozuv uchun: o'quvchi shu dars bor guruhlarning birortasida to'lagan bo'lsa — ochiq; hammasida qarz bo'lsa — yopiq.
       if (sess?.lesson_id && live![2] !== "join" && !(await isTestUser(uid))) {
@@ -632,7 +642,7 @@ export async function runBilling(force = false, at = Date.now()) {
     const s = billingState(r, r, r.pending, now);
     const left = (d: Date | null) => (d ? new Date(d).getTime() - now : Infinity);
     // Ogohlantirilgan va muddati yetgan: to'lamagan bo'lsa — chiqariladi.
-    if (r.removal_due_at && new Date(r.removal_due_at).getTime() <= now) {
+    if (r.removal_due_at && new Date(r.removal_due_at).getTime() <= now && now >= payFloor()) {
       if (["paid", "review", "promise", "exempt"].includes(s.state)) await pool.query("UPDATE cls_members SET removal_due_at=NULL WHERE group_id=$1 AND user_id=$2", [r.group_id, r.user_id]);
       else {
         await pool.query("UPDATE cls_members SET status='removed', removal_due_at=NULL, removed_at=now(), removed_reason='To‘lov qilinmagan (ogohlantirishdan keyin)' WHERE group_id=$1 AND user_id=$2 AND status='active'", [r.group_id, r.user_id]);

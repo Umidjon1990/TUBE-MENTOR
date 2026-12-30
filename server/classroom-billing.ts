@@ -152,9 +152,9 @@ export function registerClassBilling(app: Express) {
       const sess = m ? null : (await pool.query("SELECT group_id, lesson_id FROM cls_live_sessions WHERE id::text=$1", [live![1]])).rows[0];
       const groupId = m ? m[1] : sess?.group_id;
       if (!groupId || (await groupRole(groupId, uid))) return next();
-      // Qarz sababli yopilgan kabinet (31-dekabrgacha topshirilmagan darslar): faqat o'qituvchi ochadi.
+      // Qarz sababli yopilgan kabinet (3-yanvargacha topshirilmagan darslar): faqat o'qituvchi ochadi.
       if ((await pool.query("SELECT 1 FROM cls_members WHERE group_id=$1 AND user_id=$2 AND debt_locked_at IS NOT NULL", [groupId, uid])).rowCount) {
-        res.status(403).json({ message: "Dars qarzlari 31-dekabrgacha topshirilmagani uchun kabinetingiz yopildi.", code: "debt_locked" });
+        res.status(403).json({ message: "Dars qarzlari 3-yanvargacha topshirilmagani uchun kabinetingiz yopildi.", code: "debt_locked" });
         return;
       }
       // Dars yozuvi boshqa guruhda ham ishlatiladi (masalan, «Video darslik» guruhi jonli guruh yozuvini ko'radi).

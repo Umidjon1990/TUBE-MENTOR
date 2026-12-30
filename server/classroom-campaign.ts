@@ -1,8 +1,8 @@
-// Dekabr yakuni: majburiy xabarlar («Tushundim»), dars qarzlari ro'yxati, 31-dekabrdan keyin qarzdor kabinetini yopish.
+// Dekabr yakuni: majburiy xabarlar («Tushundim»), dars qarzlari ro'yxati, 3-yanvardan keyin qarzdor kabinetini yopish.
 //
 // Qarz — dekabrda o'tilgan darsning topshirilmagan bosqichi: tezkor va asosiy test, qismlar, og'zaki vazifalar.
 // Qarz emas: video ko'rish, tekshirilayotgan og'zaki vazifa, 1-oraliq nazoratning og'zaki savoli (texnik muammo bo'lgan),
-// muddati (kech qo'shilganlar uchun) 31-dekabrdan keyin tugaydigan bosqichlar.
+// muddati (kech qo'shilganlar uchun) 3-yanvardan keyin tugaydigan bosqichlar.
 import type { Express, Request } from "express";
 import { z } from "zod";
 import { pool } from "./db";
@@ -11,11 +11,15 @@ import { ClassError, demoOf, isTestUser, membership, needGroup, notifyUsers, req
 import { lessonFlow } from "./classroom-flow";
 import { lessonChain } from "./classroom-chain";
 import { billingInfo, payFloor } from "./classroom-billing";
+import { publishNews } from "./classroom-news";
 
 const TZ = 5 * 3600e3;
 const userOf = (req: Request) => String(req.session.userId);
 export const DEBT_FROM = Date.parse("2026-12-01T00:00:00+05:00");
-export const DEBT_DEADLINE = Date.parse("2027-01-01T00:00:00+05:00");
+/** Dekabr darslari (shu vaqtgacha ochilgan) — qarz hisobi faqat shularga. */
+const DEBT_TO = Date.parse("2027-01-01T00:00:00+05:00");
+/** Topshirish muddati: 3-yanvar 23:59 (o'quvchilar iltimosiga ko'ra 2026-12-31 dan uzaytirilgan). */
+export const DEBT_DEADLINE = Date.parse("2027-01-04T00:00:00+05:00");
 const EXAM_DAY = Date.parse("2027-01-03T00:00:00+05:00");
 const RULES_END = Date.parse("2027-01-11T00:00:00+05:00");
 const MONTHS = ["yanvar", "fevral", "mart", "aprel", "may", "iyun", "iyul", "avgust", "sentabr", "oktabr", "noyabr", "dekabr"];
@@ -44,7 +48,7 @@ export async function debtsOf(groupId: string, userId: string): Promise<DebtLess
   const out: DebtLesson[] = [];
   for (const l of flow) {
     const opens = l.opensAt ? new Date(l.opensAt).getTime() : null;
-    if (!opens || opens < DEBT_FROM || opens >= DEBT_DEADLINE || opens > Date.now()) continue;
+    if (!opens || opens < DEBT_FROM || opens >= DEBT_TO || opens > Date.now()) continue;
     const step = (k: string) => l.steps.find((x: any) => x.key === k);
     const live = step("live"), quick = step("quick"), watch = step("watch"), main = step("main");
     // Dars hali o'tilmagan (jonli dars boshlanmagan) — qarz emas.
@@ -88,10 +92,10 @@ async function notices(groupId: string, userId: string, debts: DebtLesson[], now
     });
   if (now < DEBT_DEADLINE && debts.length)
     list.push({
-      key: "dec26-debts", title: "Qarzlaringiz: 31-dekabr 23:59 gacha", debts: true,
+      key: "dec26-debts", title: "Qarzlaringiz: 3-yanvar 23:59 gacha", debts: true,
       body: [
         `Dekabr darslaridan sizda **${countOf(debts)} ta bajarilmagan topshiriq** bor. Ro‘yxat pastda, har birini «Qarzlarim» sahifasidan ochib bajarasiz.`,
-        "Barcha qarzlarni **31-dekabr soat 23:59 gacha** topshiring. Shu vaqtgacha bitta qarz qolsa ham, **kabinetingiz yopiladi va qayta ochilmaydi.**",
+        "Barcha qarzlarni **3-yanvar soat 23:59 gacha** topshiring. Shu vaqtgacha bitta qarz qolsa ham, **kabinetingiz yopiladi va qayta ochilmaydi.**",
       ],
     });
   if (now < payFloor()) {
@@ -144,14 +148,39 @@ export async function closeDebtors(groupId: string) {
   const rows = (await groupDebts(groupId)).filter((r) => r.count > 0);
   for (const r of rows) {
     const n = (await pool.query("UPDATE cls_members SET debt_locked_at=now() WHERE group_id=$1 AND user_id=$2 AND status='active' AND debt_locked_at IS NULL", [groupId, r.userId])).rowCount;
-    if (n) await notifyUsers([r.userId], groupId, { title: "Kabinetingiz yopildi", body: `31-dekabrgacha ${r.count} ta qarz topshirilmadi.`, path: "", ref: `debt-closed-${groupId}-${r.userId}`, urgent: true });
+    if (n) await notifyUsers([r.userId], groupId, { title: "Kabinetingiz yopildi", body: `3-yanvargacha ${r.count} ta qarz topshirilmadi.`, path: "", ref: `debt-closed-${groupId}-${r.userId}`, urgent: true });
   }
   await log(groupId, "closed");
   return rows.length;
 }
 
+/** Muddat uzaytirilgani haqida muhim e'lon — har guruhga bir marta, o'qituvchi nomidan. */
+async function announceExtension(groupId: string) {
+  const claimed = (await pool.query("INSERT INTO cls_campaign_log(group_id,user_id,key) VALUES($1,'','news:extend') ON CONFLICT DO NOTHING", [groupId])).rowCount;
+  if (!claimed) return;
+  const by = (await pool.query(
+    "SELECT s.user_id FROM cls_group_staff s JOIN users u ON u.id=s.user_id WHERE s.group_id=$1 AND s.role='teacher' ORDER BY (u.role='admin') DESC LIMIT 1", [groupId],
+  )).rows[0]?.user_id;
+  try {
+    if (!by) throw new Error("o'qituvchi topilmadi");
+    await publishNews(by, [groupId], {
+      title: "Qarzlar muddati 3-yanvargacha uzaytirildi", important: true,
+      body: [
+        "Assalomu alaykum, hurmatli o‘quvchilar!",
+        "Ko‘plab iltimoslarga ko‘ra dekabr qarzlarini topshirish uchun qo‘shimcha vaqt berildi: 3-yanvar, soat 23:59 gacha. Shu vaqtgacha hech kimning kabineti yopilmaydi.",
+        "Dekabrning barcha darslari va topshiriqlari ochiq: istalganidan boshlab bajaring, ruxsat so‘rash shart emas. Qolgan ishlaringiz «Qarzlarim» sahifasida.",
+        "Imkoniyatdan foydalanib, oxirgi kunga qoldirmang.",
+      ].join("\n\n"),
+    });
+    console.log(`[campaign] muddat e'loni yuborildi: ${groupId}`);
+  } catch (e) {
+    await pool.query("DELETE FROM cls_campaign_log WHERE group_id=$1 AND user_id='' AND key='news:extend'", [groupId]);
+    console.error("[campaign] e'lon yuborilmadi", (e as Error).message);
+  }
+}
+
 let lastRun = 0;
-/** Ishchi: birinchi bildirishnoma, 29–31-dekabr kechki eslatmalar (19:00), 1-yanvar 00:00 da yopish. */
+/** Ishchi: birinchi bildirishnoma, 29-dekabr – 3-yanvar kechki eslatmalar (19:00), 4-yanvar 00:00 da yopish. */
 export async function runCampaign(now = Date.now(), force = false) {
   if (!force && Date.now() - lastRun < 60e3) return;
   lastRun = Date.now();
@@ -165,6 +194,7 @@ export async function runCampaign(now = Date.now(), force = false) {
       continue;
     }
     if (hour >= 8 && hour < 23) {
+      await announceExtension(id);
       const ids = (await pool.query(
         `INSERT INTO cls_campaign_log(group_id,user_id,key) SELECT m.group_id,m.user_id,'push:start' FROM cls_members m JOIN users u ON u.id=m.user_id
           WHERE m.group_id=$1 AND m.status='active' AND NOT u.is_test ON CONFLICT DO NOTHING RETURNING user_id`,
@@ -172,12 +202,12 @@ export async function runCampaign(now = Date.now(), force = false) {
       )).rows.map((r: any) => r.user_id);
       if (ids.length) await notifyUsers(ids, id, { title: "❗️ Muhim xabarlar", body: "Oraliq nazorat, qarzlar va to‘lov haqida. Kabinetga kirib, har birini o‘qib chiqing.", path: "darslar", ref: `dec26-start-${id}`, urgent: true });
     }
-    if (hour >= 19 && hour < 23 && ["2026-12-29", "2026-12-30", "2026-12-31"].includes(date) && !(await logged(id, "remind:" + date))) {
+    if (hour >= 19 && hour < 23 && ["2026-12-29", "2026-12-30", "2026-12-31", "2027-01-01", "2027-01-02", "2027-01-03"].includes(date) && !(await logged(id, "remind:" + date))) {
       await log(id, "remind:" + date);
       for (const r of (await groupDebts(id)).filter((x) => x.count > 0))
         await notifyUsers([r.userId], id, {
           title: `Sizda ${r.count} ta qarz qoldi`,
-          body: `${date === "2026-12-31" ? "Bugun" : "31-dekabr"} soat 23:59 gacha topshiring. Aks holda kabinet yopiladi.`,
+          body: `${date === "2027-01-03" ? "Bugun" : "3-yanvar"} soat 23:59 gacha topshiring. Aks holda kabinet yopiladi.`,
           path: "qarzlar", ref: `debt-${date}-${id}-${r.userId}`, urgent: true,
         });
     }

@@ -2867,6 +2867,10 @@ test("qarzlar: majburiy xabarlar, ro'yxat, muddatda yopish va o'qituvchi ochishi
   assert.equal((await camp.debtsOf(group.id, S1.id))[0].items[0].returned, true);
   await pool.query("UPDATE cls_submissions SET status='submitted' WHERE id=$1", [sub]);
   assert.deepEqual(await camp.debtsOf(group.id, S1.id), []);
+  // Muddat ichida: kabinet yopilmaydi, uzaytirish e'loni guruhga bir marta chiqadi.
+  for (let i = 0; i < 2; i++) await camp.runCampaign(Date.parse("2027-01-02T12:00:00+05:00"), true);
+  assert.equal((await pool.query("SELECT count(*)::int AS n FROM cls_announcements WHERE group_id=$1 AND important", [group.id])).rows[0].n, 1);
+  assert.equal((await pool.query("SELECT count(*)::int AS n FROM cls_members WHERE group_id=$1 AND debt_locked_at IS NOT NULL", [group.id])).rows[0].n, 0);
   // Muddat: faqat qarzdorning kabineti yopiladi, bir marta; o'qituvchi ochsa, qayta yopilmaydi.
   await camp.runCampaign(camp.DEBT_DEADLINE + 1000, true);
   const lessons = (u: any) => fetch(base + `/api/platform/class/groups/${group.id}/lessons`, { headers: { ...headers, ...u.h } });

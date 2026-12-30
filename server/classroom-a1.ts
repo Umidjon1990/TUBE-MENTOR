@@ -16,6 +16,7 @@ import type { Express, Request } from "express";
 import { createHash, randomBytes, randomInt } from "node:crypto";
 import { z } from "zod";
 import { pool } from "./db";
+import { isOpenLesson } from "./open-month";
 import { hashPassword, requireAuth } from "./auth";
 import { platformKeyMatches } from "./platform-bridge";
 import { classStore } from "./class-storage";
@@ -165,9 +166,10 @@ export async function partsFor(lessonId: string, groupId: string, userId: string
       [lessonId, groupId, userId],
     )
   ).rows;
+  const openAll = await isOpenLesson(groupId, lessonId);
   return rows.map((r: any) => ({
     id: r.id, kind: r.kind, title: r.title, passPercent: r.pass_percent, maxAttempts: 1, count: r.kind==="listening" && r.sections ? r.sections.reduce((n:number,sec:any)=>n+paperSize(sec.count,r.source_key),0) : paperSize(r.count,r.source_key),
-    best: r.best, attempts: Math.min(1,r.attempts), passed: r.best !== null && r.best >= r.pass_percent, learned: r.learned, videos: r.videos,
+    best: r.best, attempts: Math.min(1,r.attempts), passed: r.best !== null && r.best >= r.pass_percent, learned: r.learned || openAll, videos: r.videos,
     section: r.section || null, hasText: !!r.has_text, seconds: r.kind === "vocab" ? vocabBase(r.seconds) : null, preview: !!r.preview_only,
   }));
 }
@@ -480,7 +482,7 @@ export function registerClassroomA1(app: Express) {
     if (blocked) why(blocked);
     if (part.kind === "vocab" && !teacher && !test) {
       const learned = (await pool.query("SELECT 1 FROM cls_vocab_progress WHERE part_id=$1 AND group_id=$2 AND user_id=$3", [part.id, groupId, uid])).rowCount;
-      if (!learned) why("Avval so‘zlarni yodlash bo‘limidan o‘ting");
+      if (!learned && !(await isOpenLesson(groupId, part.lesson_id))) why("Avval so‘zlarni yodlash bo‘limidan o‘ting");
     }
     const timing = (q: any[], l: any[]) => ({
       ...(part.kind === "vocab" ? { perQuestion: l.map((x: any) => questionSeconds(q[x.q], vocabBase(part.data.seconds))) } : {}),

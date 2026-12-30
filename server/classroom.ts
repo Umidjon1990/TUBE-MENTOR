@@ -7,6 +7,7 @@ import type { Express, NextFunction, Request, Response } from "express";
 import { randomBytes, randomInt } from "node:crypto";
 import { z } from "zod";
 import { pool } from "./db";
+import { isOpenLesson, openLessons } from "./open-month";
 import { VIDEO_TERMS, videoCompleted, videoSourceOf } from "./classroom-videocourse";
 import { requireAuth } from "./auth";
 import { currentOffer, isPreapproved, recordAgreement } from "./classroom-enroll";
@@ -275,6 +276,7 @@ export async function lessonStates(groupId: string, userId: string, teacher = fa
   const manual = new Set(
     (await pool.query("SELECT lesson_id FROM cls_unlocks WHERE group_id=$1 AND user_id=$2", [groupId, userId])).rows.map((r: any) => r.lesson_id),
   );
+  const free = await openLessons(groupId);
   let previousPassed = true;
   return lessons.map((l) => {
     const b = best.get(l.id);
@@ -297,6 +299,7 @@ export async function lessonStates(groupId: string, userId: string, teacher = fa
       else if (new Date(l.opens_at) > now) reason = "date";
       else if (!previousPassed && !(l as any).has_video && l.kind !== "midterm") reason = "previous";
     }
+    if (free.has(String(l.id))) reason = "open"; // ochiq oy: oldingi darsga qaralmaydi
     const unlocked = reason === "open";
     // Oraliq nazorat zanjirni to'smaydi: keyingi darslar unga qaramaydi (o'tish bali yo'q, natija e'lon qilinadi).
     if (l.kind !== "midterm") previousPassed = videoDone ? unlocked && videoDone.has(l.id) : unlocked && (passed || !!b?.attempts);
@@ -430,12 +433,13 @@ async function oralState(groupId: string, lessonId: string, userId: string, task
   const step = chain.find((c: any) => c.pool);
   const strict = !!(await pool.query("SELECT camera_strict FROM cls_groups WHERE id=$1", [groupId])).rows[0]?.camera_strict;
   const sub = sent?.submission || null;
+  const openAll = await isOpenLesson(groupId, lessonId);
   return {
     total: pooled.length,
     maxSeconds: pooled[0]?.max_seconds ?? 60,
     prepSeconds: pooled[0]?.prep_seconds ?? 0,
     starts: pick?.starts || 0,
-    maxStarts: MAX_ORAL_STARTS,
+    maxStarts: openAll ? (pick?.starts || 0) + MAX_ORAL_STARTS : MAX_ORAL_STARTS,
     open: step ? step.open : true,
     closesAt: dueAt,
     closed: !!dueAt && Date.now() > new Date(dueAt).getTime(),
@@ -1042,6 +1046,7 @@ export function registerClassroom(app: Express) {
     const test = teacher || (await isTestUser(uid));
     const pooled = (await pool.query("SELECT * FROM cls_tasks WHERE lesson_id=$1 AND pool ORDER BY created_at", [lessonId])).rows;
     if (!pooled.length) fail(404, "Og‘zaki savol yo‘q");
+    const openAll = await isOpenLesson(id, lessonId); // ochiq oy: qayta boshlash cheklanmaydi
     if (!test) {
       if (state.due_at && Date.now() > new Date(state.due_at).getTime()) fail(403, "Nazorat vaqti tugagan");
       const chainMod = await import("./classroom-chain");
@@ -1059,11 +1064,11 @@ export function registerClassroom(app: Express) {
           "INSERT INTO cls_task_picks(lesson_id,group_id,user_id,task_id) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING RETURNING *",
           [lessonId, id, uid, pooled[randomInt(pooled.length)].id],
         )).rows[0] || (await c.query("SELECT * FROM cls_task_picks WHERE lesson_id=$1 AND group_id=$2 AND user_id=$3 FOR UPDATE", [lessonId, id, uid])).rows[0];
-      if (!test && pick.starts >= MAX_ORAL_STARTS) fail(403, "Urinishlar tugadi. Muammo bo‘lgan bo‘lsa, o‘qituvchingizga yozing — u qayta ruxsat beradi");
+      if (!test && !openAll && pick.starts >= MAX_ORAL_STARTS) fail(403, "Urinishlar tugadi. Muammo bo‘lgan bo‘lsa, o‘qituvchingizga yozing — u qayta ruxsat beradi");
       pick = (await c.query("UPDATE cls_task_picks SET starts=starts+1, started_at=now() WHERE lesson_id=$1 AND group_id=$2 AND user_id=$3 RETURNING *", [lessonId, id, uid])).rows[0];
       await c.query("COMMIT");
       const t = pooled.find((x: any) => x.id === pick.task_id) || fail(404, "Savol topilmadi");
-      return { task: oralTask(t, !!group.camera_strict), starts: pick.starts, maxStarts: MAX_ORAL_STARTS };
+      return { task: oralTask(t, !!group.camera_strict), starts: pick.starts, maxStarts: openAll ? pick.starts + MAX_ORAL_STARTS : MAX_ORAL_STARTS };
     } catch (e) {
       await c.query("ROLLBACK").catch(() => undefined);
       throw e;

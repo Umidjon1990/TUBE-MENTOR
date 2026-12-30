@@ -14,6 +14,7 @@ import { registerQuestionReports } from "./classroom-reports";
 import type { Express, Request } from "express";
 import { z } from "zod";
 import { pool } from "./db";
+import { isOpenLesson, openLessons } from "./open-month";
 import { requireAuth } from "./auth";
 import { platformKeyMatches } from "./platform-bridge";
 import { videoSourceOf } from "./classroom-videocourse";
@@ -324,6 +325,7 @@ export async function hasVideoFile(lessonId: string) {
 export async function mainGate(groupId: string, lessonId: string, userId: string) {
   if (await isTestUser(userId)) return { ok: true, reason: "test" };
   if (await demoOf(groupId)) return { ok: true, reason: "demo" }; // sinov nusxasi: ochiq darsning hamma topshirig'i ochiq
+  if (await isOpenLesson(groupId, lessonId)) return { ok: true, reason: "open-month" };
   const t = (await timings(groupId)).get(lessonId);
   // Tayyor video dars: topshiriqlar videoni ≥90% ko'rgach ochiladi (o'qituvchi qo'lda ochishi mumkin).
   if (await hasVideoFile(lessonId)) {
@@ -416,6 +418,7 @@ export async function lessonFlow(groupId: string, userId: string, teacher: boole
   const test = !teacher && (!!demo || (await isTestUser(userId)));
   const states = await lessonStates(groupId, userId, teacher);
   const parts = await partProgress(groupId, userId);
+  const free = await openLessons(groupId);
   const t = await timings(demo ? demo.source : groupId);
   // Guruhga kech qo'shilgan o'quvchi: qo'shilishidan oldin o'tgan darslar vazifalari uchun qo'shilgan paytdan 48 soat.
   const joined = demo || teacher || video ? null : (await pool.query("SELECT joined_at FROM cls_members WHERE group_id=$1 AND user_id=$2", [groupId, userId])).rows[0]?.joined_at;
@@ -464,13 +467,14 @@ export async function lessonFlow(groupId: string, userId: string, teacher: boole
       : null;
     // Video o'quvchi darsda bo'lmagan o'quvchi kabi: avval yozuv, so'ng tezkor topshiriq.
     const absent = mark === "absent" || (video && !!x.sessionId);
-    const quickOpen = test || (!!x.quickOpens && x.quickOpens <= now && s.unlocked && (!absent || watched >= 90));
+    const openAll = s.unlocked && free.has(String(s.id));
+    const quickOpen = test || openAll || (!!x.quickOpens && x.quickOpens <= now && s.unlocked && (!absent || watched >= 90));
     const quickDue = absent ? x.mainDue : x.quickDue;
-    const quickItem = hasQuick ? { key: "quick", pass: QUICK_PASS, state: state(quickPct !== null, quickOpen, quickDue), percent: quickPct, opensAt: x.quickOpens, dueAt: quickDue, afterWatch: absent && watched < 90 } : null;
+    const quickItem = hasQuick ? { key: "quick", pass: QUICK_PASS, state: state(quickPct !== null, quickOpen, quickDue), percent: quickPct, opensAt: x.quickOpens, dueAt: quickDue, afterWatch: !openAll && absent && watched < 90 } : null;
     const isVideo = videoLessons.has(s.id);
     const vpct = vwatch.get(s.id) || 0;
     const watchItem = isVideo ? { key: "watch", video: true, state: state(vpct >= 90, s.unlocked, x.mainDue), percent: vpct, ready: true, attended: false, skipped: false } : x.sessionId ? { key: "watch", state: state(watched >= 90 || skip, x.ended && x.recordingReady, x.mainDue), percent: watched, skipped: skip && watched < 90, attended, ready: x.recordingReady } : null;
-    const mainOpen = test || s.unlocked && (isVideo ? vpct >= 90 : !x.sessionId || watched >= 90 || skip || (!video && x.ended && !x.recordingReady && !!x.quickOpens && now > x.quickOpens + 24 * H));
+    const mainOpen = test || openAll || s.unlocked && (isVideo ? vpct >= 90 : !x.sessionId || watched >= 90 || skip || (!video && x.ended && !x.recordingReady && !!x.quickOpens && now > x.quickOpens + 24 * H));
     const mainItem = mainHas ? { key: "main", state: state(mainDone, mainOpen, x.mainDue), best: s.best, passed: s.passed, dueAt: x.mainDue, tasks: task, parts: pp } : null;
     const stars = !s.unlocked ? 0 : (hasQuick ? quickPct !== null : ["present", "late", "excused"].includes(mark || "") || !x.sessionId) ? 1 + ((s.best ?? 0) >= 70 ? 1 : 0) + ((s.best ?? 0) >= 90 && late.has(s.id) ? 1 : 0) : 0;
     return {
@@ -589,7 +593,7 @@ export function registerClassroomFlow(app: Express) {
     const state = (await lessonStates(id, uid, teacher)).find((s) => s.id === lessonId) || fail(404, "Dars topilmadi");
     const demo = teacher ? null : await demoOf(id);
     const t = demo ? undefined : (await timings(id)).get(lessonId);
-    const test = !teacher && (!!demo || (await isTestUser(uid)));
+    const test = !teacher && (!!demo || (await isTestUser(uid)) || (state.unlocked && (await isOpenLesson(id, lessonId))));
     if (!teacher && !test && (!state.unlocked || !t?.quickOpens || t.quickOpens > Date.now())) fail(403, "Tezkor topshiriq dars tugagach ochiladi");
     const ab = await absentInfo(t?.sessionId || null, uid);
     if (!teacher && !test && ab.absent && ab.watched < 90) fail(403, "Darsga kirmagansiz: avval dars yozuvini oxirigacha ko‘ring, so‘ng tezkor topshiriq ochiladi");

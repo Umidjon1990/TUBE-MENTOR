@@ -3,6 +3,7 @@
 // • Og'zaki videolar zanjir oxirida: bittasi yuborilgach keyingisi ochiladi.
 // O'qituvchi, sinov hisobi (O'quvchi rejimi) va sinov havolasi uchun zanjir qulflanmaydi.
 import { pool } from "./db";
+import { isOpenLesson } from "./open-month";
 import { PREVIEW_OK, demoOf, isTestUser } from "./classroom";
 
 export const COUNTED: number = 1;
@@ -48,6 +49,7 @@ export async function chainBypass(groupId: string, userId: string, teacher: bool
 export async function lessonChain(groupId: string, lessonId: string, userId: string, bypass = false): Promise<ChainStep[]> {
   const lesson = (await pool.query("SELECT pass_percent FROM cls_lessons WHERE id=$1", [lessonId])).rows[0];
   if (!lesson) return [];
+  if (!bypass) bypass = await isOpenLesson(groupId, lessonId); // ochiq oy: hamma topshiriq birdan ochiq
   const steps: Omit<ChainStep, "open">[] = [];
   const add = (key: string, kind: ChainStep["kind"], title: string, counted: number, best: number | null, pass: number, max = COUNTED) => {
     const s = stepState(counted, best, pass, max);

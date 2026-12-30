@@ -2848,6 +2848,20 @@ test("qarzlar: majburiy xabarlar, ro'yxat, muddatda yopish va o'qituvchi ochishi
   assert.equal((await call(`/groups/${group.id}/campaign/dec26-debts/ack`, {}, S1.h)).status, 200);
   const adm = await get(`/admin/groups/${group.id}/debts`, T.h);
   assert.deepEqual(adm.rows.map((r: any) => [r.count, r.read]), [[1, ["dec26-debts"]], [1, []]]);
+  // Ochiq oy: Zoom'ga kelmagan, yozuvni ko'rmagan o'quvchida ham hamma topshiriq birdan ochiq; og'zaki savol qayta-qayta boshlanadi.
+  const s0 = (await pool.query("INSERT INTO cls_live_sessions(group_id,lesson_id,title,starts_at,status,recording_state) VALUES($1,$2,'x','2026-12-05T14:00:00Z','ended','ready') RETURNING id", [group.id, lesson.id])).rows[0].id;
+  await pool.query("INSERT INTO cls_marks(session_id,user_id,status) VALUES($1,$2,'absent')", [s0, S1.id]);
+  const t2 = (await pool.query("INSERT INTO cls_tasks(lesson_id,title,prompt_uz) VALUES($1,'Vazifa 2','x') RETURNING id", [lesson.id])).rows[0].id;
+  await pool.query("UPDATE cls_tasks SET pool=true WHERE lesson_id=$1", [mid.id]);
+  const opened = async () => { const d = await camp.debtsOf(group.id, S1.id); return [!!d[0].watch, d[0].items.map((i: any) => i.open)]; };
+  assert.deepEqual(await opened(), [true, [true, false]]);
+  process.env.CLASS_OPEN_MONTH = "1";
+  assert.deepEqual(await opened(), [false, [true, true]]);
+  await pool.query("UPDATE cls_group_lessons SET due_at=now()+interval '1 day' WHERE group_id=$1 AND lesson_id=$2", [group.id, mid.id]);
+  for (let i = 0; i < 4; i++) assert.equal((await call(`/groups/${group.id}/lessons/${mid.id}/oral/start`, {}, S1.h)).status, 200);
+  process.env.CLASS_OPEN_MONTH = "0";
+  assert.equal((await call(`/groups/${group.id}/lessons/${mid.id}/oral/start`, {}, S1.h)).status, 403);
+  await pool.query("DELETE FROM cls_tasks WHERE id=$1", [t2]);
   // Yuborilgan (tekshirilmagan) — qarz emas; qaytarilgan — yana qarz.
   const sub = (await pool.query("INSERT INTO cls_submissions(task_id,group_id,user_id,status) VALUES($1,$2,$3,'returned') RETURNING id", [task, group.id, S1.id])).rows[0].id;
   assert.equal((await camp.debtsOf(group.id, S1.id))[0].items[0].returned, true);

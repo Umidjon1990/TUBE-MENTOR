@@ -458,8 +458,9 @@ export async function lessonFlow(groupId: string, userId: string, teacher: boole
     const mainHas = s.has_quiz || task.total > 0 || pp.total > 0;
     const mainDone = (!s.has_quiz || s.attempts > 0) && task.done >= task.total && pp.done >= pp.total && mainHas;
     const state = (done: boolean, open: boolean, due: number | null) => (done ? "done" : !open ? "locked" : due && due < now ? "overdue" : "todo");
+    // Zoom'ga kelmagan, lekin yozuvni ko'rib chiqqan o'quvchi uchun ham bosqich bajarilgan (davomat belgisi — mark — o'zgarmaydi).
     const liveItem = x.sessionId && !demo && !video
-      ? { key: "live", state: ["present", "late", "excused"].includes(mark || "") ? "done" : mark === "absent" ? "overdue" : mark === "pending" ? "todo" : x.ended ? "todo" : "locked", mark, excuse: excuses.get(x.sessionId) || null }
+      ? { key: "live", state: ["present", "late", "excused"].includes(mark || "") || watched >= 90 || (x.ended && skip) ? "done" : mark === "absent" ? "overdue" : mark === "pending" ? "todo" : x.ended ? "todo" : "locked", mark, excuse: excuses.get(x.sessionId) || null }
       : null;
     // Video o'quvchi darsda bo'lmagan o'quvchi kabi: avval yozuv, so'ng tezkor topshiriq.
     const absent = mark === "absent" || (video && !!x.sessionId);

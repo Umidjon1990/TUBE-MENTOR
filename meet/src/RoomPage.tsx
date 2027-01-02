@@ -16,7 +16,9 @@ import {
 import { api } from "./api";
 import { reportError } from "./report";
 import { QualityMeter } from "./quality";
-import { LessonRecorder, deleteSaved, downloadSaved, listSaved, mb, recorderSupport } from "./recorder";
+import { LessonRecorder, deleteSaved, downloadSaved, listSaved, mb, recorderSupport, type Saved } from "./recorder";
+import { ensurePermission, folderSupported, getFolder, pickFolder } from "./savefolder";
+import { InstallButton } from "./install";
 import { Brand, Icon, type IconName, type Tone } from "./icons";
 
 type Joined = { url: string; token: string; role: "teacher" | "student"; title: string; identity: string; name: string; fallbackUrl: string | null; shareUrl: string };
@@ -391,6 +393,12 @@ function Classroom({ room, me, roomId, linkKey, onLeave }: { room: Room; me: Joi
       events.push([ev, tick]);
     for (const [ev, fn] of events) room.on(ev, fn as any);
 
+    // Bu tab ulashilsa, buni aniqlash uchun belgi (Capture Handle). Ulashuvchi uni ko'rib, ulashishni to'xtatadi.
+    try {
+      (navigator.mediaDevices as any)?.setCaptureHandleConfig?.({ handle: "umeet-room", exposeOrigin: true, permittedOrigins: ["*"] });
+    } catch {
+      /* qo'llanmasa — jim */
+    }
     // Telefon ekrani dars paytida o'chib qolmasin.
     let lock: any;
     (navigator as any).wakeLock?.request("screen").then((l: any) => (lock = l)).catch(() => undefined);
@@ -438,8 +446,15 @@ function Classroom({ room, me, roomId, linkKey, onLeave }: { room: Room; me: Joi
     guard("mic", () => lp.setMicrophoneEnabled(!lp.isMicrophoneEnabled).catch(() => Promise.reject(new Error("Mikrofonga ruxsat bering (brauzer sozlamasida)"))));
   const cam = () => guard("cam", () => lp.setCameraEnabled(!lp.isCameraEnabled).catch(() => Promise.reject(new Error("Kameraga ruxsat bering (brauzer sozlamasida)"))));
   const screen = () =>
-    guard("screen", () =>
-      lp
+    guard("screen", async () => {
+      // Yozuvga chat/savollar tushmasligi uchun: tanlovda faqat oynalar va tablar ("butun ekran" yo'q).
+      const md: any = navigator.mediaDevices;
+      if (md && !md.__umeet) {
+        const orig = md.getDisplayMedia.bind(md);
+        md.getDisplayMedia = (o: any = {}) => orig({ ...o, monitorTypeSurfaces: "exclude" });
+        md.__umeet = true;
+      }
+      await lp
         .setScreenShareEnabled(!lp.isScreenShareEnabled, {
           audio: true,
           contentHint: "detail",
@@ -448,8 +463,17 @@ function Classroom({ room, me, roomId, linkKey, onLeave }: { room: Room; me: Joi
           surfaceSwitching: "include",
           systemAudio: "include",
         })
-        .catch((e) => (e?.name === "NotAllowedError" ? undefined : Promise.reject(new Error("Ekranni ulashib bo‘lmadi")))),
-    );
+        .catch((e) => (e?.name === "NotAllowedError" ? undefined : Promise.reject(new Error("Ekranni ulashib bo‘lmadi"))));
+      const st = lp.getTrackPublication(Track.Source.ScreenShare)?.track?.mediaStreamTrack;
+      const handle = (st as any)?.getCaptureHandle?.()?.handle;
+      if (typeof handle === "string" && handle.startsWith("umeet")) {
+        await lp.setScreenShareEnabled(false);
+        toast("U-Meet oynasini ulashib bo‘lmaydi — chat va savollar ko‘rinib qoladi. PDF oynasini tanlang.", "screen", "amber");
+        return;
+      }
+      if ((st?.getSettings() as any)?.displaySurface === "monitor")
+        toast("Butun ekran ulashildi — chat ham yozuvga tushishi mumkin. Faqat PDF oynasini ulashing.", "screen", "amber");
+    });
   const hand = () => {
     const up = !myHand;
     setMyHand(up);
@@ -479,25 +503,27 @@ function Classroom({ room, me, roomId, linkKey, onLeave }: { room: Room; me: Joi
       await teacherCall("speaker", { identity, on });
       if (on) setHands((h) => ({ ...h, [identity]: false }));
     });
+  const savedMsg = (r: Saved | null | undefined) =>
+    r && toast(r.where === "folder" ? `Yozuv saqlandi: «${r.folder}» papkasi` : "Yozuv saqlandi: «Yuklab olinganlar» papkasi", "check", "green");
+  const stopRec = async () => savedMsg(await recorder?.stop());
   const recToggle = () =>
     guard("rec", async () => {
       if (!recorder) return;
       if (recorder.state === "idle") {
+        // Papkaga yozish ruxsatini shu bosishda so'raymiz (keyin so'rab bo'lmaydi).
+        const f = await getFolder();
+        if (f && !(await ensurePermission(f, true))) toast("Papkaga ruxsat berilmadi — yozuv «Yuklab olinganlar»ga tushadi", "close", "amber");
         await recorder.start(me.title);
         tick();
         toast("Yozuv boshlandi", "rec", "red");
       } else if (recorder.state === "recording") recorder.pause();
       else if (recorder.state === "paused") recorder.resume();
     });
-  const recStop = () =>
-    guard("recstop", async () => {
-      await recorder?.stop();
-      toast("Yozuv saqlandi (Yuklab olinganlar papkasida)", "check", "green");
-    });
+  const recStop = () => guard("recstop", stopRec);
   const moveToZoom = () =>
     guard("fallback", async () => {
       if (!confirm("Hamma ishtirokchilarga «Zoom’ga o‘ting» oynasi chiqadi. Davom etasizmi?")) return;
-      if (recorder && recorder.state !== "idle") await recorder.stop();
+      if (recorder && recorder.state !== "idle") await stopRec();
       const r = await teacherCall("fallback");
       setFallback(r.url);
     });
@@ -516,14 +542,14 @@ function Classroom({ room, me, roomId, linkKey, onLeave }: { room: Room; me: Joi
   const endLesson = () =>
     guard("end", async () => {
       if (!confirm("Darsni hamma uchun yakunlaysizmi?")) return;
-      if (recorder && recorder.state !== "idle") await recorder.stop();
+      if (recorder && recorder.state !== "idle") await stopRec();
       await teacherCall("end");
       onLeave("Dars yakunlandi");
     });
   const leave = async () => {
     if (recorder && recorder.state !== "idle") {
       if (!confirm("Yozuv davom etyapti. Chiqsangiz, yozuv to‘xtatilib saqlanadi. Chiqasizmi?")) return;
-      await recorder.stop();
+      await stopRec();
     }
     onLeave();
   };
@@ -838,8 +864,17 @@ function Classroom({ room, me, roomId, linkKey, onLeave }: { room: Room; me: Joi
                   {recUnsupported ? (
                     <p className="error small">{recUnsupported}</p>
                   ) : (
-                    <p className="muted small">Yozuv kompyuteringizda saqlanadi: ekran (bo‘lmasa kamerangiz) va barcha ovozlar. Brauzer yopilib qolsa ham yozilgan qism yo‘qolmaydi.</p>
+                    <>
+                      <RecFolder />
+                      <div className="info-box">
+                        <Icon name="shield" tone="green" size={24} />
+                        <p className="small">
+                          Yozuvga <b>faqat ulashilgan oyna</b> (PDF) — bo‘lmasa kamerangiz — va ovozlar tushadi. <b>Chat, savollar va U-Meet oynasi yozilmaydi.</b> Savol-javob rejimida yozuv o‘zi pauza qiladi. Format: MP4, brauzer yopilib qolsa ham yozilgan qism yo‘qolmaydi.
+                        </p>
+                      </div>
+                    </>
                   )}
+                  <InstallButton />
                   {!me.fallbackUrl && <p className="muted small">Zaxira Zoom havolasi kiritilmagan. Admin sahifasida qo‘shsangiz, «Zoom’ga o‘tkazish» tugmasi paydo bo‘ladi.</p>}
                   <button className="btn wide danger" disabled={!!busy} onClick={endLesson}><Icon name="power" tone="red" size={18} flat /> Darsni hamma uchun yakunlash</button>
                 </div>
@@ -868,6 +903,25 @@ function Classroom({ room, me, roomId, linkKey, onLeave }: { room: Room; me: Joi
           <Ctl icon="leave" tone="red" label="Chiqish" state="leave" onClick={leave} />
         </div>
       </footer>
+    </div>
+  );
+}
+
+/** Yozuvlar saqlanadigan papka (kompyuterda). */
+function RecFolder() {
+  const [name, setName] = useState<string | null>(null);
+  useEffect(() => {
+    getFolder().then((h) => setName(h?.name || null));
+  }, []);
+  if (!folderSupported()) return null;
+  return (
+    <div className="folder-row">
+      <Icon name="folder" tone="amber" size={26} />
+      <span className="folder-name">
+        <small>Yozuvlar saqlanadigan joy</small>
+        <b>{name || "Yuklab olinganlar (Downloads)"}</b>
+      </span>
+      <button className="btn small" onClick={async () => { const h = await pickFolder(); if (h) setName(h.name); }}>{name ? "O‘zgartirish" : "Papka tanlash"}</button>
     </div>
   );
 }

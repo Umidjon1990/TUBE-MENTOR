@@ -4,8 +4,10 @@ import { RoomPage } from "./RoomPage";
 import { Brand, Icon, IconDefs } from "./icons";
 import "./styles.css";
 import { installErrorReporting } from "./report";
+import { InstallButton, registerServiceWorker } from "./install";
 
 installErrorReporting();
+registerServiceWorker();
 
 function Home() {
   return (
@@ -18,6 +20,7 @@ function Home() {
           <span><Icon name="screen" tone="cyan" size={20} /> HD ekran</span>
           <span><Icon name="question" tone="amber" size={20} /> Savollar</span>
         </div>
+        <InstallButton />
         <a className="btn ghost" href="/admin">Admin</a>
       </div>
     </div>

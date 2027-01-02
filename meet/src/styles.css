@@ -438,3 +438,18 @@ select.input { appearance: none; background-image: linear-gradient(45deg, transp
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
+
+/* ---------- Yozuv papkasi, o'rnatish ---------- */
+.folder-row { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 18px; background: rgba(255, 255, 255, 0.03); border: 1px solid var(--line); }
+.folder-name { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.folder-name small { color: var(--muted); font-size: 12px; }
+.folder-name b { font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.info-box { display: flex; gap: 10px; align-items: flex-start; padding: 10px 12px; border-radius: 18px; background: linear-gradient(180deg, rgba(20, 110, 70, 0.22), rgba(20, 110, 70, 0.1)); border: 1px solid rgba(100, 255, 170, 0.22); }
+.info-box p { margin: 0; color: #d6f5e4; line-height: 1.4; }
+.install-btn { display: flex; align-items: center; gap: 12px; width: 100%; padding: 12px 14px; border-radius: 18px; text-align: left; color: var(--text); font: inherit; cursor: pointer; background: linear-gradient(165deg, #14435a, #0d2a40); border: 1px solid rgba(90, 220, 255, 0.35); box-shadow: var(--lift); }
+.install-btn span { display: flex; flex-direction: column; }
+.install-btn b { font-size: 15px; }
+.install-btn small { color: #a9d8ea; font-size: 12px; }
+.install-btn.compact { width: auto; padding: 7px 12px; border-radius: 999px; gap: 8px; }
+.install-btn.compact b { font-size: 13px; }
+.install-btn:active { transform: translateY(2px); }

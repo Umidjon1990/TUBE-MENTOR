@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { api } from "./api";
 import { Brand, Icon } from "./icons";
+import { InstallButton, isInstalledApp } from "./install";
 
 type RoomInfo = {
   id: string;
@@ -74,7 +75,10 @@ export function Admin() {
       <div className="wrap">
         <div className="admin-head">
           <Brand size={42} sub="Admin paneli" />
-          <span className="pill">{rooms.length} ta xona</span>
+          <span className="row">
+            <InstallButton compact />
+            <span className="pill">{rooms.length} ta xona</span>
+          </span>
         </div>
         <h1 style={{ marginBottom: 14 }}>Dars xonalari</h1>
         {!livekit && <p className="error">LiveKit kalitlari hali kiritilmagan — xona ochiladi, lekin darsga kirib bo‘lmaydi.</p>}
@@ -100,7 +104,7 @@ export function Admin() {
             <div className="row wrap-row">
               <button className="btn" onClick={() => copy(r.teacherUrl, r.id + "t")}>{copied === r.id + "t" ? "✓ Nusxalandi" : "O‘qituvchi havolasi"}</button>
               <button className="btn" onClick={() => copy(r.studentUrl, r.id + "s")}>{copied === r.id + "s" ? "✓ Nusxalandi" : "O‘quvchilar havolasi"}</button>
-              <a className="btn primary" href={r.teacherUrl} target="_blank"><Icon name="play" tone="slate" size={18} flat /> Darsni boshlash</a>
+              <a className="btn primary" href={r.teacherUrl} target={isInstalledApp() ? undefined : "_blank"}><Icon name="play" tone="slate" size={18} flat /> Darsni boshlash</a>
             </div>
             <FallbackEdit room={r} h={h} onSaved={load} />
             {r.feedback.comments.length > 0 && (

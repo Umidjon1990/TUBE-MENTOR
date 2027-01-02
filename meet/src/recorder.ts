@@ -2,6 +2,8 @@
 // Video: ekran ulashish (bo'lmasa — o'qituvchi kamerasi). Ovoz: hamma ishtirokchilar aralashmasi.
 // Manba almashsa ham (ekran → kamera) bitta fayl davom etadi: MediaStreamTrackGenerator orqali.
 
+import { copyToFolder, getFolder } from "./savefolder";
+
 export type RecState = "idle" | "recording" | "paused" | "saving";
 
 export function recorderSupport(): string | null {
@@ -12,10 +14,22 @@ export function recorderSupport(): string | null {
   return null;
 }
 
+// MP4 (H.264) — hamma joyda ochiladi (Windows, telefon, Telegram), hajmi kichik, matn tiniq;
+// davomiylik yoziladi, videoni oldinga-orqaga surish ishlaydi. Eski brauzerda — WebM VP9.
+const MIMES = [
+  "video/mp4;codecs=avc1.640028,mp4a.40.2",
+  "video/mp4;codecs=avc1,mp4a.40.2",
+  "video/mp4;codecs=avc1,opus",
+  "video/mp4;codecs=vp9,opus",
+  "video/webm;codecs=vp9,opus",
+  "video/webm;codecs=vp8,opus",
+  "video/webm",
+];
 function pickMime() {
-  for (const m of ["video/webm;codecs=vp9,opus", "video/webm;codecs=vp8,opus", "video/webm"]) if (MediaRecorder.isTypeSupported(m)) return m;
+  for (const m of MIMES) if (MediaRecorder.isTypeSupported(m)) return m;
   return "";
 }
+export type Saved = { where: "folder" | "downloads"; name: string; folder?: string };
 
 export class LessonRecorder {
   state: RecState = "idle";
@@ -47,7 +61,8 @@ export class LessonRecorder {
     this.gen = new w.MediaStreamTrackGenerator({ kind: "video" });
     const stamp = new Date().toISOString().slice(0, 16).replace(/[T:]/g, "-");
     const safe = title.replace(/[^\p{L}\p{N}\- ]+/gu, "").trim().replace(/\s+/g, "-").slice(0, 40) || "dars";
-    this.fileName = `dars-${safe}-${stamp}.webm`;
+    const mime = pickMime();
+    this.fileName = `dars-${safe}-${stamp}.${mime.startsWith("video/mp4") ? "mp4" : "webm"}`;
     this.worker = new Worker(new URL("./rec-worker.ts", import.meta.url), { type: "module" });
     await new Promise<void>((resolve, reject) => {
       this.worker!.onmessage = (e) => {
@@ -64,7 +79,8 @@ export class LessonRecorder {
     };
     if (this.pendingVideo) this.setVideo(this.pendingVideo);
     const stream = new MediaStream([this.gen, this.dest.stream.getAudioTracks()[0]]);
-    this.rec = new MediaRecorder(stream, { mimeType: pickMime(), videoBitsPerSecond: 1_500_000, audioBitsPerSecond: 96_000 });
+    // 1,5 Mbit/s — yuqori chegara: PDF kabi kam o'zgaradigan ekranda kodek ancha kam ishlatadi (~0,4–0,6 Mbit/s).
+    this.rec = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 1_500_000, audioBitsPerSecond: 128_000 });
     this.rec.ondataavailable = (e) => {
       if (!e.data.size) return;
       const blob = e.data;
@@ -135,9 +151,9 @@ export class LessonRecorder {
     }
   }
 
-  /** To'xtatadi, faylni yopadi va yuklab olishni boshlaydi. */
-  async stop() {
-    if (!this.rec || this.state === "idle" || this.state === "saving") return;
+  /** To'xtatadi, faylni yopadi va tanlangan papkaga (bo'lmasa "Yuklab olinganlar"ga) saqlaydi. */
+  async stop(): Promise<Saved | null> {
+    if (!this.rec || this.state === "idle" || this.state === "saving") return null;
     this.state = "saving";
     this.onChange();
     const done = new Promise<void>((r) => (this.rec!.onstop = () => r()));
@@ -163,9 +179,10 @@ export class LessonRecorder {
     for (const id of [...this.audio.keys()]) this.removeAudio(id);
     await this.ctx?.close().catch(() => undefined);
     const name = this.fileName;
+    const saved = await deliverSaved(name);
     this.state = "idle";
     this.onChange();
-    await downloadSaved(name);
+    return saved;
   }
 }
 
@@ -192,6 +209,20 @@ export async function downloadSaved(name: string) {
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 60_000);
+}
+/** Brauzer ichki diskidagi yozuvni papkaga ko'chiradi (so'ng ichkaridan o'chiradi) yoki yuklab beradi. */
+export async function deliverSaved(name: string): Promise<Saved> {
+  const folder = await getFolder();
+  if (folder) {
+    const dir: any = await navigator.storage.getDirectory();
+    const file = await (await dir.getFileHandle(name)).getFile();
+    if (await copyToFolder(folder, name, file)) {
+      await dir.removeEntry(name).catch(() => undefined);
+      return { where: "folder", name, folder: folder.name };
+    }
+  }
+  await downloadSaved(name);
+  return { where: "downloads", name };
 }
 export async function deleteSaved(name: string) {
   const dir: any = await navigator.storage.getDirectory();

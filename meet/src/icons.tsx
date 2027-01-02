@@ -250,6 +250,22 @@ const GLYPHS: Record<string, { g: G; inner?: ReactNode }> = {
     g: (p) => <circle cx="24" cy="24" r="20" fill={p} />,
     inner: S("M24 13v12l7 5", W, 4),
   },
+  folder: {
+    g: (p) => (
+      <>
+        <path d="M4 12a4 4 0 0 1 4-4h10l4 4h18a4 4 0 0 1 4 4v3H4z" fill={p} opacity=".75" />
+        <path d="M4 18h40v20a4 4 0 0 1-4 4H8a4 4 0 0 1-4-4z" fill={p} />
+      </>
+    ),
+  },
+  download: {
+    g: (p) => (
+      <>
+        <rect x="4" y="32" width="40" height="11" rx="4" fill={p} />
+        <path d="M20 4h8v16h7.5c1.4 0 2 1.6 1.1 2.6L25.5 33.4c-.8.8-2.2.8-3 0L11.4 22.6c-.9-1-.3-2.6 1.1-2.6H20z" fill={p} />
+      </>
+    ),
+  },
   shield: {
     g: (p) => <path d="M24 3.5l17 6.3v12.5c0 10.6-7.1 19.4-17 22.2-9.9-2.8-17-11.6-17-22.2V9.8z" fill={p} />,
     inner: S("M16 24l6 6 11-12", W, 4.5),

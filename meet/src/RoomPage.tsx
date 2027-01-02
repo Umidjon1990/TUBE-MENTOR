@@ -354,6 +354,10 @@ function Classroom({ room, me, roomId, linkKey, onLeave, meter }: { room: Room; 
   const [, tick] = useReducer((x) => x + 1, 0);
   const teacher = me.role === "teacher";
   const mobile = useMedia("(max-width: 760px)");
+  const phoneLand = useMedia("(max-height: 520px) and (orientation: landscape) and (pointer: coarse)");
+  // Telefonda ekran ulashilganda chat/savollar ekran ostida doim ochiq turadi.
+  const [inlineTab, setInlineTab] = useState<"chat" | "questions">("chat");
+  const seenRef = useRef({ chat: false, questions: false });
   const [panel, setPanel] = useState<Tab | "">("");
   const [chat, setChat] = useState<Chat[]>([]);
   const [questions, setQuestions] = useState<Question[]>([]);
@@ -458,7 +462,7 @@ function Classroom({ room, me, roomId, linkKey, onLeave, meter }: { room: Room; 
       if (topic === "rec" && fromTeacher && typeof msg.state === "string") setTeacherRec(msg.state);
       if (topic === "chat" && typeof msg.text === "string") {
         setChat((c) => [...c.slice(-199), { from: p.name || "—", text: msg.text.slice(0, 1000), at: Date.now(), teacher: fromTeacher }]);
-        if (panelRef.current !== "chat") setUnread((u) => u + 1);
+        if (!seenRef.current.chat) setUnread((u) => u + 1);
       }
       if (topic === "hand") {
         setHands((h) => ({ ...h, [p.identity]: !!msg.up }));
@@ -466,7 +470,7 @@ function Classroom({ room, me, roomId, linkKey, onLeave, meter }: { room: Room; 
       }
       if (topic === "q" && typeof msg.id === "string" && typeof msg.text === "string") {
         upsertQuestion({ id: msg.id.slice(0, 64), from: p.name || "—", fromId: p.identity, text: msg.text.slice(0, 300), at: Date.now(), voters: [], answered: false });
-        if (panelRef.current !== "questions") setUnseenQ((n) => n + 1);
+        if (!seenRef.current.questions) setUnseenQ((n) => n + 1);
         if (teacher) toast(`Yangi savol: ${p.name}`, "question", "amber");
       }
       if (topic === "qv" && typeof msg.id === "string")
@@ -864,20 +868,57 @@ function Classroom({ room, me, roomId, linkKey, onLeave, meter }: { room: Room; 
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [panel]);
+  const inline = (mobile || phoneLand) && !!screenShown;
+  seenRef.current = {
+    chat: panel === "chat" || (inline && !panel && inlineTab === "chat"),
+    questions: panel === "questions" || (inline && !panel && inlineTab === "questions"),
+  };
+  useEffect(() => {
+    if (seenRef.current.chat) setUnread(0);
+    if (seenRef.current.questions) setUnseenQ(0);
+  }, [inline, inlineTab, panel]);
   const open = (t: Tab) => {
+    if (inline && (t === "chat" || t === "questions")) {
+      setPanel("");
+      setInlineTab(t);
+      return;
+    }
     if (panel === t) return setPanel("");
     setPanel(t);
     if (t === "chat") setUnread(0);
     if (t === "questions") setUnseenQ(0);
   };
   const tabs: { id: Tab; label: string; icon: IconName; tone: Tone; badge?: number }[] = [
-    { id: "chat", label: "Chat", icon: "chat", tone: "pink", badge: panel === "chat" ? 0 : unread },
-    { id: "questions", label: "Savollar", icon: "question", tone: "amber", badge: panel === "questions" ? 0 : teacher ? openQ : unseenQ },
+    { id: "chat", label: "Chat", icon: "chat", tone: "pink", badge: seenRef.current.chat ? 0 : unread },
+    { id: "questions", label: "Savollar", icon: "question", tone: "amber", badge: seenRef.current.questions ? 0 : teacher ? openQ : unseenQ },
     { id: "people", label: "Odamlar", icon: "people", tone: "teal", badge: teacher ? handCount : 0 },
     ...(teacher ? [{ id: "teacher" as Tab, label: "Boshqaruv", icon: "sliders" as IconName, tone: "violet" as Tone }] : []),
     { id: "devices", label: "Qurilmalar", icon: "headset", tone: "blue" },
   ];
-  const menuBadge = tabs.filter((t) => t.id !== "chat").reduce((s, t) => s + (t.badge || 0), 0);
+  const menuBadge = tabs.filter((t) => t.id !== "chat" && !(inline && t.id === "questions")).reduce((s, t) => s + (t.badge || 0), 0);
+  const chatEl = (
+    <ChatPanel
+      chat={chat}
+      onSend={(text) => {
+        send("chat", { text });
+        setChat((c) => [...c, { from: "Siz", text, at: Date.now(), mine: true }]);
+      }}
+    />
+  );
+  const questionsEl = (
+    <QuestionsPanel
+      questions={questions}
+      me={me.identity}
+      teacher={teacher}
+      pinned={pinned}
+      onAsk={ask}
+      onVote={vote}
+      onAnswered={markAnswered}
+      onPin={pin}
+      onWord={(id) => giveWord(id, true)}
+      online={(id) => people.some((p) => p.identity === id)}
+    />
+  );
 
   return (
     <div className={"room" + (mobile ? " is-mobile" : "") + (panel ? " panel-open" : "")}>
@@ -922,6 +963,37 @@ function Classroom({ room, me, roomId, linkKey, onLeave, meter }: { room: Room; 
           )}
         </div>
       )}
+      {inline && screenShown ? (
+        <main className={"stage inline" + (phoneLand ? " land" : "")}>
+          <div className="screen" ref={screenRef}>
+            <ZoomBox resetKey={screenShown.sid || ""}>
+              <VideoView track={screenShown} fit="contain" />
+            </ZoomBox>
+            <button className="fs-btn" onClick={fullscreen} aria-label="To‘liq ekran"><Icon name="expand" tone="slate" size={16} flat /></button>
+          </div>
+          {!phoneLand && (
+            <div className="mini-strip">
+              {ordered.slice(0, 12).map((p) => (
+                <MiniPerson key={p.identity} p={p} me={p === lp} hand={!!hands[p.identity]} teacher={roleOf(p) === "teacher"} />
+              ))}
+              {people.length > 12 && <button className="mini more" onClick={() => open("people")}>+{people.length - 12}</button>}
+            </div>
+          )}
+          <section className="inline-chat">
+            <div className="inline-tabs">
+              <button className={"tab" + (inlineTab === "chat" ? " on" : "")} onClick={() => setInlineTab("chat")}>
+                <Icon name="chat" tone="pink" size={16} flat /> Chat
+                {!seenRef.current.chat && unread ? <i className="badge">{unread}</i> : null}
+              </button>
+              <button className={"tab" + (inlineTab === "questions" ? " on" : "")} onClick={() => setInlineTab("questions")}>
+                <Icon name="question" tone="amber" size={16} flat /> Savollar
+                {!seenRef.current.questions && (teacher ? openQ : unseenQ) ? <i className="badge">{teacher ? openQ : unseenQ}</i> : null}
+              </button>
+            </div>
+            {inlineTab === "chat" ? chatEl : questionsEl}
+          </section>
+        </main>
+      ) : (
       <main className={"stage" + (screenShown ? " with-screen" : "")}>
         {screenShown && (
           <div className="screen" ref={screenRef} onDoubleClick={fullscreen}>
@@ -939,6 +1011,7 @@ function Classroom({ room, me, roomId, linkKey, onLeave, meter }: { room: Room; 
           )}
         </div>
       </main>
+      )}
 
       {(state === ConnectionState.Reconnecting || state === ConnectionState.SignalReconnecting || lp.connectionQuality === ConnectionQuality.Lost) && (
         <div className="overlay"><span className="spinner" /> Internet uzildi. Qayta ulanmoqda…</div>
@@ -1032,30 +1105,9 @@ function Classroom({ room, me, roomId, linkKey, onLeave, meter }: { room: Room; 
                 </div>
               )}
 
-              {panel === "chat" && (
-                <ChatPanel
-                  chat={chat}
-                  onSend={(text) => {
-                    send("chat", { text });
-                    setChat((c) => [...c, { from: "Siz", text, at: Date.now(), mine: true }]);
-                  }}
-                />
-              )}
+              {panel === "chat" && chatEl}
 
-              {panel === "questions" && (
-                <QuestionsPanel
-                  questions={questions}
-                  me={me.identity}
-                  teacher={teacher}
-                  pinned={pinned}
-                  onAsk={ask}
-                  onVote={vote}
-                  onAnswered={markAnswered}
-                  onPin={pin}
-                  onWord={(id) => giveWord(id, true)}
-                  online={(id) => people.some((p) => p.identity === id)}
-                />
-              )}
+              {panel === "questions" && questionsEl}
 
               {panel === "people" && (
                 <div className="scroll people">
@@ -1204,6 +1256,106 @@ function RecFolder() {
         <b>{name || "Yuklab olinganlar (Downloads)"}</b>
       </span>
       <button className="btn small" onClick={async () => { const h = await pickFolder(); if (h) setName(h.name); }}>{name ? "O‘zgartirish" : "Papka tanlash"}</button>
+    </div>
+  );
+}
+
+/** Ekran ostidagi ixcham ishtirokchi: kamera bo'lsa kichik video, bo'lmasa avatar. */
+function MiniPerson({ p, me, hand, teacher }: { p: Participant; me: boolean; hand: boolean; teacher: boolean }) {
+  const pub = p.getTrackPublication(Track.Source.Camera);
+  const track = pub?.track && !pub.isMuted ? pub.track : null;
+  return (
+    <div className={"mini" + (p.isSpeaking ? " speaking" : "") + (teacher ? " is-teacher" : "")} title={p.name + (me ? " (siz)" : "")}>
+      {track ? <VideoView track={track} fit="cover" mirror={me} /> : <Avatar name={p.name || "?"} size={40} />}
+      {hand && <span className="mini-hand">✋</span>}
+      {!p.isMicrophoneEnabled ? null : <span className="mini-mic" />}
+    </div>
+  );
+}
+
+/** Barmoq bilan kattalashtirish (2 barmoq), surish (1 barmoq) va ikki marta bosib 2,5× yaqinlashtirish.
+ *  Faqat transform — GPU'da, qotirmaydi. */
+function ZoomBox({ children, resetKey }: { children: ReactNode; resetKey: string }) {
+  const box = useRef<HTMLDivElement>(null);
+  const inner = useRef<HTMLDivElement>(null);
+  const st = useRef({ s: 1, x: 0, y: 0 });
+  const pts = useRef(new Map<number, { x: number; y: number }>());
+  const start = useRef<any>(null);
+  const tap = useRef({ t: 0, x: 0, y: 0, moved: false });
+  const apply = (anim = false) => {
+    const el = inner.current;
+    const b = box.current;
+    if (!el || !b) return;
+    const { s } = st.current;
+    const mx = ((s - 1) * b.clientWidth) / 2;
+    const my = ((s - 1) * b.clientHeight) / 2;
+    st.current.x = Math.max(-mx, Math.min(mx, st.current.x));
+    st.current.y = Math.max(-my, Math.min(my, st.current.y));
+    el.style.transition = anim ? "transform .18s ease-out" : "none";
+    el.style.transform = `translate(${st.current.x}px, ${st.current.y}px) scale(${s})`;
+  };
+  useEffect(() => {
+    st.current = { s: 1, x: 0, y: 0 };
+    apply();
+  }, [resetKey]);
+  const dist = () => {
+    const [a, b] = [...pts.current.values()];
+    return Math.hypot(a.x - b.x, a.y - b.y);
+  };
+  return (
+    <div
+      ref={box}
+      className="zoom-box"
+      onPointerDown={(e) => {
+        (e.target as Element).setPointerCapture?.(e.pointerId);
+        pts.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        if (pts.current.size === 2) start.current = { d: dist(), s: st.current.s };
+        else start.current = { px: e.clientX, py: e.clientY, x: st.current.x, y: st.current.y };
+        tap.current.moved = false;
+      }}
+      onPointerMove={(e) => {
+        if (!pts.current.has(e.pointerId)) return;
+        pts.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        const sp = start.current;
+        if (!sp) return;
+        if (pts.current.size === 2 && sp.d) {
+          st.current.s = Math.max(1, Math.min(4, (sp.s * dist()) / sp.d));
+          tap.current.moved = true;
+          apply();
+        } else if (pts.current.size === 1 && sp.px != null) {
+          const dx = e.clientX - sp.px, dy = e.clientY - sp.py;
+          if (Math.abs(dx) + Math.abs(dy) > 8) tap.current.moved = true;
+          if (st.current.s > 1) {
+            st.current.x = sp.x + dx;
+            st.current.y = sp.y + dy;
+            apply();
+          }
+        }
+      }}
+      onPointerUp={(e) => {
+        pts.current.delete(e.pointerId);
+        if (pts.current.size === 1) {
+          const [p] = [...pts.current.values()];
+          start.current = { px: p.x, py: p.y, x: st.current.x, y: st.current.y };
+          return;
+        }
+        if (pts.current.size) return;
+        const now = Date.now();
+        if (!tap.current.moved && now - tap.current.t < 320 && Math.hypot(e.clientX - tap.current.x, e.clientY - tap.current.y) < 30) {
+          const b = box.current!.getBoundingClientRect();
+          if (st.current.s > 1) st.current = { s: 1, x: 0, y: 0 };
+          else {
+            const s = 2.5;
+            // bosilgan joyni markazga olib kelamiz
+            st.current = { s, x: -(e.clientX - b.left - b.width / 2) * (s - 1), y: -(e.clientY - b.top - b.height / 2) * (s - 1) };
+          }
+          apply(true);
+          tap.current.t = 0;
+        } else tap.current = { t: now, x: e.clientX, y: e.clientY, moved: false };
+      }}
+      onPointerCancel={(e) => pts.current.delete(e.pointerId)}
+    >
+      <div ref={inner} className="zoom-inner">{children}</div>
     </div>
   );
 }

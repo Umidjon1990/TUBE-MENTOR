@@ -535,3 +535,32 @@ select.input { appearance: none; background-image: linear-gradient(45deg, transp
   .show-xs { display: inline; }
   .admin-title { align-items: center; }
 }
+
+/* ---------- Telefon: ekran + doimiy chat ---------- */
+.stage.inline { flex-direction: column; gap: 6px; padding: 2px 8px 4px; }
+.stage.inline .screen { flex: none; width: 100%; aspect-ratio: 16 / 9; border-radius: 16px; }
+.zoom-box { position: absolute; inset: 0; overflow: hidden; touch-action: none; }
+.zoom-inner { width: 100%; height: 100%; transform-origin: center center; will-change: transform; }
+.zoom-inner video { width: 100%; height: 100%; display: block; }
+.stage.inline .fs-btn { padding: 7px; }
+.mini-strip { flex: none; display: flex; gap: 8px; overflow-x: auto; scrollbar-width: none; padding: 3px 2px; }
+.mini-strip::-webkit-scrollbar { display: none; }
+.mini { position: relative; flex: none; width: 44px; height: 44px; border-radius: 50%; overflow: hidden; display: grid; place-items: center; border: 2px solid transparent; }
+.mini.is-teacher { border-color: rgba(150, 130, 255, 0.8); }
+.mini.speaking { border-color: rgba(70, 230, 150, 0.95); box-shadow: 0 0 0 3px rgba(70, 230, 150, 0.3); }
+.mini video { width: 100%; height: 100%; object-fit: cover; }
+.mini .avatar3d { width: 40px; height: 40px; font-size: 15px; }
+.mini.more { background: linear-gradient(165deg, #2c3570, #181e48); color: #dfe4ff; font: inherit; font-size: 13px; font-weight: 800; border: 1px solid var(--line2); cursor: pointer; }
+.mini-hand { position: absolute; right: -2px; bottom: -2px; font-size: 14px; }
+.mini-mic { position: absolute; right: 2px; top: 2px; width: 9px; height: 9px; border-radius: 50%; background: #22c55e; border: 2px solid #0c1130; }
+.inline-chat { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 8px; padding: 8px; border-radius: 20px; background: linear-gradient(180deg, #161c44, #0f1436); border: 1px solid var(--line2); }
+.inline-tabs { display: flex; gap: 4px; padding: 3px; border-radius: 14px; background: rgba(0, 0, 0, 0.25); flex: none; }
+.inline-tabs .tab { flex: 1; justify-content: center; padding: 6px 8px; }
+.inline-chat .composer .input { padding: 10px 14px; }
+.inline-chat .send-btn { width: 44px; height: 44px; }
+.inline-chat .empty { padding: 8px; }
+.inline-chat .empty .i3d { width: 36px; height: 36px; }
+/* Telefon yotiq: ekran chapda (katta), chat o'ngda */
+.stage.inline.land { flex-direction: row; }
+.stage.inline.land .screen { aspect-ratio: auto; height: 100%; width: auto; flex: 1; }
+.stage.inline.land .inline-chat { flex: none; width: 36%; }

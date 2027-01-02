@@ -190,7 +190,7 @@ setInterval(async () => {
     }
     const l = await liveOf(svcReady()!, room);
     console.log(
-      `[monitor] ${room} onlayn=${l.online}/${l.max} mik=${l.micOn} kam=${l.camOn} ekran=${l.screen ? "ha" : "yo'q"} | sifat a'lo ${l.quality.excellent}% yaxshi ${l.quality.good}% sust ${l.quality.poor}% uzilgan ${l.quality.lost}% | rtt=${l.rttMs}ms yo'qolish=${l.audioLossPct}% ovoz_uzilish=${l.audioGlitchPct}% qotish=${l.freezesLastMin} qayta_ulanish=${l.reconnectsLastMin} yomon=${l.badListeners} | 5daq: kirdi=${l.last5min.joins} xato=${l.last5min.joinErrors} to'lgan=${l.last5min.full} brauzer_xato=${l.last5min.clientErrors}`,
+      `[monitor] ${room} onlayn=${l.online}/${l.max} mik=${l.micOn} kam=${l.camOn} ekran=${l.screen ? "ha" : "yo'q"} | sifat a'lo ${l.quality.excellent}% yaxshi ${l.quality.good}% sust ${l.quality.poor}% uzilgan ${l.quality.lost}% | rtt=${l.rttMs ?? "—"}ms yo'qolish=${l.audioLossPct ?? "—"}% ovoz_uzilish=${l.audioGlitchPct ?? "—"}% qotish=${l.freezesLastMin} qayta_ulanish=${l.reconnectsLastMin} yomon=${l.badListeners} | 5daq: kirdi=${l.last5min.joins} xato=${l.last5min.joinErrors} to'lgan=${l.last5min.full} brauzer_xato=${l.last5min.clientErrors}`,
     );
   }
 }, 30_000).unref();

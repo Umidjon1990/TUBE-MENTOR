@@ -54,10 +54,59 @@ const wrap = (fn: (req: express.Request, res: express.Response) => Promise<unkno
     }
   };
 const needReady = () => (ready ? rooms! : fail(503, "LiveKit kalitlari hali kiritilmagan (LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_SECRET)"));
+/** Parolni taxmin qilishdan himoya: bitta manzildan 15 daqiqada 5 ta xato urinish — keyin blok. */
+const adminFails = new Map<string, { n: number; until: number }>();
 const needAdmin = (req: express.Request) => {
   if (!ADMIN_PASSWORD) fail(503, "ADMIN_PASSWORD o‘rnatilmagan");
-  if (!safeEq(String(req.get("x-admin-key") || ""), ADMIN_PASSWORD)) fail(401, "Parol noto‘g‘ri");
+  const ip = req.ip || "?";
+  const now = Date.now();
+  const rec = adminFails.get(ip);
+  if (rec && rec.until > now && rec.n >= 5) fail(429, `Ko‘p noto‘g‘ri urinish. ${Math.ceil((rec.until - now) / 60000)} daqiqadan keyin qayta urinib ko‘ring`);
+  if (!safeEq(String(req.get("x-admin-key") || ""), ADMIN_PASSWORD)) {
+    const r = rec && rec.until > now ? rec : { n: 0, until: now + 15 * 60_000 };
+    r.n++;
+    adminFails.set(ip, r);
+    if (adminFails.size > 5000) adminFails.clear();
+    fail(401, "Parol noto‘g‘ri");
+  }
+  adminFails.delete(ip);
 };
+
+/* ---------- Dars nazorati (xotirada; server qayta ishga tushsa — tozalanadi) ---------- */
+type Ctl = { locked: boolean; micLock: boolean; camLock: boolean; speakers: Set<string>; banned: Map<string, number>; devices: Map<string, string> };
+const controls = new Map<string, Ctl>();
+const ctlOf = (room: string): Ctl => {
+  let c = controls.get(room);
+  if (!c) controls.set(room, (c = { locked: false, micLock: false, camLock: false, speakers: new Set(), banned: new Map(), devices: new Map() }));
+  return c;
+};
+const ctlView = (c: Ctl) => ({ locked: c.locked, micLock: c.micLock, camLock: c.camLock });
+/** O'quvchi hozir nimani yoqishi mumkin. Diqqat: LiveKit'da bo'sh ro'yxat "hammasi mumkin" degani — shuning uchun canPublish ham boshqariladi. */
+function studentPerms(c: Ctl, identity: string) {
+  const sources: TrackSource[] = [];
+  if (!c.micLock || c.speakers.has(identity)) sources.push(TrackSource.MICROPHONE);
+  if (!c.camLock) sources.push(TrackSource.CAMERA);
+  return { canSubscribe: true, canPublishData: true, canPublish: sources.length > 0, canPublishSources: sources.length ? sources : [TrackSource.MICROPHONE] };
+}
+/** Xonadagi barcha o'quvchilar ruxsatini yangilaydi; ruxsati olinganlarning yo'lagini o'chiradi. */
+async function applyPerms(svc: RoomServiceClient, room: string) {
+  const c = ctlOf(room);
+  const people = await svc.listParticipants(room).catch(() => []);
+  await Promise.all(
+    people.filter((p) => !isTeacher(p)).map(async (p) => {
+      const perm = studentPerms(c, p.identity);
+      await svc.updateParticipant(room, p.identity, undefined, perm).catch(() => undefined);
+      for (const t of p.tracks || []) {
+        const src = t.source as unknown as TrackSource;
+        const allowed = perm.canPublish && perm.canPublishSources.includes(src);
+        if (!allowed && !t.muted) await svc.mutePublishedTrack(room, p.identity, t.sid, true).catch(() => undefined);
+      }
+    }),
+  );
+  await command(svc, room, { type: "controls", ...ctlView(c) });
+}
+/** O'quvchi o'qituvchi nomini ololmaydi (chalg'itmaslik uchun). */
+const RESERVED = /(ustoz|ustaz|o.?qituvchi|muallim|domla|teacher|admin|moderator|устоз|ўқитувчи|учитель|админ)/i;
 const str = (v: unknown, max: number) => (typeof v === "string" ? v.trim().slice(0, max) : "");
 /** Zaxira havola: faqat https (Zoom, Google Meet va h.k.). Bo'sh — o'chiriladi. */
 const urlOk = (v: unknown): string | null => {
@@ -76,6 +125,13 @@ const roomIdOk = (v: unknown) => (typeof v === "string" && /^[a-z0-9]{6,24}$/.te
 const app = express();
 app.disable("x-powered-by");
 app.set("trust proxy", true);
+app.use((_req, res, next) => {
+  res.setHeader("Strict-Transport-Security", "max-age=31536000");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+  res.setHeader("Permissions-Policy", "camera=(self), microphone=(self), display-capture=(self), fullscreen=(self)");
+  next();
+});
 app.use(express.json({ limit: "64kb" }));
 app.use(express.text({ limit: "64kb", type: "text/plain" }));
 
@@ -135,25 +191,29 @@ app.post("/api/join", wrap(async (req) => {
   const r = (await store.getRoom(room)) || fail(404, "Xona topilmadi");
   const name = str(req.body?.name, 60) || (role === "t" ? "O‘qituvchi" : "O‘quvchi");
   const teacher = role === "t";
+  const c = ctlOf(room);
+  const device = str(req.body?.device, 40);
+  if (!teacher) {
+    if (RESERVED.test(name.replace(/[ʻʼ'`‘’]/g, ""))) fail(400, "Bu ismni tanlab bo‘lmaydi — ism va familiyangizni yozing");
+    if (device && (c.banned.get(device) || 0) > Date.now()) fail(403, "O‘qituvchi sizni bu darsdan chiqargan");
+    if (c.locked) fail(423, "Dars qulflangan — yangi ishtirokchi kira olmaydi. O‘qituvchiga yozing");
+  }
   const identity = `${role}-${randomBytes(5).toString("hex")}`;
+  if (device) {
+    c.devices.set(identity, device);
+    if (c.devices.size > 2000) c.devices.clear();
+  }
   const at = new AccessToken(LK_KEY, LK_SECRET, {
     identity,
     name,
     ttl: "6h",
     metadata: JSON.stringify({ role: teacher ? "teacher" : "student" }),
   });
-  at.addGrant({
-    room,
-    roomJoin: true,
-    canSubscribe: true,
-    canPublish: true,
-    canPublishData: true,
-    canUpdateOwnMetadata: false,
-    // O'quvchi ekranni ulasha olmaydi — faqat mikrofon va kamera.
-    canPublishSources: teacher
-      ? [TrackSource.MICROPHONE, TrackSource.CAMERA, TrackSource.SCREEN_SHARE, TrackSource.SCREEN_SHARE_AUDIO]
-      : [TrackSource.MICROPHONE, TrackSource.CAMERA],
-  });
+  // O'quvchi ekranni ulasha olmaydi — faqat mikrofon va kamera (qulf yoqilgan bo'lsa — ular ham yo'q).
+  const perm = teacher
+    ? { canSubscribe: true, canPublish: true, canPublishData: true, canPublishSources: [TrackSource.MICROPHONE, TrackSource.CAMERA, TrackSource.SCREEN_SHARE, TrackSource.SCREEN_SHARE_AUDIO] }
+    : studentPerms(c, identity);
+  at.addGrant({ room, roomJoin: true, canUpdateOwnMetadata: false, ...perm });
   const base = `${req.protocol}://${req.get("host")}`;
   return {
     url: LK_URL,
@@ -163,6 +223,7 @@ app.post("/api/join", wrap(async (req) => {
     identity,
     name,
     fallbackUrl: r.fallback_url || null,
+    controls: ctlView(c),
     // Ulashish uchun doim O'QUVCHI havolasi beriladi (o'qituvchi havolasi hech qachon tarqalmaydi).
     shareUrl: `${base}/r/${room}?k=${sign(room, "s")}`,
   };
@@ -196,6 +257,11 @@ app.post("/api/room/:id/mute-all", wrap(async (req) => {
       }
     }
   }
+  const c = ctlOf(room);
+  if (c.micLock && c.speakers.size) {
+    c.speakers.clear();
+    await applyPerms(svc, room);
+  }
   await command(svc, room, { type: "muted-all" });
   return { muted };
 }));
@@ -203,6 +269,12 @@ app.post("/api/room/:id/mute-all", wrap(async (req) => {
 app.post("/api/room/:id/unmute-all", wrap(async (req) => {
   const svc = needReady();
   const room = teacherOnly(req);
+  const c = ctlOf(room);
+  if (c.micLock) {
+    // Savol-javob: qulf bo'lsa ham hammaga mikrofon ruxsati beriladi (tugagach mute-all qaytaradi).
+    for (const p of await svc.listParticipants(room).catch(() => [])) if (!isTeacher(p)) c.speakers.add(p.identity);
+    await applyPerms(svc, room);
+  }
   await command(svc, room, { type: "unmute-all" });
   return { ok: true };
 }));
@@ -212,11 +284,50 @@ app.post("/api/room/:id/speaker", wrap(async (req) => {
   const room = teacherOnly(req);
   const identity = str(req.body?.identity, 40) || fail(400, "Ishtirokchi tanlanmagan");
   const on = Boolean(req.body?.on);
-  if (on) return command(svc, room, { type: "unmute-you" }, [identity]);
+  const c = ctlOf(room);
+  if (on) {
+    if (c.micLock) {
+      c.speakers.add(identity);
+      await svc.updateParticipant(room, identity, undefined, studentPerms(c, identity)).catch(() => undefined);
+    }
+    return command(svc, room, { type: "unmute-you" }, [identity]);
+  }
+  if (c.speakers.delete(identity) && c.micLock) await svc.updateParticipant(room, identity, undefined, studentPerms(c, identity)).catch(() => undefined);
   const p = (await svc.listParticipants(room).catch(() => [])).find((x) => x.identity === identity);
   for (const t of p?.tracks || []) if (t.type === TrackType.AUDIO) await svc.mutePublishedTrack(room, identity, t.sid, true).catch(() => undefined);
   return { ok: true };
 }));
+/** Xonani qulflash, mikrofon/kamera qulfi. Body: { locked?, micLock?, camLock? } */
+app.post("/api/room/:id/controls", wrap(async (req) => {
+  const svc = needReady();
+  const room = teacherOnly(req);
+  const c = ctlOf(room);
+  const b = req.body || {};
+  if (typeof b.locked === "boolean") c.locked = b.locked;
+  if (typeof b.micLock === "boolean") {
+    c.micLock = b.micLock;
+    c.speakers.clear();
+  }
+  if (typeof b.camLock === "boolean") c.camLock = b.camLock;
+  await applyPerms(svc, room);
+  return ctlView(c);
+}));
+/** O'quvchini chiqarish. U shu qurilmadan 3 soat qayta kira olmaydi. */
+app.post("/api/room/:id/remove", wrap(async (req) => {
+  const svc = needReady();
+  const room = teacherOnly(req);
+  const identity = str(req.body?.identity, 40) || fail(400, "Ishtirokchi tanlanmagan");
+  if (identity.startsWith("t-")) fail(400, "O‘qituvchini chiqarib bo‘lmaydi");
+  const c = ctlOf(room);
+  const device = c.devices.get(identity);
+  if (device) c.banned.set(device, Date.now() + 3 * 3600_000);
+  c.speakers.delete(identity);
+  await command(svc, room, { type: "removed" }, [identity]);
+  await new Promise((r) => setTimeout(r, 300));
+  await svc.removeParticipant(room, identity).catch(() => undefined);
+  return { ok: true };
+}));
+
 /** Sifat yomonlashsa: barcha ishtirokchilarga "Zoom'ga o'ting" oynasi chiqadi. */
 app.post("/api/room/:id/fallback", wrap(async (req) => {
   const svc = needReady();
@@ -232,6 +343,7 @@ app.post("/api/room/:id/end", wrap(async (req) => {
   await command(svc, room, { type: "ended" });
   await new Promise((r) => setTimeout(r, 800));
   await svc.deleteRoom(room).catch(() => undefined);
+  controls.delete(room);
   return { ok: true };
 }));
 async function command(svc: RoomServiceClient, room: string, payload: object, to?: string[]) {

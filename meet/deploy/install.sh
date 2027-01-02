@@ -122,6 +122,11 @@ services:
     image: livekit/caddyl4
     command: run --config /etc/caddy.yaml --adapter yaml
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
     network_mode: host
     volumes:
       - ./caddy.yaml:/etc/caddy.yaml
@@ -130,6 +135,11 @@ services:
     image: livekit/livekit-server:latest
     command: --config /etc/livekit.yaml
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
     network_mode: host
     volumes:
       - ./livekit.yaml:/etc/livekit.yaml

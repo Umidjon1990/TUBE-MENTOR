@@ -453,3 +453,27 @@ select.input { appearance: none; background-image: linear-gradient(45deg, transp
 .install-btn.compact { width: auto; padding: 7px 12px; border-radius: 999px; gap: 8px; }
 .install-btn.compact b { font-size: 13px; }
 .install-btn:active { transform: translateY(2px); }
+
+/* ---------- Nazorat, qulflar, tanlov oynasi ---------- */
+.pill.lock { background: linear-gradient(180deg, #5a4512, #3a2c08); color: #ffe3a3; border-color: rgba(255, 210, 110, 0.35); }
+.ctl.lock .ctl-face { background: linear-gradient(165deg, #2a2f4a, #1a1e33); opacity: 0.85; }
+.ctl.lock .lbl { color: #ffd67a; }
+.lock-badge { position: absolute; bottom: -4px; right: -6px; font-style: normal; font-size: 13px; line-height: 1; background: #0f1436; border-radius: 8px; padding: 2px; }
+.teacher-chip { display: inline-block; margin-left: 6px; padding: 1px 7px; border-radius: 999px; font-style: normal; font-size: 10.5px; font-weight: 800; letter-spacing: 0.03em; color: #fff; background: var(--grad); vertical-align: 1px; }
+.tag .teacher-chip { margin: 0; }
+.bubble.from-teacher { border-color: rgba(150, 130, 255, 0.55); background: linear-gradient(180deg, #2d2f78, #20235a); }
+.icon-btn.danger { background: linear-gradient(180deg, #4a1528, #2e0c19); border-color: rgba(255, 120, 150, 0.3); }
+.share-pick { text-align: left; }
+.share-pick h2 { text-align: center; }
+.pick { display: flex; align-items: center; gap: 14px; width: 100%; padding: 14px; border-radius: 20px; text-align: left; color: var(--text); font: inherit; cursor: pointer; background: linear-gradient(165deg, #262f68, #171d48); border: 1px solid var(--line2); box-shadow: var(--lift); }
+.pick span { display: flex; flex-direction: column; gap: 3px; }
+.pick b { font-size: 16px; }
+.pick small { color: var(--muted); font-size: 12.5px; line-height: 1.35; }
+.pick:active { transform: translateY(2px); }
+
+/* ---------- Kirish: ilova ichidagi brauzer, ovoz tekshiruvi ---------- */
+.inapp { display: flex; flex-direction: column; gap: 8px; padding: 12px; border-radius: 18px; background: linear-gradient(180deg, rgba(245, 158, 11, 0.18), rgba(245, 158, 11, 0.07)); border: 1px solid rgba(255, 200, 90, 0.4); }
+.inapp b { color: #ffd67a; }
+.mictest { display: flex; flex-direction: column; gap: 10px; padding: 12px; border-radius: 18px; background: rgba(255, 255, 255, 0.03); border: 1px solid var(--line); }
+.meter { height: 12px; border-radius: 999px; background: rgba(0, 0, 0, 0.35); box-shadow: inset 0 2px 4px rgba(0, 0, 0, 0.5); overflow: hidden; }
+.meter i { display: block; height: 100%; width: 100%; transform-origin: left; background: linear-gradient(90deg, #22c55e, #a3e635 60%, #f59e0b); transition: transform 0.08s linear; }

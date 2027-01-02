@@ -21,7 +21,30 @@ import { ensurePermission, folderSupported, getFolder, pickFolder } from "./save
 import { InstallButton } from "./install";
 import { Brand, Icon, type IconName, type Tone } from "./icons";
 
-type Joined = { url: string; token: string; role: "teacher" | "student"; title: string; identity: string; name: string; fallbackUrl: string | null; shareUrl: string };
+type Controls = { locked: boolean; micLock: boolean; camLock: boolean };
+type Joined = { url: string; token: string; role: "teacher" | "student"; title: string; identity: string; name: string; fallbackUrl: string | null; shareUrl: string; controls?: Controls };
+/** Qurilma belgisi: chiqarilgan o'quvchi shu qurilmadan darhol qayta kira olmasligi uchun. */
+const deviceId = () => {
+  try {
+    let d = localStorage.getItem("umeet-device");
+    if (!d) localStorage.setItem("umeet-device", (d = Math.random().toString(36).slice(2) + Date.now().toString(36)));
+    return d;
+  } catch {
+    return "";
+  }
+};
+const SRC_CAMERA = 1;
+const SRC_MIC = 2;
+/** Server ruxsat bergan manbalar (qulf holati). */
+const canUse = (p: Participant, src: number) => {
+  const perm: any = (p as any).permissions;
+  if (!perm) return true;
+  if (!perm.canPublish) return false;
+  return !perm.canPublishSources?.length || perm.canPublishSources.includes(src);
+};
+/** Ovoz sifati: o'qituvchi uchun "studiya" rejimi (shovqin filtri va avto-balandliksiz). */
+const studioOn = () => localStorage.getItem("umeet-studio") === "1";
+const captureAudio = (studio: boolean) => ({ echoCancellation: true, noiseSuppression: !studio, autoGainControl: !studio });
 type Phase = "prejoin" | "joining" | "in" | "rate" | "done";
 
 const roleOf = (p: Participant) => {
@@ -70,13 +93,13 @@ export function RoomPage({ roomId, linkKey }: { roomId: string; linkKey: string 
     localStorage.setItem("meet-name", name.trim());
     setPhase("joining");
     try {
-      const j = await api<Joined>("/api/join", { room: roomId, key: linkKey, name: name.trim() });
+      const j = await api<Joined>("/api/join", { room: roomId, key: linkKey, name: name.trim(), device: deviceId() });
       const teacher = j.role === "teacher";
       const r = new Room({
         adaptiveStream: true,
         dynacast: true,
         disconnectOnPageLeave: true,
-        audioCaptureDefaults: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+        audioCaptureDefaults: captureAudio(teacher && studioOn()),
         videoCaptureDefaults: { resolution: (teacher ? VideoPresets.h720 : VideoPresets.h360).resolution },
         publishDefaults: {
           videoEncoding: (teacher ? VideoPresets.h720 : VideoPresets.h360).encoding,
@@ -85,7 +108,8 @@ export function RoomPage({ roomId, linkKey }: { roomId: string; linkKey: string 
           screenShareEncoding: { maxBitrate: 2_500_000, maxFramerate: 15 },
           // Ikkinchi qatlam ham 15 kadr/s: aks holda ekrani kichik o'quvchilar 5 kadr/s (qotgandek) ko'rardi.
           screenShareSimulcastLayers: [ScreenSharePresets.h720fps15],
-          audioPreset: AudioPresets.speech,
+          // O'qituvchi: 64 kbit/s — arabcha ع ح ق ص tovushlari aniq eshitiladi. O'quvchi: nutq sifati yetarli.
+          audioPreset: teacher ? { maxBitrate: 64_000 } : AudioPresets.speech,
           dtx: true,
           red: true,
         },
@@ -167,6 +191,7 @@ export function RoomPage({ roomId, linkKey }: { roomId: string; linkKey: string 
           <span className="eyebrow">Dars</span>
           <h1>{info?.title || "Jonli dars"}</h1>
         </div>
+        <InAppBrowserNotice />
         <label className="label" htmlFor="nm">Ismingiz</label>
         <input id="nm" className="input big" value={name} maxLength={60} onChange={(e) => setName(e.target.value)} onKeyDown={(e) => e.key === "Enter" && join()} placeholder="Ism va familiya" autoComplete="name" />
         <button className="btn primary wide big btn3d" disabled={phase === "joining"} onClick={join}>
@@ -178,14 +203,119 @@ export function RoomPage({ roomId, linkKey }: { roomId: string; linkKey: string 
             {err ? "Zoom orqali darsga kirish" : "Ulanib bo‘lmayaptimi? Zoom orqali kiring"}
           </a>
         )}
-        <div className="feature-row">
-          <span><Icon name="speaker" tone="blue" size={20} /> Tiniq ovoz</span>
-          <span><Icon name="screen" tone="cyan" size={20} /> HD ekran</span>
-          <span><Icon name="shield" tone="green" size={20} /> Xavfsiz</span>
-        </div>
+        <MicTest />
         <p className="muted small center-text">Kirganingizda mikrofoningiz o‘chiq bo‘ladi. O‘qituvchi so‘z berganda yoqiladi.</p>
         <SavedRecordings />
       </div>
+    </div>
+  );
+}
+
+/** Telegram/Instagram ichidagi brauzerda mikrofon ishlamasligi mumkin — haqiqiy brauzerda ochishni taklif qiladi. */
+function InAppBrowserNotice() {
+  const ua = navigator.userAgent;
+  const w = window as any;
+  const telegram = !!w.TelegramWebviewProxy || /Telegram/i.test(ua);
+  const other = /Instagram|FBAN|FBAV|FB_IAB|Line\/|; wv\)/i.test(ua);
+  const ios = /iPhone|iPad|iPod/i.test(ua);
+  const iosWebView = ios && !/Safari\//.test(ua) && !/CriOS|FxiOS|EdgiOS/.test(ua);
+  const [copied, setCopied] = useState(false);
+  if (!telegram && !other && !iosWebView) return null;
+  const url = location.href;
+  const openOut = ios ? `x-safari-${url}` : `intent://${url.replace(/^https?:\/\//, "")}#Intent;scheme=https;package=com.android.chrome;end`;
+  return (
+    <div className="inapp">
+      <b>{telegram ? "Havola Telegram ichida ochildi" : "Havola ilova ichida ochildi"}</b>
+      <span className="small">Bu yerda mikrofon va ovoz ishlamasligi mumkin. Darsni {ios ? "Safari" : "Chrome"} brauzerida oching.</span>
+      <div className="row">
+        <a className="btn primary small grow" href={openOut}>{ios ? "Safari’da ochish" : "Chrome’da ochish"}</a>
+        <button className="btn small grow" onClick={async () => { await navigator.clipboard?.writeText(url).catch(() => undefined); setCopied(true); }}>{copied ? "✓ Nusxalandi" : "Havolani nusxalash"}</button>
+      </div>
+      <span className="small muted">{ios ? "Tugma ishlamasa: pastdagi «⋯» yoki kompas belgisi → «Safari’da ochish»." : "Tugma ishlamasa: yuqoridagi «⋮» → «Brauzerda ochish»."}</span>
+    </div>
+  );
+}
+
+/** Kirishdan oldin: mikrofon ishlayaptimi (daraja ko'rsatkichi) va karnay eshitilyaptimi (sinov ovozi). */
+function MicTest() {
+  const [open, setOpen] = useState(false);
+  const [level, setLevel] = useState(0);
+  const [err, setErr] = useState("");
+  const stop = useRef<() => void>(() => undefined);
+  useEffect(() => () => stop.current(), []);
+  const start = async () => {
+    setErr("");
+    setOpen(true);
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const ctx = new AudioContext();
+      const an = ctx.createAnalyser();
+      an.fftSize = 512;
+      ctx.createMediaStreamSource(stream).connect(an);
+      const buf = new Uint8Array(an.fftSize);
+      let raf = 0;
+      let last = 0;
+      const loop = (t: number) => {
+        raf = requestAnimationFrame(loop);
+        if (t - last < 80) return; // sekundiga ~12 marta — yengil
+        last = t;
+        an.getByteTimeDomainData(buf);
+        let peak = 0;
+        for (const v of buf) peak = Math.max(peak, Math.abs(v - 128));
+        setLevel(Math.min(1, peak / 60));
+      };
+      raf = requestAnimationFrame(loop);
+      stop.current = () => {
+        cancelAnimationFrame(raf);
+        stream.getTracks().forEach((t) => t.stop());
+        ctx.close().catch(() => undefined);
+      };
+    } catch {
+      setErr("Mikrofonga ruxsat berilmadi. Brauzer sozlamasida ruxsat bering.");
+    }
+  };
+  const beep = () => {
+    const ctx = new AudioContext();
+    [523, 659, 784].forEach((f, i) => {
+      const o = ctx.createOscillator();
+      const g = ctx.createGain();
+      o.frequency.value = f;
+      g.gain.setValueAtTime(0.0001, ctx.currentTime + i * 0.18);
+      g.gain.exponentialRampToValueAtTime(0.25, ctx.currentTime + i * 0.18 + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + i * 0.18 + 0.16);
+      o.connect(g).connect(ctx.destination);
+      o.start(ctx.currentTime + i * 0.18);
+      o.stop(ctx.currentTime + i * 0.18 + 0.18);
+    });
+    setTimeout(() => ctx.close().catch(() => undefined), 1000);
+  };
+  const close = () => {
+    stop.current();
+    stop.current = () => undefined;
+    setOpen(false);
+    setLevel(0);
+  };
+  if (!open)
+    return (
+      <button className="btn ghost wide small" onClick={start}>
+        <Icon name="headset" tone="blue" size={18} flat /> Mikrofon va ovozni tekshirish
+      </button>
+    );
+  return (
+    <div className="mictest">
+      <div className="row between">
+        <b>Ovoz tekshiruvi</b>
+        <button className="icon-btn" onClick={close} aria-label="Yopish"><Icon name="close" tone="slate" size={14} flat /></button>
+      </div>
+      {err ? (
+        <p className="error small">{err}</p>
+      ) : (
+        <>
+          <span className="small muted">Gapiring — chiziq harakatlansa, mikrofon ishlayapti:</span>
+          <div className="meter"><i style={{ transform: `scaleX(${level})` }} /></div>
+        </>
+      )}
+      <button className="btn small wide" onClick={beep}><Icon name="speaker" tone="blue" size={18} flat /> Karnayni sinash (ovoz chiqadi)</button>
     </div>
   );
 }
@@ -215,7 +345,7 @@ function SavedRecordings() {
 }
 
 /* ====================== Dars xonasi ====================== */
-type Chat = { from: string; text: string; at: number; mine?: boolean };
+type Chat = { from: string; text: string; at: number; mine?: boolean; teacher?: boolean };
 type Question = { id: string; from: string; fromId: string; text: string; at: number; voters: string[]; answered: boolean };
 type Tab = "chat" | "questions" | "people" | "teacher" | "devices" | "menu";
 
@@ -235,6 +365,10 @@ function Classroom({ room, me, roomId, linkKey, onLeave }: { room: Room; me: Joi
   const [qa, setQa] = useState(false);
   const [busy, setBusy] = useState("");
   const [fallback, setFallback] = useState<string | null>(null);
+  const [ctl, setCtl] = useState<Controls>(me.controls || { locked: false, micLock: false, camLock: false });
+  const [teacherRec, setTeacherRec] = useState<"idle" | "recording" | "paused" | "saving">("idle");
+  const [sharePick, setSharePick] = useState(false);
+  const [studio, setStudio] = useState(() => teacher && studioOn());
   const recorder = useMemo(() => (teacher ? new LessonRecorder() : null), [teacher]);
   const [startedAt] = useState(Date.now());
   const panelRef = useRef(panel);
@@ -300,6 +434,11 @@ function Classroom({ room, me, roomId, linkKey, onLeave }: { room: Room; me: Joi
         // Faqat serverdan (o'qituvchi so'rovi tekshirilgan) kelgan buyruqlar.
         if (msg.type === "ended") return onLeave("O‘qituvchi darsni yakunladi");
         if (msg.type === "fallback" && typeof msg.url === "string" && /^https:\/\//.test(msg.url)) return setFallback(msg.url);
+        if (msg.type === "controls") {
+          setCtl({ locked: !!msg.locked, micLock: !!msg.micLock, camLock: !!msg.camLock });
+          return tick();
+        }
+        if (msg.type === "removed") return onLeave("O‘qituvchi sizni darsdan chiqardi");
         if (teacher) return;
         if (msg.type === "muted-all") toast("O‘qituvchi barcha mikrofonlarni o‘chirdi", "micOff", "red");
         if (msg.type === "unmute-all" || msg.type === "unmute-you") {
@@ -315,8 +454,9 @@ function Classroom({ room, me, roomId, linkKey, onLeave }: { room: Room; me: Joi
       }
       if (!p) return;
       const fromTeacher = roleOf(p) === "teacher";
+      if (topic === "rec" && fromTeacher && typeof msg.state === "string") setTeacherRec(msg.state);
       if (topic === "chat" && typeof msg.text === "string") {
-        setChat((c) => [...c.slice(-199), { from: p.name || "—", text: msg.text.slice(0, 1000), at: Date.now() }]);
+        setChat((c) => [...c.slice(-199), { from: p.name || "—", text: msg.text.slice(0, 1000), at: Date.now(), teacher: fromTeacher }]);
         if (panelRef.current !== "chat") setUnread((u) => u + 1);
       }
       if (topic === "hand") {
@@ -343,14 +483,15 @@ function Classroom({ room, me, roomId, linkKey, onLeave }: { room: Room; me: Joi
           return [...list, ...add.map((q: any) => ({ ...q, voters: Array.isArray(q.voters) ? q.voters : [] }))].slice(-100);
         });
       if (topic === "sync-chat" && fromTeacher && Array.isArray(msg.items))
-        setChat((c) => (c.length ? c : msg.items.filter((m: any) => m && typeof m.text === "string").map((m: any) => ({ from: String(m.from || "—"), text: m.text.slice(0, 1000), at: m.at || Date.now() }))));
+        setChat((c) => (c.length ? c : msg.items.filter((m: any) => m && typeof m.text === "string").map((m: any) => ({ from: String(m.from || "—"), text: m.text.slice(0, 1000), at: m.at || Date.now(), teacher: !!m.teacher }))));
     };
     const onJoin = (p: RemoteParticipant) => {
       tick();
       if (myHandRef.current) send("hand", { up: true }, [p.identity]);
       if (teacher) {
         // Yangi kirganga shu paytgacha bo'lgan chat va savollarni yuboramiz.
-        const recent = chatRef.current.slice(-30).map((m) => ({ from: m.mine ? me.name : m.from, text: m.text.slice(0, 500), at: m.at }));
+        const recent = chatRef.current.slice(-30).map((m) => ({ from: m.mine ? me.name : m.from, text: m.text.slice(0, 500), at: m.at, teacher: m.mine ? true : !!m.teacher }));
+        if (recorder && recorder.state !== "idle") send("rec", { state: recorder.state }, [p.identity]);
         if (recent.length) sendChunks("sync-chat", recent, [p.identity]);
         if (qRef.current.length) sendChunks("sync-q", qRef.current.slice(-40), [p.identity]);
         if (pinnedRef.current) send("qs", { id: pinnedRef.current, pinned: true }, [p.identity]);
@@ -374,7 +515,9 @@ function Classroom({ room, me, roomId, linkKey, onLeave }: { room: Room; me: Joi
     };
     const onDisc = (reason?: DisconnectReason) => {
       if (reason === DisconnectReason.CLIENT_INITIATED) return;
-      onLeave(reason === DisconnectReason.ROOM_DELETED ? "O‘qituvchi darsni yakunladi" : "Ulanish uzildi");
+      onLeave(
+        reason === DisconnectReason.ROOM_DELETED ? "O‘qituvchi darsni yakunladi" : reason === DisconnectReason.PARTICIPANT_REMOVED ? "O‘qituvchi sizni darsdan chiqardi" : "Ulanish uzildi",
+      );
     };
     const events: [RoomEvent, (...a: any[]) => void][] = [
       [RoomEvent.DataReceived, onData],
@@ -388,7 +531,7 @@ function Classroom({ room, me, roomId, linkKey, onLeave }: { room: Room; me: Joi
       RoomEvent.TrackMuted, RoomEvent.TrackUnmuted, RoomEvent.TrackPublished, RoomEvent.TrackUnpublished,
       RoomEvent.LocalTrackPublished, RoomEvent.LocalTrackUnpublished, RoomEvent.ActiveSpeakersChanged,
       RoomEvent.ConnectionStateChanged, RoomEvent.ConnectionQualityChanged, RoomEvent.AudioPlaybackStatusChanged,
-      RoomEvent.TrackStreamStateChanged, RoomEvent.ActiveDeviceChanged,
+      RoomEvent.TrackStreamStateChanged, RoomEvent.ActiveDeviceChanged, RoomEvent.ParticipantPermissionsChanged,
     ])
       events.push([ev, tick]);
     for (const [ev, fn] of events) room.on(ev, fn as any);
@@ -429,6 +572,12 @@ function Classroom({ room, me, roomId, linkKey, onLeave }: { room: Room; me: Joi
     recorder.syncAudio(audio);
   });
 
+  // Yozuv holatini hammaga bildiramiz: o'quvchilar "Dars yozilmoqda" belgisini ko'radi.
+  const recState = recorder?.state || "idle";
+  useEffect(() => {
+    if (teacher) send("rec", { state: recState });
+  }, [recState]);
+
   /* ---------- Amallar ---------- */
   const guard = async (tag: string, fn: () => Promise<unknown>) => {
     if (busy) return;
@@ -442,11 +591,23 @@ function Classroom({ room, me, roomId, linkKey, onLeave }: { room: Room; me: Joi
       tick();
     }
   };
-  const mic = () =>
-    guard("mic", () => lp.setMicrophoneEnabled(!lp.isMicrophoneEnabled).catch(() => Promise.reject(new Error("Mikrofonga ruxsat bering (brauzer sozlamasida)"))));
-  const cam = () => guard("cam", () => lp.setCameraEnabled(!lp.isCameraEnabled).catch(() => Promise.reject(new Error("Kameraga ruxsat bering (brauzer sozlamasida)"))));
-  const screen = () =>
-    guard("screen", async () => {
+  const micLocked = !teacher && !canUse(lp, SRC_MIC);
+  const camLocked = !teacher && !canUse(lp, SRC_CAMERA);
+  const mic = () => {
+    if (micLocked && !lp.isMicrophoneEnabled) return toast("O‘qituvchi mikrofonlarni qulflagan. So‘z olish uchun qo‘l ko‘taring", "hand", "amber");
+    return guard("mic", () => lp.setMicrophoneEnabled(!lp.isMicrophoneEnabled).catch(() => Promise.reject(new Error("Mikrofonga ruxsat bering (brauzer sozlamasida)"))));
+  };
+  const cam = () => {
+    if (camLocked && !lp.isCameraEnabled) return toast("O‘qituvchi kameralarni qulflagan", "camOff", "slate");
+    return guard("cam", () => lp.setCameraEnabled(!lp.isCameraEnabled).catch(() => Promise.reject(new Error("Kameraga ruxsat bering (brauzer sozlamasida)"))));
+  };
+  const screen = () => {
+    if (lp.isScreenShareEnabled) return guard("screen", () => lp.setScreenShareEnabled(false));
+    setSharePick(true);
+  };
+  const startShare = (mode: "doc" | "video") => {
+    setSharePick(false);
+    return guard("screen", async () => {
       // Yozuvga chat/savollar tushmasligi uchun: tanlovda faqat oynalar va tablar ("butun ekran" yo'q).
       const md: any = navigator.mediaDevices;
       if (md && !md.__umeet) {
@@ -454,15 +615,23 @@ function Classroom({ room, me, roomId, linkKey, onLeave }: { room: Room; me: Joi
         md.getDisplayMedia = (o: any = {}) => orig({ ...o, monitorTypeSurfaces: "exclude" });
         md.__umeet = true;
       }
+      const video = mode === "video";
       await lp
-        .setScreenShareEnabled(!lp.isScreenShareEnabled, {
-          audio: true,
-          contentHint: "detail",
-          resolution: { width: 1920, height: 1080, frameRate: 15 },
-          selfBrowserSurface: "exclude",
-          surfaceSwitching: "include",
-          systemAudio: "include",
-        })
+        .setScreenShareEnabled(
+          true,
+          {
+            audio: true,
+            // Hujjat: tiniq matn (15 kadr/s). Video/multfilm: silliq harakat (30 kadr/s).
+            contentHint: video ? "motion" : "detail",
+            resolution: video ? { width: 1280, height: 720, frameRate: 30 } : { width: 1920, height: 1080, frameRate: 15 },
+            selfBrowserSurface: "exclude",
+            surfaceSwitching: "include",
+            systemAudio: "include",
+          },
+          video
+            ? { screenShareEncoding: { maxBitrate: 3_000_000, maxFramerate: 30 }, screenShareSimulcastLayers: [ScreenSharePresets.h360fps15] }
+            : undefined,
+        )
         .catch((e) => (e?.name === "NotAllowedError" ? undefined : Promise.reject(new Error("Ekranni ulashib bo‘lmadi"))));
       const st = lp.getTrackPublication(Track.Source.ScreenShare)?.track?.mediaStreamTrack;
       const handle = (st as any)?.getCaptureHandle?.()?.handle;
@@ -471,9 +640,13 @@ function Classroom({ room, me, roomId, linkKey, onLeave }: { room: Room; me: Joi
         toast("U-Meet oynasini ulashib bo‘lmaydi — chat va savollar ko‘rinib qoladi. PDF oynasini tanlang.", "screen", "amber");
         return;
       }
-      if ((st?.getSettings() as any)?.displaySurface === "monitor")
-        toast("Butun ekran ulashildi — chat ham yozuvga tushishi mumkin. Faqat PDF oynasini ulashing.", "screen", "amber");
+      const surface = (st?.getSettings() as any)?.displaySurface;
+      if (surface === "monitor") toast("Butun ekran ulashildi — chat ham yozuvga tushishi mumkin. Faqat PDF oynasini ulashing.", "screen", "amber");
+      else if (video && st && surface !== "browser")
+        toast("Diqqat: oyna ulashilganda kompyuter ovozi uzatilmaydi. Ovozli video uchun Chrome tabini ulashing.", "speakerOff", "amber");
+      else if (video && !lp.getTrackPublication(Track.Source.ScreenShareAudio)) toast("Video ovozi ulanmadi: tanlashda «Tab ovozini ham ulashish»ni yoqing.", "speakerOff", "amber");
     });
+  };
   const hand = () => {
     const up = !myHand;
     setMyHand(up);
@@ -497,6 +670,29 @@ function Classroom({ room, me, roomId, linkKey, onLeave }: { room: Room; me: Joi
         setQa(false);
         toast("Savol-javob tugadi" + (recorder && recorder.state !== "idle" ? ", yozuv davom etyapti" : ""), "check", "green");
       }
+    });
+  const setControls = (patch: Partial<Controls>, msg: string) =>
+    guard("controls", async () => {
+      const r = await teacherCall("controls", patch);
+      setCtl(r);
+      toast(msg, "shield", "green");
+    });
+  const kick = (p: Participant) => {
+    if (!confirm(`${p.name} darsdan chiqarilsinmi? U shu qurilmadan 3 soat qayta kira olmaydi.`)) return;
+    guard("kick", async () => {
+      await teacherCall("remove", { identity: p.identity });
+      toast(`${p.name} darsdan chiqarildi`, "close", "red");
+    });
+  };
+  const toggleStudio = () =>
+    guard("studio", async () => {
+      const on = !studio;
+      localStorage.setItem("umeet-studio", on ? "1" : "0");
+      room.options.audioCaptureDefaults = { ...room.options.audioCaptureDefaults, ...captureAudio(on) };
+      const t: any = lp.getTrackPublication(Track.Source.Microphone)?.track;
+      if (t?.restartTrack) await t.restartTrack({ ...captureAudio(on), deviceId: room.getActiveDevice("audioinput") });
+      setStudio(on);
+      toast(on ? "Studiya ovozi yoqildi: shovqin filtri o‘chiq, ovoz tabiiy" : "Oddiy ovoz rejimi", "mic", "green");
     });
   const giveWord = (identity: string, on: boolean) =>
     guard("word", async () => {
@@ -680,6 +876,13 @@ function Classroom({ room, me, roomId, linkKey, onLeave }: { room: Room; me: Joi
               {recorder.state === "paused" ? "Pauza" : recorder.state === "saving" ? "Saqlanmoqda…" : "REC"} <span className="hide-sm">{mb(recorder.bytes)}</span>
             </span>
           )}
+          {!teacher && (teacherRec === "recording" || teacherRec === "paused") && (
+            <span className={"pill rec " + teacherRec} title="O‘qituvchi darsni yozib olmoqda">
+              <i className="rec-dot" />
+              {teacherRec === "paused" ? "Yozuv pauzada" : <>Dars yozilmoqda</>}
+            </span>
+          )}
+          {ctl.locked && <span className="pill lock hide-sm">🔒 Qulflangan</span>}
           {qa && <span className="pill live">Savol-javob</span>}
           <span className="pill"><Timer start={startedAt} /></span>
           <button className="pill pill-btn" onClick={() => open("people")} aria-label="Ishtirokchilar">
@@ -736,6 +939,24 @@ function Classroom({ room, me, roomId, linkKey, onLeave }: { room: Room; me: Joi
               Zoom’ga o‘tish
             </a>
             <button className="btn ghost wide" onClick={() => setFallback(null)}>Shu yerda qolish</button>
+          </div>
+        </div>
+      )}
+
+      {sharePick && (
+        <div className="modal-back" onClick={() => setSharePick(false)}>
+          <div className="modal share-pick" onClick={(e) => e.stopPropagation()}>
+            <h2>Nimani ko‘rsatasiz?</h2>
+            <button className="pick" onClick={() => startShare("doc")}>
+              <Icon name="screen" tone="cyan" size={40} />
+              <span><b>PDF, hujjat, slayd</b><small>Matn juda tiniq (15 kadr/s). Tanlash oynasida PDF dasturi oynasini belgilang.</small></span>
+            </button>
+            <button className="pick" onClick={() => startShare("video")}>
+              <Icon name="play" tone="pink" size={40} />
+              <span><b>Video yoki multfilm</b><small>Silliq harakat (30 kadr/s). Ovoz ham kerak bo‘lsa: «Chrome tab» bo‘limidan videoni tanlang va «Tab ovozini ham ulashish»ni yoqing.</small></span>
+            </button>
+            <p className="muted small">Chat, savollar va U-Meet oynasi hech qachon o‘quvchilarga ham, yozuvga ham ulashilmaydi.</p>
+            <button className="btn ghost wide" onClick={() => setSharePick(false)}>Bekor qilish</button>
           </div>
         </div>
       )}
@@ -831,9 +1052,12 @@ function Classroom({ room, me, roomId, linkKey, onLeave }: { room: Room; me: Joi
                       {hands[p.identity] && <Icon name="hand" tone="amber" size={22} />}
                       <Icon name={p.isMicrophoneEnabled ? "mic" : "micOff"} tone={p.isMicrophoneEnabled ? "green" : "red"} size={20} flat />
                       {teacher && p !== lp && roleOf(p) !== "teacher" && (
-                        p.isMicrophoneEnabled
-                          ? <button className="btn small" onClick={() => giveWord(p.identity, false)}>O‘chirish</button>
-                          : <button className="btn small primary" onClick={() => giveWord(p.identity, true)}>So‘z berish</button>
+                        <>
+                          {p.isMicrophoneEnabled
+                            ? <button className="btn small" onClick={() => giveWord(p.identity, false)}>O‘chirish</button>
+                            : <button className="btn small primary" onClick={() => giveWord(p.identity, true)}>So‘z berish</button>}
+                          <button className="icon-btn danger" onClick={() => kick(p)} aria-label={`${p.name}ni chiqarish`} title="Darsdan chiqarish"><Icon name="leave" tone="red" size={18} flat /></button>
+                        </>
                       )}
                     </div>
                   ))}
@@ -847,6 +1071,33 @@ function Classroom({ room, me, roomId, linkKey, onLeave }: { room: Room; me: Joi
                   <div className="action-grid">
                     <Action icon="link" tone="cyan" label="Havolani ulashish" onClick={share} />
                     <Action icon="speakerOff" tone="red" label="Hammani ovozsiz qilish" onClick={muteAll} disabled={!!busy} />
+                    <Action
+                      icon={ctl.micLock ? "micOff" : "mic"}
+                      tone={ctl.micLock ? "red" : "green"}
+                      label={ctl.micLock ? "Mikrofonlar qulflangan" : "Mikrofonlarni qulflash"}
+                      hint={ctl.micLock ? "Faqat siz so‘z berganlar gapiradi" : "O‘quvchi o‘zi yoqa olmaydi"}
+                      active={ctl.micLock}
+                      onClick={() => setControls({ micLock: !ctl.micLock }, ctl.micLock ? "Mikrofon qulfi ochildi" : "Mikrofonlar qulflandi — faqat so‘z berilganlar gapiradi")}
+                      disabled={!!busy}
+                    />
+                    <Action
+                      icon={ctl.camLock ? "camOff" : "cam"}
+                      tone={ctl.camLock ? "red" : "violet"}
+                      label={ctl.camLock ? "Kameralar qulflangan" : "Kameralarni qulflash"}
+                      active={ctl.camLock}
+                      onClick={() => setControls({ camLock: !ctl.camLock }, ctl.camLock ? "Kamera qulfi ochildi" : "O‘quvchilar kamerasi qulflandi")}
+                      disabled={!!busy}
+                    />
+                    <Action
+                      icon="shield"
+                      tone={ctl.locked ? "amber" : "teal"}
+                      label={ctl.locked ? "Dars qulflangan" : "Darsni qulflash"}
+                      hint={ctl.locked ? "Yangi odam kira olmaydi" : "Begonalar kirmasin"}
+                      active={ctl.locked}
+                      onClick={() => setControls({ locked: !ctl.locked }, ctl.locked ? "Dars ochildi — yangi ishtirokchilar kira oladi" : "Dars qulflandi — yangi ishtirokchi kira olmaydi")}
+                      disabled={!!busy}
+                    />
+                    <Action icon="headset" tone="blue" label={studio ? "Studiya ovozi yoniq" : "Studiya ovozi"} hint="Yaxshi mikrofon/quloqchin bilan: filtrsiz tabiiy ovoz" active={studio} onClick={toggleStudio} disabled={!!busy} />
                     <Action icon={qa ? "check" : "mic"} tone={qa ? "green" : "amber"} label={qa ? "Savol-javobni tugatish" : "Savol-javob rejimi"} hint={qa ? "Yozuv davom etadi" : "Hammaga mikrofon, yozuv pauza"} onClick={toggleQa} active={qa} disabled={!!busy} />
                     {!recUnsupported && (
                       <Action
@@ -886,8 +1137,8 @@ function Classroom({ room, me, roomId, linkKey, onLeave }: { room: Room; me: Joi
 
       <footer className="dock-wrap">
         <div className="dock">
-          <Ctl icon={micOn ? "mic" : "micOff"} tone={micOn ? "green" : "red"} label={micOn ? "Mikrofon" : "Ovozsiz"} state={micOn ? (lp.isSpeaking ? "talk" : "on") : "off"} onClick={mic} />
-          <Ctl icon={camOn ? "cam" : "camOff"} tone={camOn ? "violet" : "slate"} label="Kamera" state={camOn ? "on" : undefined} onClick={cam} />
+          <Ctl icon={micOn ? "mic" : "micOff"} tone={micOn ? "green" : "red"} label={micOn ? "Mikrofon" : micLocked ? "Qulflangan" : "Ovozsiz"} state={micOn ? (lp.isSpeaking ? "talk" : "on") : micLocked ? "lock" : "off"} onClick={mic} />
+          <Ctl icon={camOn ? "cam" : "camOff"} tone={camOn ? "violet" : "slate"} label={!camOn && camLocked ? "Qulflangan" : "Kamera"} state={camOn ? "on" : camLocked ? "lock" : undefined} onClick={cam} />
           {canScreen && <Ctl icon="screen" tone="cyan" label={lp.isScreenShareEnabled ? "To‘xtatish" : "Ekran"} state={lp.isScreenShareEnabled ? "on" : undefined} onClick={screen} />}
           {!teacher && <Ctl icon="hand" tone="amber" label={myHand ? "Tushirish" : "Qo‘l"} state={myHand ? "on" : undefined} onClick={hand} />}
           <span className="dock-sep" />
@@ -937,12 +1188,13 @@ function Timer({ start }: { start: number }) {
   return <>{`${Math.floor(s / 3600) ? Math.floor(s / 3600) + ":" : ""}${String(Math.floor((s % 3600) / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`}</>;
 }
 
-function Ctl({ label, icon, tone, onClick, state, badge }: { label: string; icon: IconName; tone: Tone; onClick: () => void; state?: "on" | "off" | "talk" | "leave"; badge?: number }) {
+function Ctl({ label, icon, tone, onClick, state, badge }: { label: string; icon: IconName; tone: Tone; onClick: () => void; state?: "on" | "off" | "talk" | "leave" | "lock"; badge?: number }) {
   return (
     <button className={"ctl" + (state ? " " + state : "")} onClick={onClick} aria-label={label} aria-pressed={state === "on" || state === "talk"}>
       <span className="ctl-face">
         <Icon name={icon} tone={tone} size={26} />
         {badge ? <i className="badge">{badge > 99 ? "99+" : badge}</i> : null}
+        {state === "lock" && <i className="lock-badge">🔒</i>}
       </span>
       <span className="lbl">{label}</span>
     </button>
@@ -990,7 +1242,7 @@ function Tile({ p, me, hand, teacher }: { p: Participant; me: boolean; hand: boo
       {hand && <span className="tile-hand"><Icon name="hand" tone="amber" size={26} /></span>}
       <span className="tag">
         {!p.isMicrophoneEnabled && <Icon name="micOff" tone="red" size={14} flat />}
-        {teacher && <i className="role-dot" title="O‘qituvchi" />}
+        {teacher && <i className="teacher-chip">Ustoz</i>}
         <span className="tag-name">{p.name}{me ? " (siz)" : ""}</span>
       </span>
     </div>
@@ -1048,8 +1300,8 @@ function ChatPanel({ chat, onSend }: { chat: Chat[]; onSend: (t: string) => void
           return (
             <div className={"msg" + (m.mine ? " mine" : "") + (same ? " cont" : "")} key={i}>
               {!m.mine && !same && <Avatar name={m.from} size={28} />}
-              <div className="bubble">
-                {!m.mine && !same && <b>{m.from}</b>}
+              <div className={"bubble" + (m.teacher && !m.mine ? " from-teacher" : "")}>
+                {!m.mine && !same && <b>{m.from}{m.teacher && <i className="teacher-chip">Ustoz</i>}</b>}
                 <span>{m.text}</span>
               </div>
             </div>

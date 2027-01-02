@@ -5,6 +5,7 @@ import { tmpdir } from "os";
 import { join } from "path";
 import OpenAI, { toFile } from "openai";
 import { constants } from "fs";
+import { transcribeAny } from "../ai";
 
 const YT_DLP_LOCAL = "/tmp/yt-dlp-latest";
 const COOKIES_PATH = join(process.cwd(), "youtube_cookies.txt");
@@ -187,6 +188,22 @@ async function splitAudioIntoChunks(audioBuffer: Buffer, maxSizeMB: number = 24)
   }
 }
 
+/** So'zlardan gap bo'laklari (Scribe segment qaytarmaydi): tinish belgisi, uzun pauza yoki 20 so'zdan keyin. */
+function sentencesOf(words: WordTimestamp[] = []): WhisperVerboseSegment[] {
+  const out: WhisperVerboseSegment[] = [];
+  let cur: WordTimestamp[] = [];
+  const flush = () => {
+    if (cur.length) out.push({ start: cur[0].start, end: cur.at(-1)!.end, text: cur.map((w) => w.word).join(" "), words: cur });
+    cur = [];
+  };
+  words.forEach((w, i) => {
+    cur.push(w);
+    if (/[.!?؟]$/.test(w.word) || cur.length >= 20 || (words[i + 1] && words[i + 1].start - w.end > 1)) flush();
+  });
+  flush();
+  return out;
+}
+
 export async function transcribeWithWhisper(audioBuffer: Buffer, language?: string): Promise<WhisperResult> {
   const chunks = await splitAudioIntoChunks(audioBuffer);
   const allWords: WordTimestamp[] = [];
@@ -201,14 +218,20 @@ export async function transcribeWithWhisper(audioBuffer: Buffer, language?: stri
       ? "بِسْمِ اللَّهِ الرَّحْمَنِ الرَّحِيمِ. هَذَا دَرْسٌ تَعْلِيمِيٌّ فِي اللُّغَةِ الْعَرَبِيَّةِ. يَجِبُ كِتَابَةُ النَّصِّ بِالتَّشْكِيلِ الْكَامِلِ وَالْإِمْلَاءِ الصَّحِيحِ."
       : undefined;
 
-    const response = await getOpenAI().audio.transcriptions.create({
+    let response: unknown;
+    const whisper = async () => {
+      response = await getOpenAI().audio.transcriptions.create({
       file,
       model: "whisper-1",
       response_format: "verbose_json",
       timestamp_granularities: ["word", "segment"],
       ...(language ? { language } : {}),
       ...(whisperPrompt ? { prompt: whisperPrompt } : {}),
-    });
+      });
+      return { text: String((response as any)?.text || ""), model: "whisper-1" };
+    };
+    const other = await transcribeAny(chunk.buffer, "audio/mpeg", whisper, { language });
+    response ??= { text: other.text, language: other.language, words: other.words, segments: sentencesOf(other.words) };
 
     const resp = response as unknown as WhisperVerboseResponse;
 

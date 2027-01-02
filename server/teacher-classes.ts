@@ -3,13 +3,13 @@
 // Hozir faqat Bepul tarif ishlaydi; Standart — o'qituvchilar guruhida tasdiqlangan to'lov muddati ichida.
 import type { Express, Request } from "express";
 import { randomBytes } from "node:crypto";
-import OpenAI from "openai";
 import { z } from "zod";
 import { pool } from "./db";
 import { requireAuth } from "./auth";
 import { ClassError, route } from "./classroom";
 
-import { textModel, useTextModel } from "./ai-model";
+import { textModel } from "./ai-model";
+import { aiClient, aiConfigured } from "./ai";
 const fail = (status: number, message: string): never => {
   throw new ClassError(status, message);
 };
@@ -85,13 +85,7 @@ async function ownClass(id: string, uid: string) {
   return c || fail(404, "Sinf topilmadi");
 }
 
-let openai: OpenAI | undefined;
-function ai() {
-  const key = process.env.OPENAI_API_KEY || process.env.AI_INTEGRATIONS_OPENAI_API_KEY;
-  if (!key) return null;
-  openai ||= useTextModel(new OpenAI({ apiKey: key, ...(process.env.OPENAI_API_KEY ? {} : { baseURL: process.env.AI_INTEGRATIONS_OPENAI_BASE_URL }) }));
-  return openai;
-}
+const ai = () => (aiConfigured() ? aiClient("test") : null);
 
 export function registerTeacherClasses(app: Express) {
   const P = "/api/platform/tclass";

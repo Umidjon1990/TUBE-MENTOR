@@ -2457,6 +2457,33 @@ test("class flow: zoom attendance 70%, late/absent points, excuses, recording ac
   assert.equal(cl.rows[0].overdue >= 1, true);
 });
 
+test("AI xizmati: admin almashtiradi, sayt serveri kaliti bilan ishlaydi", async () => {
+  const { hashPassword } = await import("../server/auth");
+  const mk = async (u: string, role: string) => {
+    await pool.query("INSERT INTO users(full_name,username,password_hash,email_verified,role) VALUES($1,$1,$2,true,$3)", [u, hashPassword("pass-" + u), role]);
+    return { h: { "x-platform-session": (await (await post("/api/platform/auth/password", { username: u, password: "pass-" + u })).json()).token } };
+  };
+  const T = await mk("ai_admin", "admin"), S = await mk("ai_student", "student");
+  const call = (path: string, body: unknown, extra: Record<string, string>, method = "POST") =>
+    fetch(base + "/api/platform/class" + path, { method, headers: { ...headers, ...extra }, body: JSON.stringify(body) });
+  const get = async (path: string, extra: Record<string, string>) => (await fetch(base + "/api/platform/class" + path, { headers: { ...headers, ...extra } })).json();
+  // AI xizmati: faqat admin ko'radi; kalitsiz xizmatga o'tib bo'lmaydi; xizmat yo'li kalitsiz yopiq.
+  const aiState = await get("/admin/ai", T.h);
+  assert.equal(aiState.provider, "claude");
+  assert.equal(typeof aiState.pending, 'number');
+  assert.equal((await call("/admin/ai", { provider: "claude" }, T.h, "PUT")).status, 400);
+  assert.equal((await call("/admin/ai", { provider: "claude" }, S.h, "PUT")).status, 403);
+  process.env.AI_INTEGRATIONS_OPENAI_API_KEY = "x"; process.env.AI_INTEGRATIONS_OPENAI_BASE_URL = "http://127.0.0.1:9/v1";
+  const swapped = await (await call("/admin/ai", { provider: "openai" }, T.h, "PUT")).json();
+  delete process.env.AI_INTEGRATIONS_OPENAI_API_KEY; delete process.env.AI_INTEGRATIONS_OPENAI_BASE_URL;
+  assert.deepEqual([swapped.provider, swapped.openai.ok], ["openai", false]);
+  assert.equal((await pool.query("SELECT provider FROM cls_ai_settings")).rows[0].provider, "openai");
+  // Sayt serveri yo'li: kalit noto'g'ri — 403; AI ishlamasa — sababi bilan 502.
+  const svc = { kind: "chat", body: { messages: [{ role: "user", content: "x" }] } };
+  assert.equal((await fetch(base + "/api/platform/class/service/ai", { method: "POST", headers: { "content-type": "application/json", "x-platform-key": "y".repeat(40) }, body: JSON.stringify(svc) })).status, 403);
+  assert.equal((await call("/service/ai", svc, {})).status, 502);
+});
+
 test("A1 lesson import: parts, match questions, vocab learn+exam, oral judge, test account unlocks everything and resets", async () => {
   const { hashPassword } = await import("../server/auth");
   const { setTranscriber, setJudge } = await import("../server/classroom-tasks");

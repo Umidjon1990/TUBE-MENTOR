@@ -3,7 +3,6 @@
 // urinishlar, muddat, to'lov) tizimdan o'qib tekshiradi; xavfsiz, oldindan belgilangan tuzatishlarnigina bajaradi;
 // qolgan hamma narsani ustozga yetkazadi (bildirishnoma + "xato bildirishnomasi").
 // Javoblar o'quvchiga «Ustoz yordamchisi» belgisi bilan ko'rinadi (ai=true) — o'quvchi aldanmaydi.
-import OpenAI from "openai";
 import type { Express } from "express";
 import { z } from "zod";
 import { pool } from "./db";
@@ -14,18 +13,14 @@ import { lessonFlow } from "./classroom-flow";
 import { groupRole, groupStaff, notifyUsers, requireStaff, route, staffRole, ClassError } from "./classroom";
 import { CLASSIFY_PROMPT, CLASSIFY_SCHEMA, INTENTS, WRITE_PROMPT, assistEligible, buildFacts, checkReply, factsText, refineIntent, type Classified } from "./classroom-assist-facts";
 
-import { textModel, useTextModel, outputBudget, toResponsesInput, toResponsesTools, responseText, aiSelfTest } from "./ai-model";
+import { textModel, outputBudget, toResponsesInput, toResponsesTools, responseText } from "./ai-model";
+import type OpenAI from "openai";
+import { aiClient, aiConfigured, startAiCheck } from "./ai";
 const OFF = () => process.env.CLASS_ASSIST === "off";
 const MODEL = () => textModel(process.env.OPENAI_MODEL);
 const TZ = "Asia/Tashkent";
 
-let openai: OpenAI | undefined;
-function client() {
-  const key = process.env.OPENAI_API_KEY || process.env.AI_INTEGRATIONS_OPENAI_API_KEY;
-  if (!key) return null;
-  openai ||= useTextModel(new OpenAI({ apiKey: key, ...(process.env.OPENAI_API_KEY ? {} : { baseURL: process.env.AI_INTEGRATIONS_OPENAI_BASE_URL }) }));
-  return openai;
-}
+const client = () => (aiConfigured() ? aiClient("yordamchi") : null);
 
 const when = (ms: number | string | null | undefined) =>
   ms ? new Date(ms).toLocaleString("uz-UZ", { timeZone: TZ, day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }) : null;
@@ -160,7 +155,7 @@ async function imageContent(m: any): Promise<any[] | null> {
   if (m.kind !== "image" || !m.file_key) return null;
   try {
     const blob = await classStore().get(m.file_key);
-    if (!blob || blob.data.length > 6_000_000) return null;
+    if (!blob || blob.data.length > 3_700_000) return null;
     return [{ type: "image_url", image_url: { url: `data:${m.file_mime || blob.mime};base64,${blob.data.toString("base64")}` } }];
   } catch {
     return null;
@@ -226,7 +221,7 @@ async function answer(m: any, kind: "dm" | "group") {
   if (c.intent === "dars_mazmuni") {
     // Dars mazmuni: dars matniga tayanib javob; ishonch bo'lmasa — ustozga.
     const tools = toResponsesTools(TOOLS.filter((t: any) => t.function.name === "get_lesson_text" || t.function.name === "escalate_to_teacher"));
-    // GPT-6.2 Sol vositalarni faqat Responses API orqali chaqiradi.
+    // Vositalar Responses API ko'rinishida chaqiriladi (Claude uchun server/ai-claude.ts o'giradi).
     const input = toResponsesInput(messages);
     for (let i = 0; i < 5; i++) {
       const r: any = await (ai as any).responses.create(
@@ -445,7 +440,7 @@ async function weeklyDigest() {
 }
 
 export function startClassAssist() {
-  aiSelfTest(client());
+  startAiCheck();
   const t = setInterval(() => {
     void weeklyDigest().catch(() => undefined);
     void assistSweep().catch((e) => console.error("[assist] sweep:", String(e?.message || e).slice(0, 200)));

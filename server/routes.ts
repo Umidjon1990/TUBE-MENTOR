@@ -1,3 +1,4 @@
+import { aiConfigured } from "./ai";
 import {controlsMap,defaultControl,orderedVisible} from './lesson-controls';
 import {registerLessonManagement} from './lesson-management';
 import {coerceLessonPackage} from '../shared/experience-package';
@@ -1668,8 +1669,7 @@ export async function registerRoutes(
         `[generate] Dars #${id}: AI kontent yaratish boshlandi (${sentences.length} ta gap)...`,
       );
       if (
-        !process.env.OPENAI_API_KEY &&
-        !process.env.AI_INTEGRATIONS_OPENAI_API_KEY
+        !aiConfigured()
       )
         return res.status(503).json({
           message:

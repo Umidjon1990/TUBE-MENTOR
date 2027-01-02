@@ -234,8 +234,11 @@ app.post("/api/admin/check", wrap(async (req) => {
 }));
 app.post("/api/admin/rooms", wrap(async (req) => {
   needAdmin(req);
-  const title = str(req.body?.title, 120) || "Sinov darsi";
+  const title = str(req.body?.title, 120) || "Dars";
   const fallback = urlOk(req.body?.fallbackUrl);
+  // Tugma ikki marta bosilsa: 10 soniya ichida xuddi shu nomli xona bo'lsa — yangisini ochmaymiz.
+  const dup = (await store.listRooms()).find((r) => r.title === title && Date.now() - new Date(r.created_at).getTime() < 10_000);
+  if (dup) return { room: await roomView(dup.id, req, dup) };
   const id = randomBytes(6).toString("hex");
   await store.createRoom(id, title, fallback);
   return { room: await roomView(id, req) };
@@ -244,13 +247,32 @@ app.post("/api/admin/rooms/:id", wrap(async (req) => {
   needAdmin(req);
   const id = roomIdOk(req.params.id);
   (await store.getRoom(id)) || fail(404, "Xona topilmadi");
-  await store.setFallback(id, urlOk(req.body?.fallbackUrl));
+  const b = req.body || {};
+  if ("fallbackUrl" in b) await store.setFallback(id, urlOk(b.fallbackUrl));
+  if ("title" in b) await store.renameRoom(id, str(b.title, 100) || fail(400, "Nom bo‘sh bo‘lmasin"));
   return { room: await roomView(id, req) };
+}));
+/** Xonani o'chirish. Dars ketayotgan bo'lsa — hamma uchun yakunlanadi. */
+app.delete("/api/admin/rooms/:id", wrap(async (req) => {
+  needAdmin(req);
+  const id = roomIdOk(req.params.id);
+  const svc = svcReady();
+  if (svc) {
+    await command(svc, id, { type: "ended" }).catch(() => undefined);
+    await svc.deleteRoom(id).catch(() => undefined);
+  }
+  controls.delete(id);
+  pulses.delete(id);
+  await store.deleteRoom(id);
+  return { ok: true };
 }));
 app.get("/api/admin/rooms", wrap(async (req) => {
   needAdmin(req);
   const list = await store.listRooms();
-  return { rooms: await Promise.all(list.map((r) => roomView(r.id, req, r))) };
+  // Qaysi xonada hozir dars ketyapti (LiveKit'dan bitta so'rov).
+  const live = new Map<string, number>();
+  for (const lr of (await svcReady()?.listRooms().catch(() => [])) || []) live.set(lr.name, lr.numParticipants);
+  return { rooms: await Promise.all(list.map(async (r) => ({ ...(await roomView(r.id, req, r)), online: live.get(r.id) || 0 }))) };
 }));
 async function roomView(id: string, req: express.Request, row?: any) {
   const r = row || (await store.getRoom(id));

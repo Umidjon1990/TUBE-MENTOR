@@ -47,6 +47,21 @@ export const store = {
       if (r) r.fallback_url = fallbackUrl;
     }
   },
+  async renameRoom(id: string, title: string) {
+    if (pool) await pool.query("UPDATE meet_rooms SET title=$2 WHERE id=$1", [id, title]);
+    else {
+      const r = mem.rooms.find((x) => x.id === id);
+      if (r) r.title = title;
+    }
+  },
+  /** Xonani va uning baholarini o'chiradi (Postgres'da baholar CASCADE bilan). */
+  async deleteRoom(id: string) {
+    if (pool) await pool.query("DELETE FROM meet_rooms WHERE id=$1", [id]);
+    else {
+      mem.rooms = mem.rooms.filter((x) => x.id !== id);
+      mem.feedback = mem.feedback.filter((f) => f.room !== id);
+    }
+  },
   async getRoom(id: string): Promise<Room | undefined> {
     if (pool) return (await pool.query("SELECT * FROM meet_rooms WHERE id=$1", [id])).rows[0];
     return mem.rooms.find((r) => r.id === id);

@@ -1,6 +1,6 @@
-export async function api<T = any>(path: string, body?: unknown, headers: Record<string, string> = {}): Promise<T> {
+export async function api<T = any>(path: string, body?: unknown, headers: Record<string, string> = {}, method?: string): Promise<T> {
   const res = await fetch(path, {
-    method: body === undefined ? "GET" : "POST",
+    method: method || (body === undefined ? "GET" : "POST"),
     headers: { ...(body === undefined ? {} : { "content-type": "application/json" }), ...headers },
     body: body === undefined ? undefined : JSON.stringify(body),
   });

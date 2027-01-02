@@ -106,6 +106,7 @@ export function Admin() {
               <button className="btn" onClick={() => copy(r.studentUrl, r.id + "s")}>{copied === r.id + "s" ? "✓ Nusxalandi" : "O‘quvchilar havolasi"}</button>
               <a className="btn primary" href={r.teacherUrl} target={isInstalledApp() ? undefined : "_blank"}><Icon name="play" tone="slate" size={18} flat /> Darsni boshlash</a>
             </div>
+            <LivePanel room={r} h={h} />
             <FallbackEdit room={r} h={h} onSaved={load} />
             {r.feedback.comments.length > 0 && (
               <ul className="comments">
@@ -149,6 +150,71 @@ export function Admin() {
         ))}
         <p className="muted small">Qizil — e’tibor talab qiladigan ko‘rsatkich: yomon ulanish &gt;10%, ovoz yo‘qolishi yoki uzilishi &gt;3%, kechikish &gt;250 ms.</p>
       </div>
+    </div>
+  );
+}
+
+type Live = {
+  online: number; max: number; students: number; micOn: number; camOn: number; screen: boolean; reporting: number; phones: number;
+  quality: { excellent: number; good: number; poor: number; lost: number };
+  rttMs: number | null; audioLossPct: number | null; audioGlitchPct: number | null; freezesLastMin: number; reconnectsLastMin: number; badListeners: number;
+  last5min: { joins: number; joinErrors: number; full: number; clientErrors: number };
+};
+/** Sinov/dars paytida jonli holat: necha kishi, sifat, xatolar. Ochiq turganda har 5 soniyada yangilanadi. */
+function LivePanel({ room, h }: { room: RoomInfo; h: Record<string, string> }) {
+  const [open, setOpen] = useState(false);
+  const [d, setD] = useState<Live | null>(null);
+  const [err, setErr] = useState("");
+  useEffect(() => {
+    if (!open) return;
+    let stop = false;
+    const tick = async () => {
+      try {
+        const r = await api<Live>(`/api/admin/rooms/${room.id}/live`, undefined, h);
+        if (!stop) { setD(r); setErr(""); }
+      } catch (e: any) {
+        if (!stop) setErr(e.message);
+      }
+    };
+    tick();
+    const id = setInterval(tick, 5000);
+    return () => { stop = true; clearInterval(id); };
+  }, [open]);
+  if (!open) return <button className="btn wide live-open" onClick={() => setOpen(true)}><Icon name="signal" tone="green" size={20} flat /> Jonli kuzatuv</button>;
+  const bad = (v: number | null, lim: number) => (v != null && v > lim ? " bad" : "");
+  return (
+    <div className="live">
+      <div className="row between">
+        <b><i className="live-dot" /> Jonli kuzatuv</b>
+        <button className="btn small" onClick={() => setOpen(false)}>Yopish</button>
+      </div>
+      {err && <p className="error small">{err}</p>}
+      {!d ? <p className="muted small">Yuklanmoqda…</p> : (
+        <>
+          <div className="live-big">
+            <span><b>{d.online}</b><small>/ {d.max} onlayn</small></span>
+            <span><b>{d.micOn}</b><small>mikrofon</small></span>
+            <span><b>{d.camOn}</b><small>kamera</small></span>
+            <span><b>{d.screen ? "✓" : "—"}</b><small>ekran</small></span>
+          </div>
+          <div className="qbar" title="Tinglovchilar ulanish sifati">
+            <i className="q1" style={{ width: d.quality.excellent + "%" }} />
+            <i className="q2" style={{ width: d.quality.good + "%" }} />
+            <i className="q3" style={{ width: d.quality.poor + "%" }} />
+            <i className="q4" style={{ width: d.quality.lost + "%" }} />
+          </div>
+          <p className="small muted">A’lo {d.quality.excellent}% · Yaxshi {d.quality.good}% · Sust {d.quality.poor}% · Uzilgan {d.quality.lost}% — {d.reporting} kishi hisobot bermoqda ({d.phones} telefon)</p>
+          <div className="live-grid">
+            <span className={bad(d.rttMs, 250)}>Kechikish<b>{d.rttMs ?? "—"} ms</b></span>
+            <span className={bad(d.audioLossPct, 2)}>Paket yo‘qolishi<b>{d.audioLossPct ?? "—"}%</b></span>
+            <span className={bad(d.audioGlitchPct, 2)}>Ovoz uzilishi<b>{d.audioGlitchPct ?? "—"}%</b></span>
+            <span className={bad(d.freezesLastMin, 20)}>Video qotishi (1 daq)<b>{d.freezesLastMin}</b></span>
+            <span className={bad(d.reconnectsLastMin, 5)}>Qayta ulanish<b>{d.reconnectsLastMin}</b></span>
+            <span className={bad(d.badListeners, 10)}>Muammoli tinglovchi<b>{d.badListeners}</b></span>
+          </div>
+          <p className="small muted">Oxirgi 5 daqiqa: {d.last5min.joins} ta kirish · {d.last5min.joinErrors} kirish xatosi · {d.last5min.full} «joy yo‘q» · {d.last5min.clientErrors} brauzer xatosi</p>
+        </>
+      )}
     </div>
   );
 }

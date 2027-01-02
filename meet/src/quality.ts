@@ -98,6 +98,33 @@ export class QualityMeter {
     };
   }
 
+  private prev = { aLost: 0, aRecv: 0, conc: 0, samp: 0, freezes: 0, reconnects: 0 };
+  /** Oxirgi pulsdan beri o'zgarish (jonli kuzatuv uchun, har ~30 soniyada). */
+  async pulse() {
+    await this.sample().catch(() => undefined);
+    let aLost = 0, aRecv = 0, conc = 0, samp = 0, freezes = 0;
+    for (const [k, a] of this.perTrack) {
+      if (k.startsWith(Track.Kind.Audio)) {
+        aLost += a.lost;
+        aRecv += a.received;
+        conc += Math.max(0, a.concealed - a.silent);
+        samp += a.samples;
+      } else freezes += a.freezes;
+    }
+    const d = { aLost: aLost - this.prev.aLost, aRecv: aRecv - this.prev.aRecv, conc: conc - this.prev.conc, samp: samp - this.prev.samp };
+    const out = {
+      q: this.level,
+      rtt: this.rtt.length ? Math.round(this.rtt.slice(-6).sort((a, b) => a - b)[Math.min(2, this.rtt.slice(-6).length - 1)]) : null,
+      loss: d.aRecv + d.aLost > 0 ? Math.max(0, (100 * d.aLost) / (d.aRecv + d.aLost)) : null,
+      glitch: d.samp > 0 ? Math.max(0, (100 * d.conc) / d.samp) : null,
+      freezes: Math.max(0, freezes - this.prev.freezes),
+      reconnects: this.reconnects - this.prev.reconnects,
+      device: /Android|iPhone|iPad|Mobile/i.test(navigator.userAgent) ? "telefon" : "kompyuter",
+    };
+    this.prev = { aLost, aRecv, conc, samp, freezes, reconnects: this.reconnects };
+    return out;
+  }
+
   stop() {
     clearInterval(this.timer);
   }

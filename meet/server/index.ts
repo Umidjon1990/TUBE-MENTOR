@@ -53,6 +53,7 @@ const wrap = (fn: (req: express.Request, res: express.Response) => Promise<unkno
       if (!res.headersSent) res.status(status).json({ message: status === 500 ? "Serverda xato" : e.message });
     }
   };
+const svcReady = () => (ready ? rooms! : null);
 const needReady = () => (ready ? rooms! : fail(503, "LiveKit kalitlari hali kiritilmagan (LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_SECRET)"));
 /** Parolni taxmin qilishdan himoya: bitta manzildan 15 daqiqada 5 ta xato urinish — keyin blok. */
 // Haqiqiy manzil: X-Forwarded-For'ning OXIRGI qiymati (uni Railway qo'shadi; boshidagilarni mijoz soxtalashtira oladi).
@@ -114,6 +115,86 @@ async function applyPerms(svc: RoomServiceClient, room: string) {
   );
   await command(svc, room, { type: "controls", ...ctlView(c) });
 }
+/* ---------- Xona sig'imi ---------- */
+// Server sozlamasidagi 120 — faqat o'zidan yaratilgan xonalar uchun. Xonani oldindan API orqali yaratsak, o'z chegarasi bo'ladi.
+const ROOM_MAX = Math.max(10, Math.min(1000, Number(process.env.ROOM_MAX) || 300));
+const ensured = new Map<string, number>();
+async function ensureRoom(svc: RoomServiceClient, room: string) {
+  if ((ensured.get(room) || 0) > Date.now()) return;
+  try {
+    const r = await svc.createRoom({ name: room, maxParticipants: ROOM_MAX, emptyTimeout: 300, departureTimeout: 60 });
+    ensured.set(room, Date.now() + 60_000);
+    console.log(`[room] ${room}: sig'im=${r.maxParticipants}`);
+    if (r.maxParticipants !== ROOM_MAX) console.warn(`[room] ${room}: sig'im ${r.maxParticipants} (xona avvaldan ochiq — hamma chiqqach ${ROOM_MAX} bo'ladi)`);
+  } catch (e: any) {
+    console.warn("[room] yaratib bo'lmadi", room, e?.message);
+  }
+}
+
+/* ---------- Jonli kuzatuv (sinov paytida) ---------- */
+type Pulse = { at: number; role: string; q: string; rtt: number | null; loss: number | null; glitch: number | null; freezes: number; reconnects: number; device: string };
+const pulses = new Map<string, Map<string, Pulse>>();
+const events = new Map<string, { at: number; kind: string }[]>();
+const note = (room: string, kind: string) => {
+  const l = events.get(room) || [];
+  l.push({ at: Date.now(), kind });
+  while (l.length && l[0].at < Date.now() - 15 * 60_000) l.shift();
+  if (l.length > 5000) l.splice(0, l.length - 5000);
+  events.set(room, l);
+};
+function summary(room: string) {
+  const now = Date.now();
+  const list = [...(pulses.get(room)?.values() || [])].filter((p) => p.at > now - 75_000);
+  const n = list.length || 1;
+  const count = (q: string) => list.filter((p) => p.q === q).length;
+  const avg = (k: "rtt" | "loss" | "glitch") => {
+    const v = list.map((p) => p[k]).filter((x): x is number => typeof x === "number");
+    return v.length ? Math.round((v.reduce((a, b) => a + b, 0) / v.length) * 10) / 10 : null;
+  };
+  const ev = (events.get(room) || []).filter((e) => e.at > now - 5 * 60_000);
+  const evc = (k: string) => ev.filter((e) => e.kind === k).length;
+  return {
+    reporting: list.length,
+    phones: list.filter((p) => p.device === "telefon").length,
+    quality: { excellent: Math.round((100 * count("excellent")) / n), good: Math.round((100 * count("good")) / n), poor: Math.round((100 * count("poor")) / n), lost: Math.round((100 * count("lost")) / n) },
+    rttMs: avg("rtt"),
+    audioLossPct: avg("loss"),
+    audioGlitchPct: avg("glitch"),
+    freezesLastMin: list.reduce((s, p) => s + p.freezes, 0),
+    reconnectsLastMin: list.reduce((s, p) => s + p.reconnects, 0),
+    badListeners: list.filter((p) => p.q === "poor" || p.q === "lost" || (p.loss ?? 0) > 3).length,
+    last5min: { joins: evc("join"), joinErrors: evc("join-error"), full: evc("full"), clientErrors: evc("client-error") },
+  };
+}
+async function liveOf(svc: RoomServiceClient, room: string) {
+  const people = await svc.listParticipants(room).catch(() => []);
+  const src = (p: any, s: TrackSource) => (p.tracks || []).some((t: any) => t.source === s && !t.muted);
+  return {
+    online: people.length,
+    max: ROOM_MAX,
+    students: people.filter((p) => !isTeacher(p)).length,
+    micOn: people.filter((p) => src(p, TrackSource.MICROPHONE)).length,
+    camOn: people.filter((p) => src(p, TrackSource.CAMERA)).length,
+    screen: people.some((p) => src(p, TrackSource.SCREEN_SHARE)),
+    ...summary(room),
+  };
+}
+// Har 30 soniyada faol xonalar holati Railway jurnaliga yoziladi: [monitor] ...
+setInterval(async () => {
+  if (!svcReady()) return;
+  for (const [room, m] of pulses) {
+    for (const [id, p] of m) if (p.at < Date.now() - 120_000) m.delete(id);
+    if (!m.size) {
+      pulses.delete(room);
+      continue;
+    }
+    const l = await liveOf(svcReady()!, room);
+    console.log(
+      `[monitor] ${room} onlayn=${l.online}/${l.max} mik=${l.micOn} kam=${l.camOn} ekran=${l.screen ? "ha" : "yo'q"} | sifat a'lo ${l.quality.excellent}% yaxshi ${l.quality.good}% sust ${l.quality.poor}% uzilgan ${l.quality.lost}% | rtt=${l.rttMs}ms yo'qolish=${l.audioLossPct}% ovoz_uzilish=${l.audioGlitchPct}% qotish=${l.freezesLastMin} qayta_ulanish=${l.reconnectsLastMin} yomon=${l.badListeners} | 5daq: kirdi=${l.last5min.joins} xato=${l.last5min.joinErrors} to'lgan=${l.last5min.full} brauzer_xato=${l.last5min.clientErrors}`,
+    );
+  }
+}, 30_000).unref();
+
 /** O'quvchi o'qituvchi nomini ololmaydi (chalg'itmaslik uchun). */
 const RESERVED = /(ustoz|ustaz|o.?qituvchi|muallim|domla|teacher|admin|moderator|устоз|ўқитувчи|учитель|админ)/i;
 const str = (v: unknown, max: number) => (typeof v === "string" ? v.trim().slice(0, max) : "");
@@ -193,8 +274,16 @@ app.get("/api/room/:id/info", wrap(async (req) => {
   const r = (await store.getRoom(room)) || fail(404, "Xona topilmadi");
   return { title: r.title, fallbackUrl: r.fallback_url || null, ready };
 }));
+// Kirish xatolarini kuzatuv uchun sanaymiz.
+app.post("/api/join", (req, res, next) => {
+  res.on("finish", () => {
+    const room = String(req.body?.room || "");
+    if (res.statusCode >= 400 && /^[a-z0-9]{6,24}$/.test(room)) note(room, "join-error");
+  });
+  next();
+});
 app.post("/api/join", wrap(async (req) => {
-  needReady();
+  const svc = needReady();
   const room = roomIdOk(req.body?.room);
   const role = roleOf(room, req.body?.key) || fail(403, "Havola noto‘g‘ri yoki eskirgan");
   const r = (await store.getRoom(room)) || fail(404, "Xona topilmadi");
@@ -208,6 +297,8 @@ app.post("/api/join", wrap(async (req) => {
     if (c.locked) fail(423, "Dars qulflangan — yangi ishtirokchi kira olmaydi. O‘qituvchiga yozing");
   }
   const identity = `${role}-${randomBytes(5).toString("hex")}`;
+  await ensureRoom(svc, room);
+  note(room, "join");
   if (device) {
     c.devices.set(identity, device);
     if (c.devices.size > 2000) c.devices.clear();
@@ -388,10 +479,47 @@ app.post("/api/quality", wrap(async (req) => {
   return { ok: true };
 }));
 
+/** Ishtirokchining har 30 soniyalik sifat holati (jonli kuzatuv uchun). */
+app.post("/api/pulse", (req, res) => {
+  try {
+    const b = typeof req.body === "string" ? JSON.parse(req.body || "{}") : req.body || {};
+    const room = roomIdOk(b.room);
+    const role = roleOf(room, b.key);
+    const id = str(b.id, 40);
+    if (role && id) {
+      const num = (v: any) => (typeof v === "number" && isFinite(v) ? Math.round(v * 10) / 10 : null);
+      const m = pulses.get(room) || new Map();
+      m.set(id, {
+        at: Date.now(),
+        role: role === "t" ? "teacher" : "student",
+        q: ["excellent", "good", "poor", "lost"].includes(b.q) ? b.q : "unknown",
+        rtt: num(b.rtt),
+        loss: num(b.loss),
+        glitch: num(b.glitch),
+        freezes: Math.max(0, Math.min(1000, Number(b.freezes) || 0)),
+        reconnects: Math.max(0, Math.min(100, Number(b.reconnects) || 0)),
+        device: b.device === "telefon" ? "telefon" : "kompyuter",
+      });
+      if (m.size <= 2000) pulses.set(room, m);
+    }
+  } catch {
+    /* e'tiborsiz */
+  }
+  res.status(204).end();
+});
+/** Admin: xonaning jonli holati (har 5 soniyada so'raladi). */
+app.get("/api/admin/rooms/:id/live", wrap(async (req) => {
+  needAdmin(req);
+  const room = roomIdOk(req.params.id);
+  return liveOf(needReady(), room);
+}));
+
 /** Brauzer xatolari — Railway jurnaliga yoziladi. */
 app.post("/api/client-error", (req, res) => {
   try {
     const b = typeof req.body === "string" ? JSON.parse(req.body || "{}") : req.body || {};
+    const room = /\/r\/([a-z0-9]{6,24})/.exec(String(b.url || ""))?.[1];
+    if (room) note(room, /full|max.?participants|limit/i.test(String(b.message || "")) ? "full" : "client-error");
     console.error("[client-error]", JSON.stringify({ where: str(b.where, 40), message: str(b.message, 500), url: str(b.url, 200), ua: str(b.ua, 200), stack: str(b.stack, 1500) }));
   } catch {
     /* noto'g'ri so'rov */

@@ -127,7 +127,8 @@ export function RoomPage({ roomId, linkKey }: { roomId: string; linkKey: string 
       setPhase("in");
     } catch (e: any) {
       // Server javobi (masalan "Xona topilmadi") bo'lsa — o'shani, aks holda tarmoq xatosi.
-      setErr(e?.fromServer ? e.message : "Ulanib bo‘lmadi. Internetni tekshirib, qayta urinib ko‘ring");
+      const full = /full|max.?participants|limit/i.test(String(e?.message || ""));
+      setErr(e?.fromServer ? e.message : full ? "Darsda bo‘sh joy qolmadi. Birozdan keyin qayta urinib ko‘ring" : "Ulanib bo‘lmadi. Internetni tekshirib, qayta urinib ko‘ring");
       reportError(e, "join");
       setPhase("prejoin");
     }
@@ -158,7 +159,7 @@ export function RoomPage({ roomId, linkKey }: { roomId: string; linkKey: string 
     setPhase("rate");
   };
 
-  if (phase === "in" && room && joined) return <Classroom room={room} me={joined} roomId={roomId} linkKey={linkKey} onLeave={leave} />;
+  if (phase === "in" && room && joined) return <Classroom room={room} me={joined} roomId={roomId} linkKey={linkKey} onLeave={leave} meter={meter.current} />;
   if (phase === "rate")
     return (
       <Rating
@@ -349,7 +350,7 @@ type Chat = { from: string; text: string; at: number; mine?: boolean; teacher?: 
 type Question = { id: string; from: string; fromId: string; text: string; at: number; voters: string[]; answered: boolean };
 type Tab = "chat" | "questions" | "people" | "teacher" | "devices" | "menu";
 
-function Classroom({ room, me, roomId, linkKey, onLeave }: { room: Room; me: Joined; roomId: string; linkKey: string; onLeave: (note?: string) => void }) {
+function Classroom({ room, me, roomId, linkKey, onLeave, meter }: { room: Room; me: Joined; roomId: string; linkKey: string; onLeave: (note?: string) => void; meter: QualityMeter | null }) {
   const [, tick] = useReducer((x) => x + 1, 0);
   const teacher = me.role === "teacher";
   const mobile = useMedia("(max-width: 760px)");
@@ -553,6 +554,23 @@ function Classroom({ room, me, roomId, linkKey, onLeave }: { room: Room; me: Joi
       audioBox.remove();
     };
   }, [room]);
+
+  // Jonli kuzatuv: har ~30 soniyada ulanish sifatini serverga yuboramiz (300 kishida ham yengil: ~10 so'rov/soniya).
+  useEffect(() => {
+    if (!meter) return;
+    let t: ReturnType<typeof setTimeout>;
+    const go = async () => {
+      const p = await meter.pulse().catch(() => null);
+      if (p) {
+        const body = JSON.stringify({ room: roomId, key: linkKey, id: me.identity, ...p });
+        if (!navigator.sendBeacon?.("/api/pulse", new Blob([body], { type: "text/plain" })))
+          fetch("/api/pulse", { method: "POST", body, headers: { "content-type": "text/plain" }, keepalive: true }).catch(() => undefined);
+      }
+      t = setTimeout(go, 25_000 + Math.random() * 10_000);
+    };
+    t = setTimeout(go, 8_000 + Math.random() * 8_000);
+    return () => clearTimeout(t);
+  }, [meter]);
 
   /* ---------- Yozuv manbalarini kuzatish (faqat o'qituvchi) ---------- */
   const lp = room.localParticipant;
@@ -1069,6 +1087,19 @@ function Classroom({ room, me, roomId, linkKey, onLeave }: { room: Room; me: Joi
               {panel === "teacher" && teacher && (
                 <div className="scroll tpanel">
                   <div className="action-grid">
+                    <Action
+                      icon="people"
+                      tone="teal"
+                      label={ctl.micLock && ctl.camLock ? "Konferensiya rejimi yoniq" : "Konferensiya rejimi"}
+                      hint="Ko‘p tinglovchi uchun: mikrofon va kameralar qulf, so‘zni qo‘l ko‘targanlarga berasiz"
+                      active={ctl.micLock && ctl.camLock}
+                      onClick={() =>
+                        ctl.micLock && ctl.camLock
+                          ? setControls({ micLock: false, camLock: false }, "Konferensiya rejimi o‘chdi")
+                          : setControls({ micLock: true, camLock: true }, "Konferensiya rejimi: tinglovchilar faqat ko‘radi va eshitadi")
+                      }
+                      disabled={!!busy}
+                    />
                     <Action icon="link" tone="cyan" label="Havolani ulashish" onClick={share} />
                     <Action icon="speakerOff" tone="red" label="Hammani ovozsiz qilish" onClick={muteAll} disabled={!!busy} />
                     <Action

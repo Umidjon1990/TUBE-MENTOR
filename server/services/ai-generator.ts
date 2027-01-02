@@ -1,22 +1,7 @@
-import OpenAI from "openai";
-import { textModel, useTextModel } from "../ai-model";
+import { textModel } from "../ai-model";
+import { aiClient, aiConfigured } from "../ai";
 import { contentSchema } from "@shared/content-validation";
 import { getLanguageConfig } from "@shared/languages";
-
-let _openai: OpenAI | null = null;
-function getOpenAI(): OpenAI {
-  if (!_openai) {
-    _openai = useTextModel(new OpenAI({
-      apiKey:
-        process.env.OPENAI_API_KEY ||
-        process.env.AI_INTEGRATIONS_OPENAI_API_KEY,
-      ...(process.env.OPENAI_API_KEY
-        ? {}
-        : { baseURL: process.env.AI_INTEGRATIONS_OPENAI_BASE_URL }),
-    }));
-  }
-  return _openai;
-}
 
 export interface GeneratedLessonContent {
   summaryShort: string;
@@ -79,7 +64,7 @@ export interface SentenceAnalysis {
 }
 
 export interface AiMeta {
-  provider: "mock" | "openai";
+  provider: "mock" | "openai" | "claude";
   model: string;
   targetLanguage?: string;
   generatedAt: string;
@@ -398,12 +383,9 @@ export async function generateLessonContent(
   level: string,
   targetLanguage = "ar",
 ): Promise<GeneratedLessonContent> {
-  if (
-    !process.env.OPENAI_API_KEY &&
-    !process.env.AI_INTEGRATIONS_OPENAI_API_KEY
-  )
+  if (!aiConfigured())
     throw new Error(
-      "OPENAI_API_KEY sozlanmagan. Kontentni JSON orqali ham import qilish mumkin.",
+      "AI kaliti sozlanmagan. Kontentni JSON orqali ham import qilish mumkin.",
     );
   if (!sentences.length || transcript.length > 120000)
     throw new Error(
@@ -512,10 +494,10 @@ ${trimmedTranscript}`;
 
   const startTime = Date.now();
   console.log(
-    `[AI] OpenAI so'rov boshlandi: ${sentences.length} ta gap, ${trimmedTranscript.length} belgi...`,
+    `[AI] so'rov boshlandi: ${sentences.length} ta gap, ${trimmedTranscript.length} belgi...`,
   );
 
-  const response = await getOpenAI().chat.completions.create(
+  const response = await aiClient("dars").chat.completions.create(
     {
       model: textModel(process.env.OPENAI_MODEL),
       messages: [
@@ -529,12 +511,12 @@ ${trimmedTranscript}`;
   );
 
   console.log(
-    `[AI] OpenAI javob keldi: ${((Date.now() - startTime) / 1000).toFixed(1)}s`,
+    `[AI] javob keldi: ${((Date.now() - startTime) / 1000).toFixed(1)}s`,
   );
 
   const content = response.choices[0]?.message?.content;
   if (!content) {
-    throw new Error("OpenAI returned empty response");
+    throw new Error("AI returned empty response");
   }
 
   const parsed = contentSchema.parse(JSON.parse(content));
@@ -659,8 +641,8 @@ ${trimmedTranscript}`;
     flashcardsJson,
     sentenceAnalysisJson,
     aiMetaJson: {
-      provider: "openai",
-      model: textModel(process.env.OPENAI_MODEL),
+      provider: (response as any).provider === "claude" ? "claude" : "openai",
+      model: response.model || textModel(process.env.OPENAI_MODEL),
       targetLanguage,
       generatedAt: new Date().toISOString(),
       transcriptLength: transcript.length,

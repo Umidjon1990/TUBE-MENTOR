@@ -8,7 +8,6 @@
 import type { Express, Request } from "express";
 import { createHash } from "node:crypto";
 import { Readable } from "node:stream";
-import OpenAI from "openai";
 import { z } from "zod";
 import { pool } from "./db";
 import { requireAuth } from "./auth";
@@ -17,7 +16,8 @@ import { classStore } from "./class-storage";
 import { ClassError, lessonStates, membership, notifyGroup, route, uuid } from "./classroom";
 import { ttsHashOf, ttsUrl } from "./classroom-a1";
 
-import { textModel, useTextModel } from "./ai-model";
+import { textModel } from "./ai-model";
+import { aiClient, aiConfigured } from "./ai";
 const P = "/api/platform/class";
 const ASK_LIMIT = 5; // mavzuga oid savollar soni (har o'quvchiga, har darsga)
 const ASK_TOTAL = 12; // mavzudan tashqari urinishlar bilan jami (suiiste'molga qarshi)
@@ -143,12 +143,13 @@ async function ensureAudio(d: Stored, generate = true) {
 }
 
 /* ---------------- AI savol-javob ---------------- */
-let openai: OpenAI | undefined;
+const ASK_SCHEMA = {
+  type: "json_schema",
+  json_schema: { name: "javob", strict: true, schema: { type: "object", additionalProperties: false, required: ["onTopic", "answer"], properties: { onTopic: { type: "boolean" }, answer: { type: "string" } } } },
+} as const;
 function client() {
-  const key = process.env.OPENAI_API_KEY || process.env.AI_INTEGRATIONS_OPENAI_API_KEY;
-  if (!key) fail(503, "AI hozircha sozlanmagan. Savolingizni o‘qituvchiga yozing.");
-  openai ||= useTextModel(new OpenAI({ apiKey: key!, ...(process.env.OPENAI_API_KEY ? {} : { baseURL: process.env.AI_INTEGRATIONS_OPENAI_BASE_URL }) }));
-  return openai;
+  if (!aiConfigured()) fail(503, "AI hali sozlanmagan");
+  return aiClient("savol");
 }
 function lessonContext(d: Stored) {
   const out: string[] = [];
@@ -394,7 +395,7 @@ export function registerClassVideo(app: Express) {
       const call = (model: string) => client().chat.completions.create({
         model,
         reasoning_effort: "medium",
-        response_format: { type: "json_object" },
+        response_format: ASK_SCHEMA as any,
         messages: [
           {
             role: "system",

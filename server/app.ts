@@ -54,6 +54,7 @@ import { registerClassVideo } from "./classroom-video";
 import { registerClassChat } from "./classroom-chat";
 import { registerClassZoom } from "./classroom-zoom";
 import { registerClassTasks } from "./classroom-tasks";
+import { registerAi } from "./ai";
 import { registerClassPush } from "./classroom-notify";
 import { registerClassStaff } from "./classroom-staff";
 import { registerPlatformResources } from "./platform-resources";
@@ -196,6 +197,7 @@ export async function createApplication(
   registerClassChat(app);
   registerClassZoom(app);
   registerClassTasks(app);
+  await registerAi(app);
   registerClassPush(app);
   registerClassStaff(app);
   registerAdminDesk(app);

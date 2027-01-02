@@ -1,3 +1,4 @@
+import { aiConfigured } from "./ai";
 import {controlsMap,orderedVisible} from './lesson-controls';
 import {lessonPrice} from '../shared/commerce';
 import type { Express, Request } from "express";
@@ -288,10 +289,7 @@ export async function registerLearningRoutes(app: Express) {
     async (_req, res) => {
       res.json({
         lessonCreationCost: 0,
-        aiEnabled: Boolean(
-          process.env.OPENAI_API_KEY ||
-            process.env.AI_INTEGRATIONS_OPENAI_API_KEY,
-        ),
+        aiEnabled: aiConfigured(),
       });
     },
   );

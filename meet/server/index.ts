@@ -1,4 +1,4 @@
-// Zamonaviy Meet — sinov (beta) serveri.
+// U-Meet (avvalgi nomi: Zamonaviy Meet) — sinov (beta) serveri.
 // Mavjud sinfxonadan (TUBE-MENTOR) butunlay alohida ishlaydi: o'z bazasi, o'z kalitlari, o'z domeni.
 import express from "express";
 import path from "node:path";

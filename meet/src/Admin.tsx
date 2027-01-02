@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api } from "./api";
+import { Brand, Icon } from "./icons";
 
 type RoomInfo = {
   id: string;
@@ -59,8 +60,8 @@ export function Admin() {
   if (!authed)
     return (
       <div className="page center">
-        <div className="card narrow">
-          <h1>Admin</h1>
+        <div className="card narrow hero-card">
+          <Brand size={44} sub="Admin paneli" />
           <input className="input" type="password" placeholder="Admin paroli" value={key} onChange={(e) => setKey(e.target.value)} onKeyDown={(e) => e.key === "Enter" && login()} />
           <button className="btn primary wide" onClick={login}>Kirish</button>
           {err && <p className="error">{err}</p>}
@@ -71,12 +72,16 @@ export function Admin() {
   return (
     <div className="page">
       <div className="wrap">
-        <h1>Sinov xonalari</h1>
+        <div className="admin-head">
+          <Brand size={42} sub="Admin paneli" />
+          <span className="pill">{rooms.length} ta xona</span>
+        </div>
+        <h1 style={{ marginBottom: 14 }}>Dars xonalari</h1>
         {!livekit && <p className="error">LiveKit kalitlari hali kiritilmagan — xona ochiladi, lekin darsga kirib bo‘lmaydi.</p>}
         <div className="card col">
           <input className="input" placeholder="Dars nomi (masalan: A1 — 5-dars sinovi)" value={title} onChange={(e) => setTitle(e.target.value)} />
           <input className="input" placeholder="Zaxira Zoom havolasi (ixtiyoriy, https://…zoom.us/j/…)" value={zoom} onChange={(e) => setZoom(e.target.value)} onKeyDown={(e) => e.key === "Enter" && create()} />
-          <button className="btn primary" onClick={create}>Xona ochish</button>
+          <button className="btn primary btn3d" onClick={create}>Xona ochish</button>
           <p className="muted small">Zaxira havola bo‘lsa, sifat yomonlashganda bitta tugma bilan hammani Zoom’ga o‘tkazasiz.</p>
         </div>
         {err && <p className="error">{err}</p>}
@@ -95,7 +100,7 @@ export function Admin() {
             <div className="row wrap-row">
               <button className="btn" onClick={() => copy(r.teacherUrl, r.id + "t")}>{copied === r.id + "t" ? "✓ Nusxalandi" : "O‘qituvchi havolasi"}</button>
               <button className="btn" onClick={() => copy(r.studentUrl, r.id + "s")}>{copied === r.id + "s" ? "✓ Nusxalandi" : "O‘quvchilar havolasi"}</button>
-              <a className="btn primary" href={r.teacherUrl} target="_blank">Darsni boshlash</a>
+              <a className="btn primary" href={r.teacherUrl} target="_blank"><Icon name="play" tone="slate" size={18} flat /> Darsni boshlash</a>
             </div>
             <FallbackEdit room={r} h={h} onSaved={load} />
             {r.feedback.comments.length > 0 && (

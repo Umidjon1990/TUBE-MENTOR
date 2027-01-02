@@ -410,14 +410,30 @@ export async function finalizeExpiredExams(groupId?: string) {
 }
 
 /** Imtihon testi holati (o'quvchi uchun): boshlanganmi, topshirilganmi, natija. */
-async function examAttemptState(groupId: string, lessonId: string, userId: string) {
+const isSecondMidterm = (key?: string | null) => /^(a1|b1)-n2$/.test(key || "");
+// Keep answer keys private during the same upload grace period used in submit/finalize.
+function reviewOpen(due: Date | string | null) {
+  return !!due && Date.now() > new Date(due).getTime() + EXAM_GRACE;
+}
+function requireReviewOpen(due: Date | string | null) {
+  if (!reviewOpen(due)) fail(403, "Mashq va izohlar guruh nazorati yakunlangach ochiladi.");
+}
+function midtermPoints(score: number, max: number, oral: number | null = null) {
+  const writtenPoints = Math.round(800 * score / max) / 10;
+  return { writtenPoints, finalPoints: oral == null ? null : Math.round((writtenPoints + Number(oral)) * 10) / 10 };
+}
+async function examAttemptState(groupId: string, lessonId: string, userId: string, release = false) {
   const r = (await pool.query(
-    `SELECT a.started_at, a.submitted_at, a.score, a.max_score, a.percent FROM cls_attempts a
-      WHERE a.group_id=$1 AND a.lesson_id=$2 AND a.user_id=$3 AND NOT a.practice ORDER BY a.started_at DESC LIMIT 1`,
+    `SELECT a.started_at, a.submitted_at, a.score, a.max_score, a.percent
+       ${release ? ", a.id, a.layout, a.answers, a.question_snapshot" : ""} FROM cls_attempts a
+      WHERE a.group_id=$1 AND a.lesson_id=$2 AND a.user_id=$3 AND NOT a.practice ORDER BY a.submitted_at NULLS LAST, a.started_at LIMIT 1`,
     [groupId, lessonId, userId],
   )).rows[0];
   if (!r) return { status: "new" };
-  return r.submitted_at ? { status: "done", score: r.score, max: r.max_score, percent: r.percent } : { status: "started", startedAt: r.started_at };
+  const canReview = release && r.submitted_at && Array.isArray(r.question_snapshot) && Array.isArray(r.layout)
+    && r.layout.every((item: any) => r.question_snapshot[item.q]);
+  return r.submitted_at ? { status: "done", score: r.score, max: r.max_score, percent: r.percent,
+    ...(canReview ? { attemptId: r.id, review: grade(r.question_snapshot, r.layout, r.answers || []).review } : {}) } : { status: "started", startedAt: r.started_at };
 }
 export const MAX_ORAL_STARTS = 2;
 /** Og'zaki savol o'quvchiga ko'rinishi: javob matni (text_ar) hech qachon yuborilmaydi. */
@@ -979,23 +995,29 @@ export function registerClassroom(app: Express) {
         [lessonId, id, uid],
       )
     ).rows;
+    const second = !!q?.exam && isSecondMidterm(l.source_key);
+    const practiceOpen = second && reviewOpen(state.due_at);
+    const attempt = q?.exam ? await examAttemptState(id, lessonId, uid, practiceOpen) : null;
     const chainMod = await import("./classroom-chain");
     tasks.sort(chainMod.taskOrder);
     const chain = await chainMod.lessonChain(id, lessonId, uid, await chainMod.chainBypass(id, uid, teacher));
+    const oral = tasks.some((t: any) => t.pool) && !teacher ? await oralState(id, lessonId, uid, tasks, state.due_at, chain) : null;
+    const points = second && attempt?.status === "done" && attempt.max
+      ? midtermPoints(attempt.score, attempt.max, oral?.submission?.status === "graded" ? oral.submission.score : null) : {};
     return {
       // Topshiriqlar zanjiri: har qadam ochiqmi, bajarilganmi, nechta hisobli urinish ishlatilgan.
       chain: Object.fromEntries(chain.map((c) => [c.key, { open: c.open, done: c.done, passed: c.passed, exhausted: c.exhausted, counted: c.counted, max: c.max, best: c.best, pass: c.pass, title: c.title }])),
       chainOrder: chain.map((c) => c.key),
       parts: await (await import("./classroom-a1")).partsFor(lessonId, id, uid), // aylanma importdan qochish
-      lesson: { ...l, body: l.kind==="midterm" && /^(a1|b1)-n[12]$/.test(l.source_key) ? "Nazorat savollari o‘tilgan besh darsdan tanlanadi. Faqat birinchi urinish baholanadi. Keyin cheksiz mashq qilish mumkin." : l.body, dueAt: state.due_at },
+      lesson: { ...l, body: !second && l.kind==="midterm" && /^(a1|b1)-n[12]$/.test(l.source_key) ? "Nazorat savollari o‘tilgan besh darsdan tanlanadi. Faqat birinchi urinish baholanadi. Keyin cheksiz mashq qilish mumkin." : l.body, dueAt: state.due_at },
       quiz: q
         ? {
             questions: paperSize(q.n,l.source_key), timeLimitMinutes: q.time_limit_minutes, maxAttempts: 1, attempts: state.attempts, best: state.best, passed: state.passed,
-            ...(q.exam ? { exam: true, opensAt: state.opens_at, closesAt: state.due_at, ...(await examAttemptState(id, lessonId, uid)) } : {}),
+            ...(q.exam ? { exam: true, opensAt: state.opens_at, closesAt: state.due_at, ...attempt, ...(second ? { secondMidterm: true, practiceOpen, ...points } : {}) } : {}),
           }
         : null,
       // Oraliq nazorat og'zaki savoli: bir nechta savoldan bittasi tasodifiy; savol faqat «Boshlash» bosilganda ko'rinadi.
-      ...(tasks.some((t: any) => t.pool) && !teacher ? { oral: await oralState(id, lessonId, uid, tasks, state.due_at, chain) } : {}),
+      ...(oral ? { oral } : {}),
       // strict=false: kamera faqat ogohlantiradi, yozuv qayta yozdirilmaydi.
       // O'quvchiga baho faqat o'qituvchi tasdiqlagach ko'rinadi; avtomatik taklif va uning tafsilotlari ko'rsatilmaydi.
       tasks: tasks.filter((t: any) => teacher || !t.pool).map((t: any) => ({
@@ -1023,10 +1045,12 @@ export function registerClassroom(app: Express) {
     if (blocked) fail(403, blocked);
     const test = await isTestUser(uid);
     const {row:a, questions, layout, counted} = await startPaper("main",id,lessonId,uid,quiz.questions,(practice,seen,bank,source) => {
+      if (practice && quiz.exam && isSecondMidterm(source)) requireReviewOpen(state.due_at);
       if (!practice && quiz.exam && !teacher && !test && state.due_at && Date.now() > new Date(state.due_at).getTime()) fail(403, "Nazorat vaqti tugagan");
       const questions = choosePaper(bank,quiz.draw,seen,source);
       return {questions, layout: makeLayout(questions)};
     });
+    if (a.practice && quiz.exam && isSecondMidterm(state.source_key)) requireReviewOpen(state.due_at);
     const exam = !!quiz.exam && !a.practice;
     if (exam && !teacher && !test && Date.now() > examEnds(quiz, a.started_at, state.due_at) + EXAM_GRACE) {
       await finalizeExam(a.id);
@@ -1113,7 +1137,11 @@ export function registerClassroom(app: Express) {
           ORDER BY a.percent DESC NULLS LAST, name`,
         [id, l.id],
       )).rows;
-      out.push({ ...l, questions:paperSize(l.questions,l.source_key), students: rows });
+      const second = isSecondMidterm(l.source_key);
+      const students = second ? rows.map((x: any) => x.submitted_at && x.max_score
+        ? { ...x, ...midtermPoints(x.score, x.max_score, x.sub_status === "graded" ? x.sub_score : null) } : x)
+        .sort((a: any, b: any) => (b.finalPoints ?? -1) - (a.finalPoints ?? -1)) : rows;
+      out.push({ ...l, questions:paperSize(l.questions,l.source_key), ...(second ? { secondMidterm: true } : {}), students });
     }
     return { midterms: out };
   }));
@@ -1142,7 +1170,7 @@ export function registerClassroom(app: Express) {
     const c = await pool.connect();
     try {
       await c.query("BEGIN");
-      const a = (await c.query("SELECT a.*, g.late_penalty, gl.due_at FROM cls_attempts a JOIN cls_groups g ON g.id=a.group_id LEFT JOIN cls_group_lessons gl ON gl.group_id=a.group_id AND gl.lesson_id=a.lesson_id WHERE a.id=$1 AND a.user_id=$2 FOR UPDATE OF a", [id, uid])).rows[0] || fail(404, "Urinish topilmadi");
+      const a = (await c.query("SELECT a.*, g.late_penalty, gl.due_at, l.source_key FROM cls_attempts a JOIN cls_lessons l ON l.id=a.lesson_id JOIN cls_groups g ON g.id=a.group_id LEFT JOIN cls_group_lessons gl ON gl.group_id=COALESCE(g.video_of,g.id) AND gl.lesson_id=a.lesson_id WHERE a.id=$1 AND a.user_id=$2 FOR UPDATE OF a", [id, uid])).rows[0] || fail(404, "Urinish topilmadi");
       if (a.submitted_at) fail(409, "Bu urinish allaqachon yuborilgan");
       const quiz = (await c.query("SELECT COALESCE(b.questions,q.questions) AS questions,q.exam,q.time_limit_minutes FROM cls_quizzes q LEFT JOIN cls_previous_banks b ON b.lesson_id=q.lesson_id AND b.kind='main' WHERE q.lesson_id=$1", [a.lesson_id])).rows[0] || fail(404, "Test topilmadi");
       // Imtihon: vaqt tugagandan keyin kelgan javoblar emas — vaqt ichida serverga yozilgan javoblar hisoblanadi.
@@ -1158,6 +1186,7 @@ export function registerClassroom(app: Express) {
       const effective = percent;
       const pass = (await c.query("SELECT pass_percent FROM cls_lessons WHERE id=$1", [a.lesson_id])).rows[0].pass_percent;
       if (a.practice) {
+        if (quiz.exam && isSecondMidterm(a.source_key)) requireReviewOpen(a.due_at);
         // Mashq: natija ko'rsatiladi, lekin hisobga olinmaydi (percent bo'sh — eng yaxshi natija va reytingga kirmaydi).
         await c.query("UPDATE cls_attempts SET answers=$2,score=$3,practice_percent=$4,late=false,submitted_at=now() WHERE id=$1", [id, JSON.stringify(answers), g.score, percent]);
         await c.query("COMMIT");
@@ -1169,7 +1198,7 @@ export function registerClassroom(app: Express) {
       await c.query("UPDATE cls_attempts SET answers=$2,score=$3,percent=$4,effective_percent=$5,late=$6,submitted_at=now() WHERE id=$1", [id, JSON.stringify(given), g.score, percent, effective, late]);
       await c.query("COMMIT");
       // Oraliq nazorat: natija e'lon qilinadi (o'tish bali, jarima va urinishlar yo'q).
-      if (quiz.exam) return { score: g.score, max: g.max, percent, effectivePercent: percent, late: false, passed: true, passPercent: 0, review: null, exam: true, nextOpen: true, counted: prev.n + 1, attemptsMax: 1 };
+      if (quiz.exam) return { ...(isSecondMidterm(a.source_key) ? { secondMidterm: true, ...midtermPoints(g.score, g.max) } : {}), score: g.score, max: g.max, percent, effectivePercent: percent, late: false, passed: true, passPercent: 0, review: null, exam: true, nextOpen: true, counted: prev.n + 1, attemptsMax: 1 };
       // Hisobli urinishlarda to'g'ri javoblar ko'rsatilmaydi — faqat ball.
       const best = Math.max(prev.best ?? -1, effective);
       const info = chain.attemptInfo(prev.n + 1, best, pass, qmax, chain.stepState(prev.n, prev.best, pass, qmax).done);

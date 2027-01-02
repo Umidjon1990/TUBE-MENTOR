@@ -349,8 +349,14 @@ type Db = { query: (sql: string, params?: unknown[]) => Promise<any> };
 /** Darsni tayyor kontent bilan yaratadi yoki yangilaydi (source_key bo'yicha); tranzaksiya ichida chaqiriladi. */
 async function importLesson(c: Db, courseId: string, b: ImportLesson) {
       const old = (await c.query("SELECT id FROM cls_lessons WHERE course_id=$1 AND source_key=$2", [courseId, b.key])).rows[0];
+  const preserve = /^(a1|b1)-n2$/.test(b.key) && b.quiz?.exam && b.version >= 3;
   let lessonId: string;
   if (old) {
+    // Keep older papers gradable even after we replace the bank. Do not rewrite marks or group dates.
+    if (preserve) await c.query(
+      `UPDATE cls_attempts a SET question_snapshot=COALESCE(h.questions,q.questions)
+       FROM cls_quizzes q LEFT JOIN cls_previous_banks h ON h.lesson_id=q.lesson_id AND h.kind='main'
+       WHERE q.lesson_id=$1 AND a.lesson_id=q.lesson_id AND a.question_snapshot IS NULL`, [old.id]);
     lessonId = old.id;
     await c.query("UPDATE cls_lessons SET title=$2,kind=$3,body=$4,pass_percent=$5,position=$6,source_version=$7 WHERE id=$1", [lessonId, b.title, b.kind, b.body, b.passPercent, b.position, b.version]);
   } else {
@@ -393,7 +399,7 @@ async function importLesson(c: Db, courseId: string, b: ImportLesson) {
       : (await c.query("INSERT INTO cls_parts(lesson_id,kind,position,title,data,pass_percent,max_attempts) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id", [lessonId, p.kind, i, p.title, JSON.stringify(data), p.passPercent, p.maxAttempts])).rows[0].id;
     keepParts.push(id);
   }
-  await c.query("DELETE FROM cls_parts WHERE lesson_id=$1 AND NOT (id = ANY($2::uuid[]))", [lessonId, keepParts]);
+  if (!preserve) await c.query("DELETE FROM cls_parts WHERE lesson_id=$1 AND NOT (id = ANY($2::uuid[]))", [lessonId, keepParts]);
   // Og'zaki vazifalar sarlavha bo'yicha yangilanadi; kontentda yo'q bo'lganlari o'chiriladi.
   const keepTasks: string[] = [];
   for (const t of b.tasks) {
@@ -417,7 +423,7 @@ async function importLesson(c: Db, courseId: string, b: ImportLesson) {
         [lessonId, t.title, t.textAr, t.maxSeconds, t.maxScore, t.proctor, t.passPercent, t.shadow, t.promptAr || null, t.promptUz || null, JSON.stringify(t.textUz), t.video, t.mode, t.minSeconds, t.pool, t.prepSeconds],
       )).rows[0].id);
   }
-  await c.query("DELETE FROM cls_tasks WHERE lesson_id=$1 AND NOT (id = ANY($2::uuid[]))", [lessonId, keepTasks]);
+  if (!preserve) await c.query("DELETE FROM cls_tasks WHERE lesson_id=$1 AND NOT (id = ANY($2::uuid[]))", [lessonId, keepTasks]);
   return { lessonId, created: !old };
 }
 
@@ -665,6 +671,25 @@ export function registerClassroomA1(app: Express) {
         throw e;
       } finally {
         c.release();
+      }
+      // Verify the committed bank and schedule without logging prompts, keys or learner data.
+      if (lessons.some(l => l.key === level + "-n2" && l.version >= 3)) {
+        const summary = await pool.query(
+          `SELECT l.source_key,l.source_version,q.exam,q.time_limit_minutes,q.max_attempts,
+                  jsonb_array_length(q.questions) AS bank,
+                  (SELECT sum(d.value::int) FROM jsonb_each_text(q.draw) d)::int AS paper,
+                  (SELECT count(*)::int FROM cls_tasks t WHERE t.lesson_id=l.id AND t.pool AND t.max_score=20) AS oral,
+                  count(g.id)::int AS groups,
+                  count(gl.due_at)::int AS deadlines,
+                  count(*) FILTER (WHERE gl.opens_at<=now() AND gl.due_at>now())::int AS live,
+                  count(*) FILTER (WHERE gl.opens_at>now() AND gl.due_at>gl.opens_at)::int AS scheduled
+             FROM cls_lessons l JOIN cls_quizzes q ON q.lesson_id=l.id
+             LEFT JOIN cls_groups g ON g.course_id=l.course_id AND NOT g.archived AND g.demo_of IS NULL AND g.source_key IS DISTINCT FROM $3
+             LEFT JOIN cls_group_lessons gl ON gl.group_id=COALESCE(g.video_of,g.id) AND gl.lesson_id=l.id
+            WHERE l.course_id=$1 AND l.source_key=$2
+            GROUP BY l.id,q.lesson_id,q.exam,q.time_limit_minutes,q.max_attempts,q.questions,q.draw`,
+          [out.courseId, level + "-n2", src]);
+        console.log("[classroom-midterm]", JSON.stringify(summary.rows));
       }
       const ids = (await pool.query("SELECT id FROM cls_lessons WHERE course_id=$1 AND source_key IS NOT NULL ORDER BY position", [out.courseId])).rows.map((r: any) => r.id);
       // Ovozlar fonda tayyorlanadi (keshdagilari qayta yaratilmaydi).

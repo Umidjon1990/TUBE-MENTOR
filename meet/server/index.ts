@@ -55,18 +55,27 @@ const wrap = (fn: (req: express.Request, res: express.Response) => Promise<unkno
   };
 const needReady = () => (ready ? rooms! : fail(503, "LiveKit kalitlari hali kiritilmagan (LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_SECRET)"));
 /** Parolni taxmin qilishdan himoya: bitta manzildan 15 daqiqada 5 ta xato urinish — keyin blok. */
+// Haqiqiy manzil: X-Forwarded-For'ning OXIRGI qiymati (uni Railway qo'shadi; boshidagilarni mijoz soxtalashtira oladi).
+const clientIp = (req: express.Request) => (String(req.get("x-forwarded-for") || "").split(",").pop() || "").trim() || req.socket.remoteAddress || "?";
 const adminFails = new Map<string, { n: number; until: number }>();
+const ALL = "*"; // umumiy zaxira cheklov: manzil almashtirib urinishlarga qarshi (15 daqiqada 30 ta xato)
 const needAdmin = (req: express.Request) => {
   if (!ADMIN_PASSWORD) fail(503, "ADMIN_PASSWORD o‘rnatilmagan");
-  const ip = req.ip || "?";
+  const ip = clientIp(req);
   const now = Date.now();
-  const rec = adminFails.get(ip);
-  if (rec && rec.until > now && rec.n >= 5) fail(429, `Ko‘p noto‘g‘ri urinish. ${Math.ceil((rec.until - now) / 60000)} daqiqadan keyin qayta urinib ko‘ring`);
+  for (const [k, max] of [[ip, 5], [ALL, 30]] as const) {
+    const rec = adminFails.get(k);
+    if (rec && rec.until > now && rec.n >= max) fail(429, `Ko‘p noto‘g‘ri urinish. ${Math.ceil((rec.until - now) / 60000)} daqiqadan keyin qayta urinib ko‘ring`);
+  }
   if (!safeEq(String(req.get("x-admin-key") || ""), ADMIN_PASSWORD)) {
-    const r = rec && rec.until > now ? rec : { n: 0, until: now + 15 * 60_000 };
-    r.n++;
-    adminFails.set(ip, r);
+    for (const k of [ip, ALL]) {
+      const old = adminFails.get(k);
+      const r = old && old.until > now ? old : { n: 0, until: now + 15 * 60_000 };
+      r.n++;
+      adminFails.set(k, r);
+    }
     if (adminFails.size > 5000) adminFails.clear();
+    console.warn("[admin] noto‘g‘ri parol", ip);
     fail(401, "Parol noto‘g‘ri");
   }
   adminFails.delete(ip);
